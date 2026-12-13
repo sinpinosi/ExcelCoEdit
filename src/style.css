@@ -348,6 +348,7 @@ button:disabled {
   margin-left: 8px;
 }
 .formula-bar {
+  position: relative;
   display: flex;
   align-items: center;
   border-bottom: 1px solid var(--line);
@@ -630,4 +631,45 @@ button:disabled {
   background: color-mix(in srgb, var(--accent) 12%, transparent);
   pointer-events: none;
   z-index: 2;
+}
+.fill-handle {
+  width: 7px;
+  height: 7px;
+  background: var(--accent);
+  border: 1px solid #fff;
+  cursor: crosshair;
+  z-index: 3;
+}
+.fill-preview {
+  border: 1px dashed var(--accent);
+  pointer-events: none;
+  z-index: 2;
+}
+
+/* 入力中の数式の参照（Excel のように、参照ごとに色の枠と色の文字で見せる） */
+.ref-box {
+  border: 0 solid var(--ref);
+  background: color-mix(in srgb, var(--ref) 10%, transparent);
+  pointer-events: none;
+  z-index: 2;
+}
+.cell-input.hl,
+.bar.hl {
+  color: transparent;
+  caret-color: var(--text);
+}
+.ref-hl {
+  position: absolute;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  white-space: pre;
+  font: inherit;
+  color: var(--text);
+  border: 0 solid transparent;
+  pointer-events: none;
+}
+.ref-hl[hidden] {
+  display: none;
 }

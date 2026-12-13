@@ -13,7 +13,7 @@ import { Engine } from './formula';
 import { formatNumber } from './format';
 import { type Change, type Choice, type Choices, cellKey, changedCells, contentHash, keepMineCell, planMerge } from './merge';
 import { cellToInput } from './model';
-import { type CellPos, type SaveResult, Session, type SessionOptions, applyInput, validPos } from './session';
+import { type CellInput, type CellPos, type SaveResult, Session, type SessionOptions, applyInput, validPos } from './session';
 import { BrokenXlsxError, readXlsx } from './xlsxio';
 
 /** 読めなければ null（壊れている）。それ以外の失敗はそのまま投げる */
@@ -101,15 +101,15 @@ export class MergeSession extends Session {
     this.onCells([p]);
   }
 
-  override async commitMany(items: { pos: CellPos; input: string }[]) {
-    const changed = items.map((it) => this.applyLocal(it.pos, it.input)).filter((p): p is CellPos => !!p);
+  override async commitMany(items: CellInput[]) {
+    const changed = items.map((it) => this.applyLocal(it.pos, it.input, it.fmt)).filter((p): p is CellPos => !!p);
     if (!changed.length) return;
     this.engine.invalidate();
     this.onCells(changed);
   }
 
   /** 手元のブックに当てて、変更の一覧を更新する */
-  private applyLocal(pos: CellPos, input: string): CellPos | undefined {
+  private applyLocal(pos: CellPos, input: string, fmt?: string): CellPos | undefined {
     if (!validPos(pos)) return;
     const sh = this.loaded.wb.sheet(pos.sheet);
     if (!sh) return;
@@ -119,7 +119,7 @@ export class MergeSession extends Session {
     const before = sh.get(p.row, p.col);
     const base = prev ? prev.base : cellToInput(before);
     const baseFmt = prev ? prev.baseFmt : before?.fmt;
-    applyInput(sh, p.row, p.col, input);
+    applyInput(sh, p.row, p.col, input, fmt);
     // 元の入力・表示形式に戻したら、変更なしとして扱う
     const now = sh.get(p.row, p.col);
     if (cellToInput(now) === base && now?.fmt === baseFmt) this.edits.delete(k);

@@ -251,3 +251,114 @@ for (const mode of ['save', 'realtime'] as const) {
     await expect(cell(page, 'A6')).toHaveText('');
   });
 }
+
+/* ---------- オートフィル・Ctrl+D・ツール内の貼り付け（2方式とも） ---------- */
+
+async function enter(page: Page, a: string, v: string) {
+  await cell(page, a).click();
+  await page.keyboard.type(v);
+  await page.keyboard.press('Enter');
+  await expect(cell(page, a)).not.toHaveText('');
+}
+async function dragHandleTo(page: Page, a: string) {
+  const h = (await page.locator('.fill-handle').boundingBox())!;
+  const t = (await cell(page, a).boundingBox())!;
+  await page.mouse.move(h.x + h.width / 2, h.y + h.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(t.x + t.width / 2, t.y + t.height / 2, { steps: 5 });
+  await expect(page.locator('.fill-preview')).toHaveCount(1);
+  await page.mouse.up();
+  await expect(page.locator('.fill-preview')).toHaveCount(0);
+}
+const bar = (page: Page) => page.locator('[data-test=formula-bar]');
+
+for (const mode of ['save', 'realtime'] as const) {
+  test(`[${mode}] ■のドラッグで連続データ、ダブルクリックで隣の列の所まで埋める`, async ({ page }) => {
+    await open(page, mode);
+    await enter(page, 'F1', '1');
+    await enter(page, 'F2', '3');
+    await cell(page, 'F1').click();
+    await page.keyboard.press('Shift+ArrowDown');
+    await dragHandleTo(page, 'F5');
+    await expect(cell(page, 'F3')).toHaveText('5');
+    await expect(cell(page, 'F5')).toHaveText('9');
+    await expect(page.locator('.rh.on')).toHaveText(['1', '2', '3', '4', '5']);
+    // 日付は1日ずつ
+    await enter(page, 'G1', '2026/1/30');
+    await cell(page, 'G1').click();
+    await dragHandleTo(page, 'G3');
+    await expect(cell(page, 'G3')).toHaveText(/2026\/2\/1|2026-02-01/);
+    // 数式は参照をずらす
+    await cell(page, 'D3').click();
+    await dragHandleTo(page, 'E3');
+    await cell(page, 'E3').click();
+    await expect(bar(page)).toHaveValue('=C3*D3');
+    // ダブルクリック：左の列（D）にデータが続く所（4行目）まで
+    await enter(page, 'E1', 'No.1');
+    await cell(page, 'E1').click();
+    await page.locator('.fill-handle').dblclick();
+    await expect(cell(page, 'E2')).toHaveText('No.2');
+    await expect(cell(page, 'E4')).toHaveText('No.4');
+    await expect(cell(page, 'E5')).toHaveText('');
+    // 1回の Ctrl+Z でまとめて戻る
+    await page.keyboard.press('Control+z');
+    await expect(cell(page, 'E2')).toHaveText('');
+    await expect(cell(page, 'E4')).toHaveText('');
+    await expect(cell(page, 'E3')).not.toHaveText('');
+  });
+
+  test(`[${mode}] Ctrl+D で数式をずらして写し、ツール内のコピーは数式のまま貼る`, async ({ page }) => {
+    await open(page, mode);
+    await enter(page, 'E2', '=D2*2');
+    await cell(page, 'E2').click();
+    await page.keyboard.press('Shift+ArrowDown');
+    await page.keyboard.press('Control+d');
+    await expect(cell(page, 'E3')).toHaveText('800');
+    await cell(page, 'E3').click();
+    await expect(bar(page)).toHaveValue('=D3*2');
+    // 1つだけ選んで Ctrl+D は上のセルを写す
+    await cell(page, 'E4').click();
+    await page.keyboard.press('Control+d');
+    await expect(cell(page, 'E4')).toHaveText(String((360 + 400) * 2));
+    // ツール内でコピーした数式は、貼った場所に合わせてずれる
+    await cell(page, 'D2').click();
+    const t = await copyText(page);
+    expect(t).toBe('360');
+    await cell(page, 'D6').click();
+    await pasteText(page, t);
+    await expect(cell(page, 'D6')).toHaveText('0');
+    await expect(bar(page)).toHaveValue('=B6*C6');
+    // 外から来た文字は値のまま
+    await cell(page, 'D7').click();
+    await pasteText(page, '361');
+    await expect(bar(page)).toHaveValue('361');
+  });
+}
+
+for (const mode of ['save', 'realtime'] as const) {
+  test(`[${mode}] F2 で数式を開くと、参照を色の枠と色の文字で見せる。入力中の Ctrl+R で再読み込みしない`, async ({ page }) => {
+    await open(page, mode);
+    // 売上シートの D2 は =B2*C2
+    await cell(page, 'D2').click();
+    await page.keyboard.press('F2');
+    const boxes = page.locator('.ref-box');
+    await expect(boxes).toHaveCount(2);
+    const colors = await boxes.evaluateAll((els) => els.map((e) => getComputedStyle(e).borderTopColor));
+    expect(colors[0]).not.toBe(colors[1]);
+    await expect(page.locator('[data-test=cell-input]')).toHaveClass(/\bhl\b/);
+    await expect(page.locator('[data-test=cell-hl] span span')).toHaveText(['B2', 'C2']);
+    // 入力を足すと枠も増える。入力中の Ctrl+R・Ctrl+D はブラウザに渡さない
+    await page.keyboard.type('+A1');
+    await expect(boxes).toHaveCount(3);
+    let reloaded = false;
+    page.once('load', () => (reloaded = true));
+    await page.keyboard.press('Control+r');
+    await page.waitForTimeout(300);
+    expect(reloaded).toBe(false);
+    await expect(page.locator('[data-test=cell-input]')).toHaveValue('=B2*C2+A1');
+    // 取り消すと枠も消える
+    await page.keyboard.press('Escape');
+    await expect(boxes).toHaveCount(0);
+    await expect(page.locator('[data-test=cell-hl]')).toBeHidden();
+  });
+}

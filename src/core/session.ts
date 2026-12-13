@@ -30,6 +30,15 @@ export interface Op extends CellPos {
   seq: number;
   /** 打ち込んだ文字列そのもの（"" は消去） */
   input: string;
+  /** 表示形式も一緒に変えるとき（コピー・オートフィル・元に戻す）。'General' は標準に戻す。無ければセルの表示形式を残す */
+  fmt?: string;
+}
+
+/** まとめて書くときの1セル分 */
+export interface CellInput {
+  pos: CellPos;
+  input: string;
+  fmt?: string;
 }
 
 export interface Presence {
@@ -124,15 +133,19 @@ function later(a: Pick<Op, 'ts' | 'user' | 'seq'>, b: Pick<Op, 'ts' | 'user' | '
   return a.seq > b.seq;
 }
 
-/** 入力した文字列をセルに当てる（表示形式はセルに既にあればそれを残す） */
-export function applyInput(sheet: Sheet, row: number, col: number, input: string) {
+/**
+ * 入力した文字列をセルに当てる。表示形式はセルに既にあればそれを残す。
+ * newFmt を渡したらその表示形式にする（'General' は標準。ファイルへ書き戻すときに前の表示形式を消すため、そのまま持つ）
+ */
+export function applyInput(sheet: Sheet, row: number, col: number, input: string, newFmt?: string) {
   const p = parseInput(input);
   const old = sheet.get(row, col);
+  const keep = newFmt !== undefined ? (newFmt === 'General' && !old?.fmt ? undefined : newFmt) : old?.fmt;
   if (p.v === null && !p.f) {
-    sheet.set(row, col, old?.fmt ? { v: null, fmt: old.fmt } : undefined);
+    sheet.set(row, col, keep ? { v: null, fmt: keep } : undefined);
     return;
   }
-  const fmt = old?.fmt ?? p.fmt;
+  const fmt = newFmt !== undefined ? keep : (old?.fmt ?? p.fmt);
   sheet.set(row, col, { v: p.v, ...(p.f ? { f: p.f } : {}), ...(fmt ? { fmt } : {}) });
 }
 
@@ -156,7 +169,8 @@ function validOp(o: any, now: number): o is Op {
     x.ts <= now + DAY &&
     typeof x.user === 'string' &&
     isInt(x.seq, 0, Number.MAX_SAFE_INTEGER) &&
-    typeof x.input === 'string'
+    typeof x.input === 'string' &&
+    (x.fmt === undefined || (typeof x.fmt === 'string' && x.fmt.length <= 255))
   );
 }
 function cleanPresence(p: any, id: string): Presence | null {
@@ -483,7 +497,7 @@ export class Session {
     const sh = this.loaded.wb.sheet(op.sheet);
     if (!sh) return;
     this.stamps.set(k, { ts: op.ts, user: op.user, seq: op.seq });
-    applyInput(sh, op.row, op.col, op.input);
+    applyInput(sh, op.row, op.col, op.input, op.fmt);
     const pos = { sheet: sh.name, row: op.row, col: op.col };
     this.touched.set(k, pos);
     changed.push(pos);
@@ -524,17 +538,17 @@ export class Session {
   }
 
   /** 複数のセルをまとめて確定する（範囲の Delete・貼り付け）。記録ファイルへは1回で書く */
-  async commitMany(items: { pos: CellPos; input: string }[]) {
+  async commitMany(items: CellInput[]) {
     const ok = items.filter((it) => validPos(it.pos));
     if (!ok.length) return;
     const changed: CellPos[] = [];
     await this.serial(async () => {
       const now = this.serverNow();
       let text = '';
-      for (const { pos, input } of ok) {
+      for (const { pos, input, fmt } of ok) {
         const cur = this.stamps.get(posKey(pos));
         const ts = Math.max(now, cur ? cur.ts + 1 : 0);
-        const op: Op = { sheet: pos.sheet, row: pos.row, col: pos.col, ts, user: this.id, seq: ++this.seq, input };
+        const op: Op = { sheet: pos.sheet, row: pos.row, col: pos.col, ts, user: this.id, seq: ++this.seq, input, ...(fmt !== undefined ? { fmt } : {}) };
         this.applyOp(op, changed);
         text += JSON.stringify(op) + '\n';
       }
