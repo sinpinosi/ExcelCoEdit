@@ -714,9 +714,12 @@ export class Editor {
 
   private closeEditor() {
     this.edit = null;
+    // 入力欄を隠すとフォーカスが外れる（body に移る）ので、隠す前に確かめる。
+    // 表に戻さないと、次の Enter・矢印キーがセル移動にならず、ページのスクロールになる
+    const hadFocus = document.activeElement === this.bar || document.activeElement === this.input;
     this.input.hidden = true;
     this.input.classList.remove('pending');
-    if (document.activeElement === this.bar || document.activeElement === this.input) this.wrap.focus();
+    if (hadFocus) this.wrap.focus();
     this.render();
   }
 
