@@ -3,7 +3,7 @@ import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { parseConfig } from '../../src/config';
 import { MemDir } from '../../src/core/fs';
-import { type Change, cellKey, planMerge } from '../../src/core/merge';
+import { type Change, cellKey, contentHash, keepMineCell, planMerge } from '../../src/core/merge';
 import { MergeSession } from '../../src/core/mergeSession';
 import { Session } from '../../src/core/session';
 import { readXlsx } from '../../src/core/xlsxio';
@@ -355,6 +355,114 @@ describe('save 方式（MergeSession）', () => {
     expect(await fileVal(root, 'A1')).toBe('B');
     expect(await fileVal(root, 'A2')).toBe('B2');
     expect(b.unsavedCount).toBe(0);
+  });
+});
+
+/** 外（Excel など）で .xlsx を書き換える */
+async function editOutside(root: MemDir, fn: (ws: ExcelJS.Worksheet) => void) {
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load((await root.read('売上.xlsx'))!.bytes as unknown as ArrayBuffer);
+  fn(wb.getWorksheet('S')!);
+  await root.write('売上.xlsx', new Uint8Array((await wb.xlsx.writeBuffer()) as ArrayBuffer));
+}
+const fileFmt = async (root: MemDir, row: number, col: number) => {
+  const l = await readXlsx('売上.xlsx', (await root.read('売上.xlsx'))!.bytes);
+  return l.wb.sheet('S')!.get(row, col)?.fmt;
+};
+
+describe('save 方式：変更の見分け方と表示形式', () => {
+  it('更新時刻が同じでも、中身が変わっていれば相手の変更を取り込む', async () => {
+    const { root, sessions: [a, b] } = await setupSave();
+    const opened = (await root.read('売上.xlsx'))!.lastModified;
+    await a.commit(P(1, 1), '10');
+    expect(await a.save()).toMatchObject({ ok: true });
+    // ファイルサーバの時刻の粒度が粗く、a が書いた後も更新時刻が b の開いたときと同じだった
+    root.files.get('売上.xlsx')!.lastModified = opened;
+    await b.commit(P(2, 1), '20');
+    expect(await b.save()).toMatchObject({ ok: true, pulled: 1 });
+    expect(await fileVal(root, 'A1')).toBe(10);
+    expect(await fileVal(root, 'A2')).toBe(20);
+  });
+
+  it('更新時刻だけ変わって中身が同じなら、読み直さない', async () => {
+    const { root, sessions: [a], later } = await setupSave(1);
+    let reloaded = 0;
+    a.onReload = () => reloaded++;
+    later();
+    await root.write('売上.xlsx', (await root.read('売上.xlsx'))!.bytes);
+    expect(await a.save()).toMatchObject({ reason: 'nothing', pulled: 0 });
+    await a.commit(P(1, 1), '10');
+    expect(await a.save()).toMatchObject({ ok: true, pulled: 0 });
+    expect(reloaded).toBe(0);
+  });
+
+  it('相手が表示形式だけ変えたセルに自分の値を書いても、相手の表示形式が残る', async () => {
+    const { root, sessions: [a], later } = await setupSave(1);
+    later();
+    await editOutside(root, (ws) => (ws.getCell('A2').numFmt = '0.0'));
+    expect(await a.save()).toMatchObject({ reason: 'nothing' }); // 読み直して A2 の形式が 0.0 になる
+    later();
+    await editOutside(root, (ws) => (ws.getCell('A2').numFmt = '#,##0.00'));
+    await a.commit(P(2, 1), '1234');
+    expect(await a.save()).toMatchObject({ ok: true });
+    expect(await fileVal(root, 'A2')).toBe(1234);
+    expect(await fileFmt(root, 2, 1)).toBe('#,##0.00');
+  });
+
+  it('自分が付けた表示形式（日付）は、自分のものを残す', async () => {
+    const { root, sessions: [a], later } = await setupSave(1);
+    later();
+    await editOutside(root, (ws) => {
+      ws.getCell('C1').numFmt = '0.00';
+      ws.getCell('A1').value = 1; // 中身を変えるため、同じ値でも書き直す
+    });
+    await a.commit(P(1, 3), '2026/1/2');
+    expect(await a.save()).toMatchObject({ ok: true });
+    expect(await fileFmt(root, 1, 3)).toBe('yyyy/m/d');
+  });
+});
+
+describe('save 方式：表示形式（レビューの指摘）', () => {
+  it('相手が付けた表示形式で自分の値の見え方が変わるなら、標準に戻して書く', async () => {
+    const { root, sessions: [a], later } = await setupSave(1);
+    later();
+    await editOutside(root, (ws) => (ws.getCell('A2').numFmt = 'yyyy/m/d'));
+    await a.commit(P(2, 1), '100');
+    expect(await a.save()).toMatchObject({ ok: true });
+    expect(await fileVal(root, 'A2')).toBe(100);
+    expect(await fileFmt(root, 2, 1)).toBeUndefined(); // 標準（1900/4/9 と出ない）
+  });
+
+  it('入力の文字列が同じで表示形式だけ変えたセルも、他の人が保存した後に書く', async () => {
+    const { root, sessions: [a], later } = await setupSave(1);
+    await a.commit(P(2, 1), '1900/1/1'); // シリアル値 2 ＝ A2 の値のまま、表示形式だけ日付になる
+    expect(a.unsavedCount).toBe(1);
+    later();
+    await editOutside(root, (ws) => (ws.getCell('A1').value = 11));
+    expect(await a.save()).toMatchObject({ ok: true, pulled: 1 });
+    expect(await fileVal(root, 'A2')).toBe(2);
+    expect(await fileFmt(root, 2, 1)).toBe('yyyy/m/d');
+    expect(await fileVal(root, 'A1')).toBe(11);
+  });
+});
+
+describe('keepMineCell', () => {
+  it('自分が形式を変えていなければ相手の形式、見え方が変わるなら自分の形式', () => {
+    expect(keepMineCell({ v: 5 }, undefined, '0.00')).toEqual({ v: 5, fmt: '0.00' });
+    expect(keepMineCell({ v: 5, fmt: '0.0' }, '0.0', undefined)).toEqual({ v: 5 });
+    // 0.5 を % にすると入力が「50%」に変わる → 自分の形式のまま
+    expect(keepMineCell({ v: 0.5 }, undefined, '0%')).toEqual({ v: 0.5, fmt: 'General' });
+    // 自分が日付の形式を付けた → 自分のもの
+    expect(keepMineCell({ v: 46024, fmt: 'yyyy/m/d' }, undefined, '0.00')).toEqual({ v: 46024, fmt: 'yyyy/m/d' });
+    expect(keepMineCell(undefined, undefined, '0.00')).toEqual({ v: null, fmt: '0.00' });
+  });
+});
+
+describe('contentHash', () => {
+  it('1バイト違えば別の指紋になる', () => {
+    const x = new Uint8Array([1, 2, 3, 4]);
+    expect(contentHash(x)).toBe(contentHash(x.slice()));
+    expect(contentHash(x)).not.toBe(contentHash(new Uint8Array([1, 2, 3, 5])));
   });
 });
 

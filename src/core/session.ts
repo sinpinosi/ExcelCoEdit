@@ -735,6 +735,9 @@ export class Session {
     return backup;
   }
 
+  /** 最後に .xlsx へ書いた中身 */
+  protected lastWritten: Uint8Array | null = null;
+
   /** 変更したセルを .xlsx に書き戻し、書いた後の更新時刻を返す */
   protected async writeBook(cells: Iterable<CellPos>): Promise<number> {
     const value = (p: CellPos): Value => {
@@ -745,6 +748,7 @@ export class Session {
     refreshResults(this.loaded, value);
     const bytes = await writeXlsx(this.loaded);
     await this.dir.write(this.fileName, bytes);
+    this.lastWritten = bytes;
     return (await this.dir.lastModified(this.fileName)) ?? 0;
   }
 
