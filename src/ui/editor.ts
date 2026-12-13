@@ -9,7 +9,7 @@ import { type FillOut, copyCell, fillCopy, fillSeries } from '../core/fill';
 import { type Cell, type Sheet, cellToInput, isError, parseInput } from '../core/model';
 import { MergeSession } from '../core/mergeSession';
 import { type CellInput, type CellPos, type PeerPresence, type SaveResult, Session } from '../core/session';
-import { type FormulaRef, REF_COLORS, findRefs, refColors } from '../core/refs';
+import { type FormulaRef, type PointedRef, REF_COLORS, findRefs, pointSpan, refColors } from '../core/refs';
 import { parseTsv, toTsv } from '../core/tsv';
 import { chooseConflicts } from './mergeDialog';
 
@@ -109,6 +109,9 @@ export class Editor {
 
   /** 編集中のセルと、ロックの確認の結果 */
   private edit: { pos: CellPos; confirmed: Promise<boolean>; since: number; via: 'cell' | 'bar' } | null = null;
+  /** 数式の入力中にクリックで入れた番地（続けてクリック・ドラッグしたら置き換える）と、その起点のセル */
+  private pointed: PointedRef | null = null;
+  private pointFrom: { row: number; col: number } | null = null;
   /** 確認を待って書き込む途中の確定（セルごと） */
   private finishing = new Map<string, Promise<void>>();
   private undoStack: Change[][] = [];
@@ -268,6 +271,7 @@ export class Editor {
     this.inputHl = q('.ref-hl[data-test="cell-hl"]');
     this.barHl = q('.ref-hl[data-test="bar-hl"]');
     this.input.addEventListener('input', () => {
+      this.pointed = null; // 打ったら、次のクリックは前の番地を置き換えない
       this.bar.value = this.input.value;
       this.onEditInput();
     });
@@ -275,6 +279,7 @@ export class Editor {
       if (!this.edit) void this.startEdit(this.bar.value, 'bar');
     });
     this.bar.addEventListener('input', () => {
+      this.pointed = null;
       this.input.value = this.bar.value;
       this.onEditInput();
     });
@@ -945,6 +950,8 @@ export class Editor {
       } else this.toast('この形式のリンクは開けません');
       return;
     }
+    // 数式の入力中は、確定せずにクリックしたセルの番地を数式に入れる
+    if (this.edit && this.pointRef(e, p)) return;
     // 1回目のクリックで入力欄が出るなどして要素が変わると dblclick が届かないことがあるので、クリック回数で判定する
     if (e.detail === 2 && this.edit?.via === 'cell' && this.edit.pos.row === p.row && this.edit.pos.col === p.col) return;
     if (this.edit) void this.finishEdit(true);
@@ -958,6 +965,75 @@ export class Editor {
     this.select(p.row, p.col);
     if (e.detail === 2) void this.startEdit(undefined, 'cell');
     else this.startDrag('cell');
+  }
+
+  /**
+   * 数式の入力中のクリック。カーソルが番地を入れられる位置なら、クリックしたセルの番地を入れて true を返す。
+   * Shift+クリック・ドラッグは、前に入れた番地からの範囲（A1:B3）にする
+   */
+  private pointRef(e: MouseEvent, p: { row: number; col: number }): boolean {
+    const ed = this.edit!;
+    // 他のシートを見ているときは入れない（シート名付きの参照は扱わない）
+    // 変換中（未確定の文字がある間）は書き換えない
+    if (ed.pos.sheet !== this.pos().sheet || this.composing) return false;
+    const inp = ed.via === 'bar' ? this.bar : this.input;
+    const s = inp.selectionStart;
+    const t = inp.selectionEnd;
+    if (s === null || t === null) return false;
+    const span = pointSpan(inp.value, s, t, this.pointed);
+    if (!span) return false;
+    e.preventDefault(); // 入力欄からフォーカスを外さない
+    const top = (q: { row: number; col: number }) => {
+      const m = this.mergeAt(q.row, q.col);
+      return m ? { row: m.r1, col: m.c1 } : q;
+    };
+    const extend = e.shiftKey && this.pointed && span.start === this.pointed.start && this.pointFrom;
+    const from = extend ? this.pointFrom! : top(p);
+    this.pointFrom = from;
+    let at = span;
+    const put = (to: { row: number; col: number }) => {
+      // 結合セルを含む範囲は、結合セルまるごとを含むように広げる
+      let r1 = Math.min(from.row, to.row);
+      let c1 = Math.min(from.col, to.col);
+      let r2 = Math.max(from.row, to.row);
+      let c2 = Math.max(from.col, to.col);
+      // 広げた先で別の結合セルに触れることがあるので、変わらなくなるまで繰り返す
+      for (let grew = true; grew; ) {
+        grew = false;
+        for (const m of this.merges) {
+          if (m.r1 <= r2 && m.r2 >= r1 && m.c1 <= c2 && m.c2 >= c1 && (m.r1 < r1 || m.c1 < c1 || m.r2 > r2 || m.c2 > c2)) {
+            [r1, c1, r2, c2] = [Math.min(r1, m.r1), Math.min(c1, m.c1), Math.max(r2, m.r2), Math.max(c2, m.c2)];
+            grew = true;
+          }
+        }
+      }
+      const one = this.mergeAt(r1, c1);
+      const single = (r1 === r2 && c1 === c2) || (one && one.r1 === r1 && one.c1 === c1 && one.r2 === r2 && one.c2 === c2);
+      const ref = single ? toAddr(r1, c1) : `${toAddr(r1, c1)}:${toAddr(r2, c2)}`;
+      const v = inp.value.slice(0, at.start) + ref + inp.value.slice(at.end);
+      this.input.value = v;
+      this.bar.value = v;
+      at = { start: at.start, end: at.start + ref.length };
+      this.pointed = { ...at, text: ref };
+      inp.setSelectionRange(at.end, at.end);
+      this.onEditInput();
+    };
+    let last = top(p);
+    put(last);
+    const move = (ev: MouseEvent) => {
+      if (!(ev.buttons & 1) || this.edit !== ed) return up();
+      const q = top(this.hitNear(ev));
+      if (q.row === last.row && q.col === last.col) return;
+      last = q;
+      put(q);
+    };
+    const up = () => {
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+    };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+    return true;
   }
 
   /* ---------- 入力 ---------- */
@@ -1091,6 +1167,8 @@ export class Editor {
     // beginEdit は最初の await までに自分の「編集中」を記録している
     const since = this.session.editing?.since ?? 0;
     this.edit = { pos, confirmed, since, via };
+    this.pointed = null;
+    this.pointFrom = null;
     this.composing = false; // 前の入力で変換の終わりが届かなかったときに、色分けが止まったままにならないように
     this.input.value = text;
     this.bar.value = text;

@@ -362,3 +362,57 @@ for (const mode of ['save', 'realtime'] as const) {
     await expect(page.locator('[data-test=cell-hl]')).toBeHidden();
   });
 }
+
+for (const mode of ['save', 'realtime'] as const) {
+  test(`[${mode}] 数式の入力中にセルをクリック・ドラッグすると番地が入り、続けてクリックすると置き換わる`, async ({ page }) => {
+    await open(page, mode);
+    const input = page.locator('[data-test=cell-input]');
+    // F2 で開いて演算子を打ってからクリック
+    await cell(page, 'D2').click();
+    await page.keyboard.press('F2');
+    await page.keyboard.type('+');
+    await cell(page, 'B3').click();
+    await expect(input).toHaveValue('=B2*C2+B3');
+    await expect(input).toBeFocused();
+    await expect(page.locator('.ref-box')).toHaveCount(3);
+    await cell(page, 'C3').click();
+    await expect(input).toHaveValue('=B2*C2+C3');
+    // Enter で確定すると、元のセルの下へ移る
+    await page.keyboard.press('Enter');
+    await expect(addr(page)).toHaveText('D3');
+    await cell(page, 'D2').click();
+    await expect(bar(page)).toHaveValue('=B2*C2+C3');
+    // ドラッグで範囲
+    await cell(page, 'F1').click();
+    await page.keyboard.type('=SUM(');
+    const a = (await cell(page, 'B2').boundingBox())!;
+    const b = (await cell(page, 'C4').boundingBox())!;
+    await page.mouse.move(a.x + a.width / 2, a.y + a.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2, { steps: 5 });
+    await page.mouse.up();
+    await expect(input).toHaveValue('=SUM(B2:C4');
+    await page.keyboard.type(')');
+    await page.keyboard.press('Enter');
+    await cell(page, 'F1').click();
+    await expect(bar(page)).toHaveValue('=SUM(B2:C4)');
+    // 番地の直後など入れられない位置では、クリックで確定してそのセルへ移る
+    await cell(page, 'F2').click();
+    await page.keyboard.type('=A1');
+    await cell(page, 'B5').click();
+    await expect(addr(page)).toHaveText('B5');
+    await expect(input).toBeHidden();
+    await cell(page, 'F2').click();
+    await expect(bar(page)).toHaveValue('=A1');
+    // 数式バーから入力しているときも入る
+    await cell(page, 'F3').click();
+    await bar(page).click();
+    await bar(page).fill('=');
+    await cell(page, 'B2').click();
+    await expect(bar(page)).toHaveValue('=B2');
+    await expect(bar(page)).toBeFocused();
+    await page.keyboard.press('Enter');
+    await cell(page, 'F3').click();
+    await expect(bar(page)).toHaveValue('=B2');
+  });
+}

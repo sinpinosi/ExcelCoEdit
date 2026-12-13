@@ -124,3 +124,38 @@ export function refColors(refs: FormulaRef[]): number[] {
     return n;
   });
 }
+
+/** 前にクリックで入れた参照（続けてクリック・ドラッグしたら、ここを置き換える） */
+export interface PointedRef {
+  start: number;
+  end: number;
+  text: string;
+}
+
+/**
+ * 数式の入力中にセルをクリックしたとき、番地を入れる（置き換える）範囲。入れられない位置なら null。
+ * - 直前にクリックで入れた参照の直後にカーソルがあれば、その参照を置き換える
+ * - 直前の文字が = ( , 演算子 のときは、カーソルの位置（選んだ文字があればそこ）に入れる
+ * - 文字列（"…"）の中や、番地・関数名の途中では入れない（Excel と同じく、そのときはクリックで確定する）
+ */
+export function pointSpan(text: string, selStart: number, selEnd: number, last?: PointedRef | null): { start: number; end: number } | null {
+  if (!text.startsWith('=') || selStart < 1) return null;
+  if (last && selStart === selEnd && selStart === last.end && text.slice(last.start, last.end) === last.text) return { start: last.start, end: last.end };
+  // カーソルより前が文字列・シート名の '…' の中なら入れない
+  let q: string | null = null;
+  for (let i = 1; i < selStart; i++) {
+    const ch = text[i];
+    if (q) {
+      if (ch === q) {
+        if (text[i + 1] === q) i++;
+        else q = null;
+      }
+    } else if (ch === '"' || ch === "'") q = ch;
+  }
+  if (q) return null;
+  if (!/[=(,+\-*/^&<>:;\s]/.test(text[selStart - 1])) return null;
+  // 後ろに番地・関数名・文字列がくっついているときも入れない
+  const next = text[selEnd];
+  if (next !== undefined && /[A-Za-z0-9_$.'"!(\u0080-￿]/.test(next)) return null;
+  return { start: selStart, end: selEnd };
+}

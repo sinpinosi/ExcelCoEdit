@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { findRefs, refColors } from '../../src/core/refs';
+import { findRefs, pointSpan, refColors } from '../../src/core/refs';
 
 const pick = (t: string) => findRefs(t).map((r) => ({ s: t.slice(r.start, r.end), sheet: r.sheet, box: [r.r1, r.c1, r.r2, r.c2] }));
 
@@ -46,5 +46,31 @@ describe('findRefs', () => {
 describe('refColors', () => {
   it('同じ範囲は同じ色、違う範囲は次の色', () => {
     expect(refColors(findRefs('=A1+B1+$A$1+Sheet2!A1'))).toEqual([0, 1, 0, 2]);
+  });
+});
+
+describe('pointSpan', () => {
+  const at = (t: string, i = t.length, j = i) => pointSpan(t, i, j);
+  it('= ( , 演算子 の直後なら入れられる', () => {
+    for (const t of ['=', '=SUM(', '=SUM(A1,', '=A1+', '=A1*', '=A1&', '=A1>=', '=SUM(A1:']) expect(at(t)).toEqual({ start: t.length, end: t.length });
+  });
+  it('番地・数値・閉じ括弧の直後や、= で始まらない入力では入れない', () => {
+    for (const t of ['=A1', '=12', '=SUM(A1)', 'abc', '=50%']) expect(at(t)).toBeNull();
+    expect(at('', 0)).toBeNull();
+  });
+  it('文字列の中・番地の直前では入れない', () => {
+    expect(at('=IF(A1="x,')).toBeNull();
+    expect(at('=IF(A1="a""b",')).toEqual({ start: 14, end: 14 });
+    expect(at("='売上 (表)'!A1+")).toEqual({ start: 13, end: 13 });
+    expect(at('=+A1', 2)).toBeNull();
+    expect(at('=SUM(+)', 5)).toEqual({ start: 5, end: 5 });
+  });
+  it('選んだ文字は置き換える', () => {
+    expect(at('=A1+B2', 4, 6)).toEqual({ start: 4, end: 6 });
+  });
+  it('前にクリックで入れた参照の直後なら、その参照を置き換える', () => {
+    expect(pointSpan('=SUM(B3', 7, 7, { start: 5, end: 7, text: 'B3' })).toEqual({ start: 5, end: 7 });
+    // 打ち直して中身が変わっていれば置き換えない
+    expect(pointSpan('=SUM(B4', 7, 7, { start: 5, end: 7, text: 'B3' })).toBeNull();
   });
 });
