@@ -77,6 +77,8 @@ test('A の選択枠が B の画面に名前付きで出る', async () => {
 test('A の入力が2秒以内に B に出て、B の数式も計算し直される（逆向きも）', async () => {
   await typeInto(a, 'C2', '10');
   await expect(cell(a, 'C2')).toHaveText('10', { timeout: 4000 });
+  // A の画面には確認待ちの間から出るので、書き終えて（印が消えて）から計る
+  await expect(cell(a, 'C2')).not.toHaveClass(/typed/, { timeout: 4000 });
   const t0 = Date.now();
   await expect(cell(b, 'C2')).toHaveText('10', { timeout: 2500 });
   const lag = Date.now() - t0;
@@ -88,6 +90,7 @@ test('A の入力が2秒以内に B に出て、B の数式も計算し直され
   // 逆向き：文字列の連結
   await typeInto(b, 'A6', '="合計は"&D4&"円"');
   await expect(cell(b, 'A6')).toHaveText('合計は1600円', { timeout: 4000 });
+  await expect(cell(b, 'A6')).not.toHaveClass(/typed/, { timeout: 4000 });
   const t1 = Date.now();
   await expect(cell(a, 'A6')).toHaveText('合計は1600円', { timeout: 2500 });
   console.log(`B→A の反映：${Date.now() - t1}ms`);

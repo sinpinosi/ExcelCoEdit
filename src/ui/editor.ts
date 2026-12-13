@@ -5,7 +5,7 @@
 import { colToName, toAddr } from '../core/addr';
 import { formatNumber } from '../core/format';
 import { displayText, unsupportedIn } from '../core/formula';
-import { type Sheet, cellToInput, isError } from '../core/model';
+import { type Sheet, cellToInput, isError, parseInput } from '../core/model';
 import { MergeSession } from '../core/mergeSession';
 import { type CellPos, type PeerPresence, type SaveResult, Session } from '../core/session';
 import { chooseConflicts } from './mergeDialog';
@@ -14,6 +14,18 @@ const ROW_H = 22;
 const HEAD_H = 22;
 const HEAD_W = 46;
 const DEFAULT_W = 72;
+
+/** 表に置く要素1つ分（セル・見出し・選択枠）。key が同じなら同じ要素を使い回す */
+interface GridItem {
+  key: string;
+  cls: string;
+  style: string;
+  /** NODE_ATTRS のうち付けるもの（無いものは外す） */
+  attrs?: Record<string, string>;
+  text?: string;
+  html?: string;
+}
+const NODE_ATTRS = ['data-addr', 'data-locked-by', 'data-peer', 'title'];
 
 const cellKey = (p: CellPos) => `${p.sheet}!${p.row},${p.col}`;
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
@@ -44,6 +56,10 @@ export class Editor {
   private wrap!: HTMLElement;
   private spacer!: HTMLElement;
   private layer!: HTMLElement;
+  /** 表に出しているセル・見出し・選択枠の要素（キーはセルの位置など）。描き直しで使い回す */
+  private nodes = new Map<string, HTMLElement>();
+  /** 中に HTML を入れる要素（他の人の選択枠）の、前回入れた HTML */
+  private nodeHtml = new WeakMap<HTMLElement, string>();
   private input!: HTMLInputElement;
   private bar!: HTMLInputElement;
   private addrBox!: HTMLElement;
@@ -58,6 +74,8 @@ export class Editor {
   private edit: { pos: CellPos; confirmed: Promise<boolean>; since: number; via: 'cell' | 'bar' } | null = null;
   /** 確認を待って書き込む途中の確定（セルごと） */
   private finishing = new Map<string, Promise<void>>();
+  /** 確定したが、まだ書いていない入力（realtime で他の人と重なっていないかの確認を待つ間、先に表に出す） */
+  private optimistic = new Map<string, { value: string; n: number }>();
   private unsaved = false;
   private saving = false;
   private timers: ReturnType<typeof setInterval>[] = [];
@@ -238,12 +256,12 @@ export class Editor {
 
   private ensureSize(row: number, col: number) {
     let grow = false;
-    if (row > this.nRows - 20) {
-      this.nRows = row + 100;
+    if (row > this.nRows - 20 && this.nRows < 1048576) {
+      this.nRows = Math.min(1048576, row + 100);
       grow = true;
     }
-    if (col > this.nCols - 3) {
-      this.nCols = col + 10;
+    if (col > this.nCols - 3 && this.nCols < 16384) {
+      this.nCols = Math.min(16384, col + 10);
       grow = true;
     }
     if (grow) this.layoutCols();
@@ -287,7 +305,7 @@ export class Editor {
     const lockAt = new Map<string, PeerPresence>();
     for (const p of peers) if (p.editing && p.editing.sheet.toLowerCase() === sh.name.toLowerCase()) lockAt.set(`${p.editing.row},${p.editing.col}`, p);
 
-    const parts: string[] = [];
+    const parts: GridItem[] = [];
     const cellHtml = (row: number, col: number, m?: Merge) => {
       const x = HEAD_W + this.colX[col - 1];
       const y = HEAD_H + (row - 1) * ROW_H;
@@ -297,7 +315,14 @@ export class Editor {
       let text = '';
       let cls = 'c';
       let title = '';
-      if (cell) {
+      // 確定したが、まだ書いていない入力。式は計算するまで値が分からないので、元の表示のまま印だけ付ける
+      const typed = this.optimistic.get(cellKey({ sheet: sh.name, row, col }))?.value;
+      const typedVal = typed !== undefined && !typed.startsWith('=') ? parseInput(typed) : undefined;
+      if (typedVal) {
+        text = displayText(typedVal.v, cell?.fmt ?? typedVal.fmt);
+        if (typeof typedVal.v === 'number') cls += ' num';
+        else if (typeof typedVal.v === 'boolean') cls += ' mid';
+      } else if (cell) {
         const ev = engine.value(sh, row, col);
         text = displayText(ev.value, cell.fmt);
         if (typeof ev.value === 'number') cls += ' num';
@@ -315,17 +340,17 @@ export class Editor {
       }
       const lock = lockAt.get(`${row},${col}`);
       let style = `left:${x}px;top:${y}px;width:${wpx}px;height:${hpx}px;`;
-      let attrs = '';
+      const attrs: Record<string, string> = { 'data-addr': toAddr(row, col) };
       if (lock) {
         cls += ' locked';
         style += `--peer:${lock.color};`;
         title = `${lock.name} さんが編集中`;
-        attrs = ` data-locked-by="${esc(lock.name)}"`;
+        attrs['data-locked-by'] = lock.name;
       }
+      if (typed !== undefined) cls += ' typed';
+      if (title) attrs.title = title;
       if (m) cls += ' merged';
-      parts.push(
-        `<div class="${cls}" style="${style}" data-addr="${toAddr(row, col)}"${attrs}${title ? ` title="${esc(title)}"` : ''}>${esc(text)}</div>`,
-      );
+      parts.push({ key: `c${row},${col}`, cls, style, attrs, text });
     };
 
     const seenMerge = new Set<Merge>();
@@ -353,9 +378,13 @@ export class Editor {
       const y = HEAD_H + (row - 1) * ROW_H;
       const wpx = (m ? this.colX[m.c2] : this.colX[col]) - this.colX[col - 1];
       const hpx = (m ? m.r2 - m.r1 + 1 : 1) * ROW_H;
-      parts.push(
-        `<div class="peer-sel" data-peer="${esc(p.name)}" style="left:${x}px;top:${y}px;width:${wpx}px;height:${hpx}px;--peer:${p.color}"><span class="peer-tag">${esc(p.name)}${p.editing ? ' ✎' : ''}</span></div>`,
-      );
+      parts.push({
+        key: `p${p.id}`,
+        cls: 'peer-sel',
+        style: `left:${x}px;top:${y}px;width:${wpx}px;height:${hpx}px;--peer:${p.color}`,
+        attrs: { 'data-peer': p.name },
+        html: `<span class="peer-tag">${esc(p.name)}${p.editing ? ' ✎' : ''}</span>`,
+      });
     }
 
     // 自分の選択枠
@@ -367,7 +396,7 @@ export class Editor {
       const y = HEAD_H + (row - 1) * ROW_H;
       const wpx = (m ? this.colX[m.c2] : this.colX[col]) - this.colX[col - 1];
       const hpx = (m ? m.r2 - m.r1 + 1 : 1) * ROW_H;
-      parts.push(`<div class="my-sel" style="left:${x}px;top:${y}px;width:${wpx}px;height:${hpx}px"></div>`);
+      parts.push({ key: 'me', cls: 'my-sel', style: `left:${x}px;top:${y}px;width:${wpx}px;height:${hpx}px` });
       if (this.edit && !this.input.hidden) {
         Object.assign(this.input.style, { left: x + 'px', top: y + 'px', width: Math.max(wpx, 120) + 'px', height: hpx + 'px' });
       }
@@ -377,14 +406,52 @@ export class Editor {
     for (let c = c1; c <= c2; c++) {
       const x = HEAD_W + this.colX[c - 1];
       const on = c === this.sel.col ? ' on' : '';
-      parts.push(`<div class="ch${on}" style="left:${x}px;top:${top}px;width:${this.colX[c] - this.colX[c - 1]}px">${colToName(c)}</div>`);
+      parts.push({ key: `h${c}`, cls: 'ch' + on, style: `left:${x}px;top:${top}px;width:${this.colX[c] - this.colX[c - 1]}px`, text: colToName(c) });
     }
     for (let r = r1; r <= r2; r++) {
       const on = r === this.sel.row ? ' on' : '';
-      parts.push(`<div class="rh${on}" style="left:${left}px;top:${HEAD_H + (r - 1) * ROW_H}px">${r}</div>`);
+      parts.push({ key: `r${r}`, cls: 'rh' + on, style: `left:${left}px;top:${HEAD_H + (r - 1) * ROW_H}px`, text: String(r) });
     }
-    parts.push(`<div class="corner" style="left:${left}px;top:${top}px"></div>`);
-    this.layer.innerHTML = parts.join('');
+    parts.push({ key: 'corner', cls: 'corner', style: `left:${left}px;top:${top}px` });
+    this.patch(parts);
+  }
+
+  /**
+   * 要素を作り直さず、変わったところだけ書き換える。
+   * innerHTML で毎回作り直すと、Windows の Chrome ではアクセシビリティ通知が要素の数だけ出て、
+   * 矢印キー1回に数百ミリ秒かかる（Chrome のトレースで、ブラウザ側の NotifyWinEvent が大半だった）。
+   */
+  private patch(parts: GridItem[]) {
+    const keep = new Set<string>();
+    for (const p of parts) {
+      keep.add(p.key);
+      let el = this.nodes.get(p.key);
+      if (!el) {
+        el = document.createElement('div');
+        this.nodes.set(p.key, el);
+        this.layer.appendChild(el);
+      }
+      if (el.className !== p.cls) el.className = p.cls;
+      if (el.getAttribute('style') !== p.style) el.setAttribute('style', p.style);
+      const attrs = p.attrs ?? {};
+      for (const name of NODE_ATTRS) {
+        const v = attrs[name];
+        if (v === undefined) {
+          if (el.hasAttribute(name)) el.removeAttribute(name);
+        } else if (el.getAttribute(name) !== v) el.setAttribute(name, v);
+      }
+      if (p.html !== undefined) {
+        if (this.nodeHtml.get(el) !== p.html) {
+          el.innerHTML = p.html;
+          this.nodeHtml.set(el, p.html);
+        }
+      } else if (el.textContent !== (p.text ?? '')) el.textContent = p.text ?? '';
+    }
+    for (const [key, el] of this.nodes) {
+      if (keep.has(key)) continue;
+      el.remove();
+      this.nodes.delete(key);
+    }
   }
 
   private renderTabs() {
@@ -535,7 +602,7 @@ export class Editor {
       } else this.toast('この形式のリンクは開けません');
       return;
     }
-    // 描画のたびにセルの要素を作り直すので dblclick は届かない。クリック回数で判定する
+    // 1回目のクリックで入力欄が出るなどして要素が変わると dblclick が届かないことがあるので、クリック回数で判定する
     if (e.detail === 2 && this.edit?.via === 'cell' && this.edit.pos.row === p.row && this.edit.pos.col === p.col) return;
     if (this.edit) void this.finishEdit(true);
     this.select(p.row, p.col);
@@ -552,19 +619,37 @@ export class Editor {
     const span = this.mergeAt(row, col);
     const down = span ? span.r2 + 1 : row + 1;
     const right = span ? span.c2 + 1 : col + 1;
+    const ctrl = e.ctrlKey || e.metaKey;
+    const jump = (dRow: number, dCol: number) => {
+      const t = this.sheet.jump(row, col, dRow, dCol);
+      this.select(t.row, t.col);
+    };
     switch (e.key) {
       case 'ArrowUp':
-        this.select(row - 1, col);
+        if (ctrl) jump(-1, 0);
+        else this.select(row - 1, col);
         break;
       case 'ArrowDown':
+        if (ctrl) jump(1, 0);
+        else this.select(down, col);
+        break;
       case 'Enter':
-        this.select(e.shiftKey && e.key === 'Enter' ? row - 1 : down, col);
+        this.select(e.shiftKey ? row - 1 : down, col);
         break;
       case 'ArrowLeft':
-        this.select(row, col - 1);
+        if (ctrl) jump(0, -1);
+        else this.select(row, col - 1);
         break;
       case 'ArrowRight':
-        this.select(row, right);
+        if (ctrl) jump(0, 1);
+        else this.select(row, right);
+        break;
+      case 'End':
+        if (!ctrl) return;
+        {
+          const t = this.sheet.lastUsed();
+          this.select(t.row, t.col);
+        }
         break;
       case 'Tab':
         this.select(row, e.shiftKey ? col - 1 : right);
@@ -576,7 +661,7 @@ export class Editor {
         this.select(row - Math.floor(this.wrap.clientHeight / ROW_H) + 1, col);
         break;
       case 'Home':
-        this.select(e.ctrlKey ? 1 : row, 1);
+        this.select(ctrl ? 1 : row, 1);
         break;
       case 'F2':
         void this.startEdit(undefined, 'cell');
@@ -675,6 +760,9 @@ export class Editor {
     }
     // 確認が済むまでの間に同じセルで Delete・貼り付けをしたら、この確定の後に書く（先の入力で後の操作を上書きしない）
     const key = cellKey(ed.pos);
+    // 同じセルを続けて確定したら、後の入力を出し、全部の書き込みが済むまで残す
+    this.optimistic.set(key, { value, n: (this.optimistic.get(key)?.n ?? 0) + 1 });
+    this.render();
     const done = (async () => {
       const addr = toAddr(ed.pos.row, ed.pos.col);
       const lost = (who?: string) => this.toast(`${who ?? '他の人'} さんが先に ${addr} を編集していたため、入力した「${value.slice(0, 30)}」は書き込みませんでした`);
@@ -703,6 +791,9 @@ export class Editor {
       await done;
     } finally {
       if (this.finishing.get(key) === done) this.finishing.delete(key);
+      const o = this.optimistic.get(key);
+      if (o && --o.n <= 0) this.optimistic.delete(key);
+      this.render();
     }
   }
 

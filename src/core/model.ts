@@ -21,7 +21,8 @@ export interface Cell {
 export const isError = (v: unknown): v is ErrorValue =>
   typeof v === 'object' && v !== null && typeof (v as ErrorValue).error === 'string';
 
-const ROW_SHIFT = 16384; // Excel の最大列数
+// 列は 1〜16384（XFD）なので、16384 だと XFD 列と次の行の0列目が同じキーになる。1つ大きい2の累乗にする
+const ROW_SHIFT = 32768;
 
 export class Sheet {
   cells = new Map<number, Cell>();
@@ -51,7 +52,60 @@ export class Sheet {
   *entries(): Generator<[number, number, Cell]> {
     for (const [k, c] of this.cells) yield [Math.floor(k / ROW_SHIFT), k % ROW_SHIFT, c];
   }
+
+  /** 値か数式のあるセル（表示形式だけのセルは空とみなす。Excel の Ctrl+矢印と同じ） */
+  filled(row: number, col: number): boolean {
+    const c = this.get(row, col);
+    return !!c && (c.v !== null || !!c.f);
+  }
+
+  /**
+   * Ctrl+矢印の行き先（Excel と同じ）。
+   * 今のセルと隣が両方埋まっていれば、続いているデータの端へ。
+   * そうでなければ次に埋まっているセルへ。無ければシートの端へ。
+   */
+  jump(row: number, col: number, dRow: number, dCol: number): { row: number; col: number } {
+    const inside = (r: number, c: number) => r >= 1 && c >= 1 && r <= MAX_ROW && c <= MAX_COL;
+    let r = row + dRow;
+    let c = col + dCol;
+    if (!inside(r, c)) return { row, col };
+    if (this.filled(row, col) && this.filled(r, c)) {
+      while (inside(r + dRow, c + dCol) && this.filled(r + dRow, c + dCol)) {
+        r += dRow;
+        c += dCol;
+      }
+      return { row: r, col: c };
+    }
+    // 次に埋まっているセル。1セルずつ進むと、最終行からの Ctrl+↑ で100万回調べることになるので、
+    // 埋まっているセルの中から同じ列（行）で一番近いものを探す
+    let best = Infinity;
+    for (const [cr, cc, cell] of this.entries()) {
+      if (cell.v === null && !cell.f) continue;
+      const d = dRow ? (cc === col ? (cr - row) * dRow : -1) : cr === row ? (cc - col) * dCol : -1;
+      if (d > 0 && d < best) best = d;
+    }
+    if (best !== Infinity) return { row: row + best * dRow, col: col + best * dCol };
+    return {
+      row: dRow > 0 ? MAX_ROW : dRow < 0 ? 1 : row,
+      col: dCol > 0 ? MAX_COL : dCol < 0 ? 1 : col,
+    };
+  }
+
+  /** Ctrl+End の行き先：値か数式のある最後の行と最後の列 */
+  lastUsed(): { row: number; col: number } {
+    let row = 1;
+    let col = 1;
+    for (const [r, c, cell] of this.entries()) {
+      if (cell.v === null && !cell.f) continue;
+      if (r > row) row = r;
+      if (c > col) col = c;
+    }
+    return { row, col };
+  }
 }
+
+const MAX_ROW = 1048576;
+const MAX_COL = 16384;
 
 export class Workbook {
   sheets: Sheet[] = [];

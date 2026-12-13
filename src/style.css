@@ -426,6 +426,11 @@ button:disabled {
   border-left: 6px solid transparent;
   border-top: 6px solid #e0b100;
 }
+/* 確定したが、他の人と重なっていないかの確認を待っているセル */
+.c.typed {
+  color: #6b7a6b;
+  font-style: italic;
+}
 .c.locked {
   background: color-mix(in srgb, var(--peer) 14%, white);
   cursor: not-allowed;
