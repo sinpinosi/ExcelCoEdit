@@ -413,3 +413,90 @@ describe('共同編集のセッション', () => {
     expect(await s.save()).toMatchObject({ ok: false, reason: 'readonly' });
   });
 });
+
+describe('自動保存', () => {
+  const backups = async (root: MemDir) => (await (await (await root.getDir('売上.xlsx.coedit')).getDir('backup')).list()).length;
+
+  it('編集が続いている間は書き戻さず、手が止まって1分たったら書き戻す', async () => {
+    const { t, root, sessions: [a] } = await setup(['a']);
+    await a.commit(P(1, 1), '5');
+    expect(await a.autoSave()).toBeNull(); // 編集した直後
+    t.now += 30_000;
+    expect(await a.autoSave()).toBeNull(); // まだ1分たっていない
+    t.now += 30_000;
+    expect(await a.autoSave()).toMatchObject({ ok: true });
+    expect(await a.hasUnsaved()).toBe(false);
+    expect(await backups(root)).toBe(1); // 初めての書き戻しなので控えを作る
+    expect(await a.autoSave()).toBeNull(); // 変更が無ければ何もしない
+  });
+
+  it('編集が続いていても、5分たったら書き戻す', async () => {
+    const { t, sessions: [a] } = await setup(['a']);
+    let savedAt = -1;
+    for (let i = 0; i < 10 && savedAt < 0; i++) {
+      await a.commit(P(1, 1), String(10 + i));
+      if ((await a.autoSave())?.ok) savedAt = i;
+      t.now += 59_000; // 1分たたないうちに次の編集
+    }
+    expect(savedAt).toBe(6); // 最初の変更から 59秒×6 = 5分54秒（5分を過ぎた最初の確認）
+    expect(await a.hasUnsaved()).toBe(false);
+  });
+
+  it('自動保存の控えは30分おき、手で保存したときは毎回作る', async () => {
+    const { t, root, sessions: [a] } = await setup(['a']);
+    const autoAfterEdit = async (v: string) => {
+      await a.commit(P(1, 1), v);
+      t.now += 60_000;
+      return a.autoSave();
+    };
+    expect(await autoAfterEdit('1')).toMatchObject({ ok: true });
+    expect(await backups(root)).toBe(1);
+    t.now += 1_000; // 控えの名前は秒まで。同じ秒にしない
+    expect(await autoAfterEdit('2')).toMatchObject({ ok: true, backup: '' });
+    expect(await backups(root)).toBe(1);
+    t.now += 30 * 60_000;
+    expect(await autoAfterEdit('3')).toMatchObject({ ok: true });
+    expect(await backups(root)).toBe(2);
+    t.now += 1_000;
+    await a.commit(P(1, 1), '4');
+    expect(await a.save()).toMatchObject({ ok: true });
+    expect(await backups(root)).toBe(3);
+  });
+  it('.xlsx が外で変更されているときは、気づいた後は自動で書き戻そうとしない', async () => {
+    const { t, root, sessions: [a] } = await setup(['a']);
+    await a.commit(P(1, 1), '5');
+    t.now += 1_000;
+    await root.write('売上.xlsx', await sampleXlsx()); // Excel で直接保存された
+    t.now += 60_000;
+    // 最初の1回で外の変更に気づき、その後は利用者が上書きを選ぶまで試さない
+    expect(await a.autoSave()).toMatchObject({ ok: false, reason: 'conflict' });
+    expect(a.externalChange).toBe(true);
+    t.now += 60_000;
+    expect(await a.autoSave()).toBeNull();
+  });
+
+  it('時計が1時間進んだ人の編集があっても、手が止まって1分で書き戻す', async () => {
+    const { t, sessions: [a, b] } = await setup(['a', 'b'], { skews: [0, 3_600_000] });
+    await b.commit(P(1, 1), '5');
+    await a.tick();
+    t.now += 60_000;
+    expect(await a.autoSave()).toMatchObject({ ok: true });
+  });
+
+  it('控えのフォルダにある別のファイルは、控えとして数えず消さない', async () => {
+    const { t, root, sessions: [a] } = await setup(['a']);
+    const bdir = await (await root.getDir('売上.xlsx.coedit')).getDir('backup');
+    await a.commit(P(1, 1), '1');
+    t.now += 60_000;
+    expect(await a.autoSave()).toMatchObject({ ok: true });
+    t.now += 29 * 60_000;
+    await bdir.write('売上_メモ.xlsx', toBytes('x')); // 新しい日付の別のファイル
+    t.now += 2 * 60_000;
+    await a.commit(P(1, 1), '2');
+    t.now += 60_000;
+    const r = await a.autoSave();
+    expect(r).toMatchObject({ ok: true });
+    expect(r && r.ok && r.backup).toBeTruthy(); // 前の控えから30分たったので作る
+    expect((await bdir.list()).map((e) => e.name)).toContain('売上_メモ.xlsx');
+  });
+});

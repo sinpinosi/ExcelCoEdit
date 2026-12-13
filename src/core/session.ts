@@ -55,6 +55,7 @@ interface SaveState {
 }
 
 export type SaveResult =
+  /** backup: 作った控えの名前（自動保存で控えを作らなかったときは空） */
   | { ok: true; backup: string }
   | { ok: false; reason: 'readonly' | 'busy' | 'conflict' | 'nothing'; detail?: string };
 
@@ -148,6 +149,26 @@ function concat(a: Uint8Array, b: Uint8Array) {
   return r;
 }
 
+/** 自動保存の間隔。ファイルサーバへの書き込みを減らしつつ、Excel 側へ数分で反映する */
+export const AUTOSAVE = {
+  /** 書き戻すかどうかを確かめる間隔 */
+  checkMs: 60 * 1000,
+  /** 最後の編集からこれだけたったら書き戻す */
+  idleMs: 60 * 1000,
+  /** 編集が続いていても、これだけたったら書き戻す */
+  maxWaitMs: 5 * 60 * 1000,
+  /** 自動保存で控えを作る間隔 */
+  backupGapMs: 30 * 60 * 1000,
+  /** 残す控えの数（30分おきなら約10時間分） */
+  keepBackups: 20,
+};
+
+/** name が「base_YYYYMMDD-HHMMSS.ext」（stamp で作った控えの名前）か */
+function isBackupOf(name: string, base: string, ext: string) {
+  if (!name.startsWith(base + '_') || !name.endsWith(ext)) return false;
+  return /^\d{8}-\d{6}$/.test(name.slice(base.length + 1, name.length - ext.length));
+}
+
 function stamp(d = new Date()) {
   const z = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}`;
@@ -202,6 +223,10 @@ export class Session {
   private timer: ReturnType<typeof setInterval> | null = null;
   private autosaveTimer: ReturnType<typeof setInterval> | null = null;
   private ticking = false;
+  /** 誰かが最後に編集した時刻（ファイルサーバの時計） */
+  private lastEditAt = 0;
+  /** 書き戻していない変更に最初に気づいた時刻（0 は無し） */
+  private unsavedSince = 0;
 
   constructor(o: SessionOptions) {
     this.dir = o.dir;
@@ -294,11 +319,33 @@ export class Session {
     await this.pullPresence();
   }
 
-  /** 1秒ごとの読み書きと、5分ごとの自動保存を始める */
-  start(intervalMs = 1000, autosaveMs = 5 * 60 * 1000) {
+  /** 1秒ごとの読み書きと、1分ごとの自動保存の確認を始める */
+  start(intervalMs = 1000, autosaveCheckMs = AUTOSAVE.checkMs) {
     this.stop();
     this.timer = setInterval(() => void this.tick(), intervalMs);
-    if (autosaveMs > 0) this.autosaveTimer = setInterval(() => void this.save().catch(() => {}), autosaveMs);
+    if (autosaveCheckMs > 0) this.autosaveTimer = setInterval(() => void this.autoSave().catch(() => {}), autosaveCheckMs);
+  }
+
+  /**
+   * 自動保存。ファイルサーバに .xlsx を丸ごと書くので、毎回は書かない。
+   * 書き戻していない変更があり、最後の編集から idleMs たった（手が止まった）か、
+   * 変更に気づいてから maxWaitMs たった（編集が続いている）ときだけ書き戻す。
+   */
+  async autoSave(): Promise<SaveResult | null> {
+    // 外で変更されているときは、利用者が上書きを選ぶまで試さない（毎分ロックを書いて失敗するだけになる）
+    if (this.readOnlyReasons.length || this.externalChange) return null;
+    if (!(await this.hasUnsaved())) {
+      this.unsavedSince = 0;
+      return null;
+    }
+    const now = this.serverNow();
+    if (!this.unsavedSince) this.unsavedSince = now;
+    const idle = now - this.lastEditAt >= AUTOSAVE.idleMs;
+    const waited = now - this.unsavedSince >= AUTOSAVE.maxWaitMs;
+    if (!idle && !waited) return null;
+    const r = await this.save(false, true);
+    if (r.ok || r.reason === 'nothing') this.unsavedSince = 0;
+    return r;
   }
   stop() {
     if (this.timer) clearInterval(this.timer);
@@ -330,6 +377,8 @@ export class Session {
   private applyOp(op: Op, changed: CellPos[]) {
     const k = posKey(op);
     const cur = this.stamps.get(k);
+    // 時計が進んだ人の op で先の時刻にならないよう、今の時刻までに抑える
+    this.lastEditAt = Math.max(this.lastEditAt, Math.min(op.ts, this.serverNow()));
     if (cur && !later(op, cur)) return;
     const sh = this.loaded.wb.sheet(op.sheet);
     if (!sh) return;
@@ -592,8 +641,9 @@ export class Session {
   /**
    * .xlsx に書き戻す。save.lock を取れた1人だけが行う。
    * force: .xlsx が外で変更されていても上書きする（利用者が確かめたとき）
+   * auto: 自動保存から呼ぶとき。控えは前の控えから backupGapMs たったときだけ作る
    */
-  async save(force = false): Promise<SaveResult> {
+  async save(force = false, auto = false): Promise<SaveResult> {
     if (this.readOnlyReasons.length) return { ok: false, reason: 'readonly', detail: this.readOnlyReasons.join('\n') };
     await this.pullOps();
     if (!force && !(await this.hasUnsaved())) return { ok: false, reason: 'nothing' };
@@ -632,9 +682,13 @@ export class Session {
 
       const base = this.fileName.replace(/\.[^.]+$/, '');
       const ext = this.fileName.slice(base.length);
-      const backup = `${base}_${stamp(new Date(this.serverNow()))}${ext}`;
-      await this.backupDir.write(backup, cur.bytes);
-      await this.pruneBackups(base, 20);
+      // 手で保存したとき・上書きするときは必ず控えを作る。自動保存では間を空ける
+      let backup = '';
+      if (!auto || force || this.serverNow() - (await this.lastBackupAt(base, ext)) >= AUTOSAVE.backupGapMs) {
+        backup = `${base}_${stamp(new Date(this.serverNow()))}${ext}`;
+        await this.backupDir.write(backup, cur.bytes);
+        await this.pruneBackups(base, ext, AUTOSAVE.keepBackups);
+      }
 
       const value = (p: CellPos): Value => {
         const sh = this.loaded.wb.sheet(p.sheet);
@@ -658,11 +712,23 @@ export class Session {
     }
   }
 
-  private async pruneBackups(base: string, keep: number) {
-    const names = (await this.backupDir.list())
-      .filter((e) => e.kind === 'file' && e.name.startsWith(base + '_'))
+  /** このファイルの控えの名前（古い順）。「売上_メモ.xlsx」や「売上_2024.xlsx」の控えは含めない */
+  private async backupNames(base: string, ext: string): Promise<string[]> {
+    return (await this.backupDir.list())
+      .filter((e) => e.kind === 'file' && isBackupOf(e.name, base, ext))
       .map((e) => e.name)
       .sort();
+  }
+
+  /** いちばん新しい控えの更新時刻（無ければ 0） */
+  private async lastBackupAt(base: string, ext: string): Promise<number> {
+    let max = 0;
+    for (const n of await this.backupNames(base, ext)) max = Math.max(max, (await this.backupDir.lastModified(n)) ?? 0);
+    return max;
+  }
+
+  private async pruneBackups(base: string, ext: string, keep: number) {
+    const names = await this.backupNames(base, ext);
     for (const n of names.slice(0, Math.max(0, names.length - keep))) await this.backupDir.remove(n);
   }
 }
