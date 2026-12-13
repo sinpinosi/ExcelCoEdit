@@ -8,6 +8,7 @@
 import ExcelJS from 'exceljs';
 import { jsDateToSerial } from './format';
 import { type Cell, type Value, Sheet, Workbook, addXlfn, isError } from './model';
+import { BASE_FONT_PT, readStyle, themeColors } from './style';
 
 export interface Loaded {
   wb: Workbook;
@@ -117,29 +118,66 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
     throw new BrokenXlsxError(fileName);
   }
   const wb = new Workbook();
+  const theme = themeColors(book);
   book.eachSheet((ws) => {
     expandSharedFormulas(ws);
     const sh = new Sheet(ws.name);
     sh.hidden = ws.state !== 'visible';
     sh.merges = [...((ws.model as any).merges ?? [])];
-    ws.eachRow({ includeEmpty: false }, (row, r) =>
-      row.eachCell({ includeEmpty: false }, (cell, c) => {
+    // 書式だけの空のセルも読むため、ExcelJS の行・セルの配列を直接たどる（eachCell の includeEmpty は空のセルを作ってしまう）
+    ((ws as any)._rows as (ExcelJS.Row | undefined)[]).forEach((row) => {
+      if (!row) return;
+      const r = row.number;
+      ((row as any)._cells as (ExcelJS.Cell | undefined)[]).forEach((cell) => {
+        if (!cell) return;
+        const c = Number(cell.col);
         if (cell.isMerged && cell.master !== cell) return;
+        const st = readStyle(cell, theme);
+        if (st) sh.styles.set(Sheet.key(r, c), st);
+        if (cell.type === ExcelJS.ValueType.Null) return;
         const raw = cell.value as any;
         const fmt = cell.numFmt && cell.numFmt !== 'General' ? cell.numFmt : undefined;
         const out: Cell = { v: fromExcelValue(raw) };
         if (raw && typeof raw === 'object' && typeof cell.formula === 'string' && cell.formula) out.f = cell.formula;
         if (fmt) out.fmt = fmt;
         if (out.v !== null || out.f || out.fmt) sh.set(r, c, out);
-      }),
-    );
+      });
+    });
     for (let c = 1; c <= Math.max(ws.columnCount, sh.maxCol); c++) {
       const w = ws.getColumn(c).width;
       if (w) sh.colWidths.set(c, w);
     }
     wb.sheets.push(sh);
   });
+  dropDefaultFont(wb);
   return { wb, book, readOnlyReasons: check.readOnlyReasons };
+}
+
+/**
+ * ブックの既定のフォント（名前・大きさ）と同じ指定は消す。
+ * Excel は書式なしのセルも既定のフォントで出すが、画面では書式なしのセルは画面のフォントで出すので、
+ * 既定のフォントを付けたセルだけ字体が変わって見えないようにする。
+ * ExcelJS は読み込んだ後に styles.xml の既定を捨てるので、セルで一番多く使われているものを既定とみなす
+ */
+function dropDefaultFont(wb: Workbook) {
+  const names = new Map<string, number>();
+  const sizes = new Map<number, number>();
+  for (const sh of wb.sheets)
+    for (const st of sh.styles.values()) {
+      if (st.font) names.set(st.font, (names.get(st.font) ?? 0) + 1);
+      if (st.size) sizes.set(st.size, (sizes.get(st.size) ?? 0) + 1);
+    }
+  const top = <T>(m: Map<T, number>) => [...m].sort((a, b) => b[1] - a[1])[0]?.[0];
+  const name = top(names);
+  const size = top(sizes);
+  for (const sh of wb.sheets)
+    for (const [k, st] of sh.styles) {
+      if (st.font === name) delete st.font;
+      // 大きさは既定に対する比で持ち直す（既定が 10pt のブックでも、既定の文字を画面の標準の大きさにする）
+      if (st.size === size) delete st.size;
+      else if (st.size && size) st.size = Math.round(((st.size * BASE_FONT_PT) / size) * 100) / 100;
+      if (!Object.keys(st).length) sh.styles.delete(k);
+    }
 }
 
 /* ---------- 書き戻し ---------- */

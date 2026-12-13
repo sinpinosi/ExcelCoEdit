@@ -3,6 +3,7 @@
  * 編集の記録（ops）には入力した文字列そのものを残し、当てるときにここで解釈する。
  */
 import { dateToSerial } from './format';
+import type { CellStyle } from './style';
 
 export interface ErrorValue {
   error: string;
@@ -28,6 +29,8 @@ export class Sheet {
   cells = new Map<number, Cell>();
   merges: string[] = [];
   colWidths = new Map<number, number>();
+  /** ファイルの書式（表示だけに使う。値の編集では変わらない） */
+  styles = new Map<number, CellStyle>();
   maxRow = 0;
   maxCol = 0;
   hidden = false;
@@ -48,6 +51,9 @@ export class Sheet {
     this.cells.set(k, cell);
     if (row > this.maxRow) this.maxRow = row;
     if (col > this.maxCol) this.maxCol = col;
+  }
+  style(row: number, col: number): CellStyle | undefined {
+    return this.styles.get(Sheet.key(row, col));
   }
   *entries(): Generator<[number, number, Cell]> {
     for (const [k, c] of this.cells) yield [Math.floor(k / ROW_SHIFT), k % ROW_SHIFT, c];

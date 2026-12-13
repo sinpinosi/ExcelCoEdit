@@ -11,6 +11,7 @@ import { MergeSession } from '../core/mergeSession';
 import { type CellInput, type CellPos, type PeerPresence, type SaveResult, Session } from '../core/session';
 import { type FormulaRef, type PointedRef, REF_COLORS, findRefs, pointSpan, refColors } from '../core/refs';
 import { parseTsv, toTsv } from '../core/tsv';
+import { styleCss } from '../core/style';
 import { chooseConflicts } from './mergeDialog';
 
 const ROW_H = 22;
@@ -416,7 +417,7 @@ export class Editor {
         if (ev.link) title = `${ev.link}（Ctrl+クリックで開く）`;
       }
       const lock = lockAt.get(`${row},${col}`);
-      let style = `left:${x}px;top:${y}px;width:${wpx}px;height:${hpx}px;`;
+      let style = `left:${x}px;top:${y}px;width:${wpx}px;height:${hpx}px;` + styleCss(sh.style(row, col), !!m);
       const attrs: Record<string, string> = { 'data-addr': toAddr(row, col) };
       if (lock) {
         cls += ' locked';

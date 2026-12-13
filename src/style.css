@@ -400,7 +400,9 @@ button:disabled {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: clip;
-  background: #fff;
+  /* ファイルの塗り・文字色（--fill・--fc）。編集中・未対応・エラーなどの状態の色はこれより優先する */
+  background: var(--fill, #fff);
+  color: var(--fc, inherit);
 }
 .c.num {
   text-align: right;
@@ -418,6 +420,7 @@ button:disabled {
 }
 .c.unsup {
   background: #fff8e1;
+  color: var(--text, #222);
 }
 .c.unsup::after {
   content: '';
@@ -434,6 +437,7 @@ button:disabled {
 }
 .c.locked {
   background: color-mix(in srgb, var(--peer) 14%, white);
+  color: var(--text, #222);
   cursor: not-allowed;
 }
 .c.locked::before {
