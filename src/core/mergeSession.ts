@@ -95,6 +95,21 @@ export class MergeSession extends Session {
   }
 
   override async commit(pos: CellPos, input: string) {
+    const p = this.applyLocal(pos, input);
+    if (!p) return;
+    this.engine.invalidate();
+    this.onCells([p]);
+  }
+
+  override async commitMany(items: { pos: CellPos; input: string }[]) {
+    const changed = items.map((it) => this.applyLocal(it.pos, it.input)).filter((p): p is CellPos => !!p);
+    if (!changed.length) return;
+    this.engine.invalidate();
+    this.onCells(changed);
+  }
+
+  /** 手元のブックに当てて、変更の一覧を更新する */
+  private applyLocal(pos: CellPos, input: string): CellPos | undefined {
     if (!validPos(pos)) return;
     const sh = this.loaded.wb.sheet(pos.sheet);
     if (!sh) return;
@@ -109,8 +124,7 @@ export class MergeSession extends Session {
     const now = sh.get(p.row, p.col);
     if (cellToInput(now) === base && now?.fmt === baseFmt) this.edits.delete(k);
     else this.edits.set(k, { pos: p, base, baseFmt });
-    this.engine.invalidate();
-    this.onCells([p]);
+    return p;
   }
 
   override async hasUnsaved(): Promise<boolean> {

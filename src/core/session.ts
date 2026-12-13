@@ -523,6 +523,32 @@ export class Session {
     }
   }
 
+  /** 複数のセルをまとめて確定する（範囲の Delete・貼り付け）。記録ファイルへは1回で書く */
+  async commitMany(items: { pos: CellPos; input: string }[]) {
+    const ok = items.filter((it) => validPos(it.pos));
+    if (!ok.length) return;
+    const changed: CellPos[] = [];
+    await this.serial(async () => {
+      const now = this.serverNow();
+      let text = '';
+      for (const { pos, input } of ok) {
+        const cur = this.stamps.get(posKey(pos));
+        const ts = Math.max(now, cur ? cur.ts + 1 : 0);
+        const op: Op = { sheet: pos.sheet, row: pos.row, col: pos.col, ts, user: this.id, seq: ++this.seq, input };
+        this.applyOp(op, changed);
+        text += JSON.stringify(op) + '\n';
+      }
+      this.engine.invalidate();
+      const name = this.id + '.jsonl';
+      const before = (await this.opsDir.size(name)) ?? 0;
+      const tail = before > 0 ? (await this.opsDir.readFrom(name, before - 1))?.bytes : undefined;
+      const lead = tail?.length && tail[tail.length - 1] !== 0x0a ? '\n' : '';
+      await this.opsDir.append(name, toBytes(lead + text));
+      if ((this.readOffsets.get(this.id) ?? 0) === before) this.readOffsets.set(this.id, (await this.opsDir.size(name)) ?? 0);
+    });
+    this.onCells(changed);
+  }
+
   private pullOps() {
     return this.serial(() => this.pullOpsNow());
   }

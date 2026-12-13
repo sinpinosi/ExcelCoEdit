@@ -625,3 +625,9 @@ button:disabled {
 .merge-actions .primary:hover:not(:disabled) {
   background: #156a2e;
 }
+.my-range {
+  border: 0 solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  pointer-events: none;
+  z-index: 2;
+}

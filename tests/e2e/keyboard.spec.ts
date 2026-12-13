@@ -111,3 +111,94 @@ test('realtime で入力して Enter を押すと、重なりの確認を待た�
   await expect(cell(page, 'B2')).not.toHaveClass(/typed/, { timeout: 5000 });
   await expect(cell(page, 'B2')).toHaveText('42');
 });
+
+/* ---------- 範囲選択（2方式とも） ---------- */
+
+/** 表にコピー・貼り付けのイベントを送る（本物のクリップボードを使わない） */
+async function copyText(page: Page): Promise<string> {
+  return page.evaluate(() => {
+    const dt = new DataTransfer();
+    document.querySelector('[data-test=grid]')!.dispatchEvent(new ClipboardEvent('copy', { clipboardData: dt, bubbles: true, cancelable: true }));
+    return dt.getData('text/plain');
+  });
+}
+async function pasteText(page: Page, text: string) {
+  await page.evaluate((text) => {
+    const dt = new DataTransfer();
+    dt.setData('text/plain', text);
+    document.querySelector('[data-test=grid]')!.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  }, text);
+}
+
+for (const mode of ['save', 'realtime'] as const) {
+  test(`[${mode}] Shift+矢印で範囲を選び、Delete でまとめて消す`, async ({ page }) => {
+    await open(page, mode);
+    await cell(page, 'B2').click();
+    await page.keyboard.press('Shift+ArrowDown');
+    await page.keyboard.press('Shift+ArrowRight');
+    await expect(page.locator('.my-range')).toHaveCount(1);
+    await expect(page.locator('.ch.on')).toHaveText(['B', 'C']);
+    await expect(page.locator('.rh.on')).toHaveText(['2', '3']);
+    await page.keyboard.press('Delete');
+    for (const a of ['B2', 'C2', 'B3', 'C3']) await expect(cell(page, a)).toHaveText('');
+    await expect(cell(page, 'D2')).toHaveText('0');
+    await expect(cell(page, 'A2')).toHaveText('りんご');
+    // 範囲の中で Enter を押すと範囲の中を回る
+    await page.keyboard.press('Enter');
+    await expect(addr(page)).toHaveText('B3');
+    await page.keyboard.press('Enter');
+    await expect(addr(page)).toHaveText('C2');
+    // 矢印キーで範囲が外れる
+    await page.keyboard.press('ArrowDown');
+    await expect(page.locator('.my-range')).toHaveCount(0);
+  });
+
+  test(`[${mode}] 範囲を選んだまま入力して Enter を押すと、範囲の中を回る`, async ({ page }) => {
+    await open(page, mode);
+    await cell(page, 'F2').click();
+    await cell(page, 'G3').click({ modifiers: ['Shift'] });
+    for (const v of ['1', '2', '3']) {
+      await page.keyboard.type(v);
+      await page.keyboard.press('Enter');
+    }
+    await expect(addr(page)).toHaveText('G3');
+    await expect(page.locator('.my-range')).toHaveCount(1);
+    await expect(cell(page, 'F2')).toHaveText('1');
+    await expect(cell(page, 'F3')).toHaveText('2');
+    await expect(cell(page, 'G2')).toHaveText('3');
+  });
+
+  test(`[${mode}] 列見出しのクリックで列を選び、値のある所までコピーする`, async ({ page }) => {
+    await open(page, mode);
+    await page.locator('.ch', { hasText: /^B$/ }).click();
+    await expect(page.locator('.my-range')).toHaveCount(1);
+    expect(await copyText(page)).toBe('単価\r\n120\r\n80\r\n\r\n');
+    await cell(page, 'A1').click();
+    await page.keyboard.press('Shift+ArrowRight');
+    expect(await copyText(page)).toBe('商品\t単価\r\n');
+    // 1セルだけなら改行を付けない
+    await cell(page, 'A2').click();
+    expect(await copyText(page)).toBe('りんご');
+    // 選んだ範囲が空でも、範囲の大きさのままコピーする（貼り付け先を空白で上書きできる）
+    await cell(page, 'F6').click();
+    await cell(page, 'G7').click({ modifiers: ['Shift'] });
+    expect(await copyText(page)).toBe('\t\r\n\t\r\n');
+  });
+
+  test(`[${mode}] 貼り付けは左上から置き、値1つなら選んだ範囲を埋める`, async ({ page }) => {
+    await open(page, mode);
+    await cell(page, 'A6').click();
+    await pasteText(page, 'x\ty\r\n1\t2\r\n');
+    await expect(cell(page, 'A6')).toHaveText('x');
+    await expect(cell(page, 'B6')).toHaveText('y');
+    await expect(cell(page, 'A7')).toHaveText('1');
+    await expect(cell(page, 'B7')).toHaveText('2');
+    // 貼った範囲が選ばれている
+    await expect(page.locator('.rh.on')).toHaveText(['6', '7']);
+    await cell(page, 'A9').click();
+    await cell(page, 'B10').click({ modifiers: ['Shift'] });
+    await pasteText(page, 'z');
+    for (const a of ['A9', 'B9', 'A10', 'B10']) await expect(cell(page, a)).toHaveText('z');
+    await expect(cell(page, 'C9')).toHaveText('');
+  });
+}
