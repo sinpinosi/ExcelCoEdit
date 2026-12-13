@@ -1,0 +1,262 @@
+/**
+ * save 方式：保存するときだけファイルサーバを読み書きする。
+ *
+ * - 開く：.xlsx を読むだけ（ops・presence・state.json は使わない。定期の読み書きもしない）
+ * - 編集：手元のブックに当てるだけ。セルごとに「最初に触る前の入力」を覚えておく
+ * - 保存：save.lock を取り、.xlsx の更新時刻を見る
+ *     変わっていない → 自分の変更を書く
+ *     変わっている   → 読み直して3方向で比べる（merge.ts）。相手だけ・自分だけの変更はそのまま合わせ、
+ *                      同じセルを両方が違う値にしていたら、ロックを外して利用者に選ばせ、もう一度最初から
+ * 他の人の選択中のセル・編集中の鍵は扱わない（同じセルの同時編集は保存のときに選ぶ）。
+ */
+import { Engine } from './formula';
+import { formatNumber } from './format';
+import { type Change, type Choice, type Choices, cellKey, changedCells, planMerge } from './merge';
+import { cellToInput } from './model';
+import { type CellPos, type SaveResult, Session, type SessionOptions, applyInput, validPos } from './session';
+import { readXlsx } from './xlsxio';
+
+export interface Conflict extends Change {
+  /** 画面に出す文字列（日付は日付で） */
+  mineText: string;
+  theirsText: string;
+}
+
+const show = (s: string | null, cell: Parameters<typeof cellToInput>[0]) =>
+  s === null ? '' : cellToInput(cell, (v, f) => formatNumber(v, f));
+
+/** 選んでもまた別の人に先を越されたときに、聞き直す回数の上限 */
+const MAX_ROUNDS = 5;
+
+export class MergeSession extends Session {
+  override readonly mode = 'save' as const;
+
+  /** 手元のブックを作った .xlsx の更新時刻 */
+  private fileModified = 0;
+  /** 自分が変えたセルと、最初に触る前の入力 */
+  private edits = new Map<string, { pos: CellPos; base: string }>();
+  private workReady = false;
+  /** 実行中の保存（保存の途中や、ぶつかったセルを選んでいる間は次の保存を待たせる） */
+  private running: Promise<SaveResult> | null = null;
+  /** 自動保存でぶつかったセルが見つかった（手で保存して選ぶまで自動保存しない） */
+  needsMerge = false;
+  /** 外で書き戻せない内容（グラフなど）が足されていた。手で保存して確かめ直すまで自動保存しない */
+  blockedReason = '';
+
+  /** ぶつかったセルを利用者に選ばせる。null なら取り消し */
+  resolveConflicts: (conflicts: Conflict[]) => Promise<Map<string, Choice> | null> = async () => null;
+  /** 新しい .xlsx を読み直してブックを差し替えた（画面はシートを取り直す） */
+  onReload: () => void = () => {};
+
+  constructor(o: SessionOptions) {
+    super(o);
+  }
+
+  override async open() {
+    const f = await this.dir.read(this.fileName);
+    if (!f) throw new Error(`${this.fileName} が見つかりません`);
+    this.loaded = await readXlsx(this.fileName, f.bytes);
+    this.engine = new Engine(this.loaded.wb);
+    this.fileModified = f.lastModified;
+  }
+
+  /** 定期の読み書きはせず、自動保存だけ */
+  override start() {
+    this.stop();
+    this.startAutosave();
+  }
+  override async leave() {
+    this.stop();
+  }
+  override async tick() {}
+
+  override async beginEdit(): Promise<boolean> {
+    return true;
+  }
+
+  override async commit(pos: CellPos, input: string) {
+    if (!validPos(pos)) return;
+    const sh = this.loaded.wb.sheet(pos.sheet);
+    if (!sh) return;
+    const p = { sheet: sh.name, row: pos.row, col: pos.col };
+    const k = cellKey(p);
+    const base = this.edits.get(k)?.base ?? cellToInput(sh.get(p.row, p.col));
+    applyInput(sh, p.row, p.col, input);
+    // 元の入力に戻したら、変更なしとして扱う
+    if (cellToInput(sh.get(p.row, p.col)) === base) this.edits.delete(k);
+    else this.edits.set(k, { pos: p, base });
+    this.engine.invalidate();
+    this.onCells([p]);
+  }
+
+  override async hasUnsaved(): Promise<boolean> {
+    return this.edits.size > 0;
+  }
+  get unsavedCount() {
+    return this.edits.size;
+  }
+
+  override async autoSave(): Promise<SaveResult | null> {
+    // ぶつかったセルは利用者が選ぶまで書けないので、毎回ロックを取って失敗しないようにする
+    if (this.running || this.readOnlyReasons.length || this.needsMerge || this.blockedReason || !this.edits.size) return null;
+    const r = await this.save(false, true);
+    this.onAutoSaved(r);
+    return r;
+  }
+
+  private async ensureWork() {
+    if (this.workReady) return;
+    this.work = await this.dir.getDir(this.fileName + '.coedit');
+    this.backupDir = await this.work.getDir('backup');
+    // ファイルサーバの時計との差を測る（save 方式は presence を書かないので、最初の保存の前にここで測る。
+    // 測らないままだと、他の人の save.lock を古いと見誤って取ってしまう）
+    const before = this.now();
+    await this.work.write('clock', new Uint8Array());
+    const lm = await this.work.lastModified('clock');
+    if (lm !== null) this.skew = lm - Math.round((before + this.now()) / 2);
+    this.workReady = true;
+  }
+
+  private inputAt(p: CellPos) {
+    return cellToInput(this.loaded.wb.sheet(p.sheet)?.get(p.row, p.col));
+  }
+
+  /** 新しい .xlsx と手元の変更を比べる */
+  private changesAgainst(next: Awaited<ReturnType<typeof readXlsx>>): { changes: Change[]; conflictsView: Map<string, Conflict> } {
+    const changes: Change[] = [];
+    const view = new Map<string, Conflict>();
+    for (const [key, e] of this.edits) {
+      const mineCell = this.loaded.wb.sheet(e.pos.sheet)?.get(e.pos.row, e.pos.col);
+      const ns = next.wb.sheet(e.pos.sheet);
+      const theirsCell = ns?.get(e.pos.row, e.pos.col);
+      const c: Change = { key, pos: e.pos, base: e.base, mine: cellToInput(mineCell), theirs: ns ? cellToInput(theirsCell) : null };
+      changes.push(c);
+      view.set(key, { ...c, mineText: show(c.mine, mineCell), theirsText: show(c.theirs, theirsCell) });
+    }
+    return { changes, conflictsView: view };
+  }
+
+  /**
+   * 新しい .xlsx を手元のブックにする。自分の変更のうち keep のセルだけを当て直し、基準を新しい .xlsx に進める。
+   * 戻り値は、相手の変更で値が変わったセルの数
+   */
+  private rebase(next: Awaited<ReturnType<typeof readXlsx>>, modified: number, keep: Change[], drop: Change[]): number {
+    const old = this.loaded.wb;
+    const pulled = changedCells(old, next.wb, new Set(this.edits.keys())).length;
+    for (const c of drop) this.edits.delete(c.key);
+    for (const c of keep) {
+      const ns = next.wb.sheet(c.pos.sheet)!;
+      const mine = old.sheet(c.pos.sheet)?.get(c.pos.row, c.pos.col);
+      ns.set(c.pos.row, c.pos.col, mine ? { ...mine } : undefined);
+      // これからは新しい .xlsx が基準（その後で相手がまた変えたら、そこからの差で比べる）
+      this.edits.set(c.key, { pos: { ...c.pos, sheet: ns.name }, base: c.theirs ?? '' });
+    }
+    this.loaded = next;
+    this.engine = new Engine(next.wb);
+    this.fileModified = modified;
+    this.onReload();
+    return pulled;
+  }
+
+  /**
+   * 保存する（Ctrl+S・保存ボタン・自動保存）。変更が無いときは、.xlsx が変わっていれば読み直すだけ。
+   * auto: 自動保存。ぶつかったセルがあれば選ばせずに止める
+   */
+  override async save(_force = false, auto = false): Promise<SaveResult> {
+    // 自動保存の途中で手で保存したら、終わるのを待ってから（2つ同時に走るとロックを自分で取り合う）
+    while (this.running) await this.running.catch(() => {});
+    const p = this.saveOnce(auto);
+    this.running = p;
+    try {
+      return await p;
+    } finally {
+      if (this.running === p) this.running = null;
+    }
+  }
+
+  private async saveOnce(auto: boolean): Promise<SaveResult> {
+    if (this.readOnlyReasons.length) return { ok: false, reason: 'readonly', detail: this.readOnlyReasons.join('\n') };
+    this.blockedReason = '';
+    const choices: Choices = new Map();
+    let pulled = 0;
+    let lost = 0;
+    for (let round = 0; round < MAX_ROUNDS; round++) {
+      if (!this.edits.size) {
+        // 書くものが無い：.xlsx が変わっていれば読み直して画面に出す（ロックは要らない）
+        const f = await this.dir.read(this.fileName);
+        if (f && f.lastModified !== this.fileModified) {
+          const next = await readXlsx(this.fileName, f.bytes);
+          // 読んでいる間に入力されたら、読み直すと消えてしまうので、書く流れに回す
+          if (this.edits.size) continue;
+          pulled += this.rebase(next, f.lastModified, [], []);
+        }
+        this.needsMerge = false;
+        return { ok: false, reason: 'nothing', pulled };
+      }
+      await this.ensureWork();
+      const lock = await this.takeLock();
+      if (!lock.ok) return lock.busy;
+      let conflicts: Conflict[] = [];
+      try {
+        const cur = await this.dir.read(this.fileName);
+        if (!cur) return { ok: false, reason: 'conflict', detail: `${this.fileName} が見つかりません` };
+        if (cur.lastModified !== this.fileModified) {
+          const next = await readXlsx(this.fileName, cur.bytes);
+          // 外（Excel など）でグラフ・ピボットなどが足されていたら、書き戻すと消えるので書かない
+          if (next.readOnlyReasons.length) {
+            this.blockedReason = `${this.fileName} が他で変更され、このツールでは保存できない内容になりました。\n${next.readOnlyReasons.join('\n')}`;
+            return { ok: false, reason: 'readonly', detail: this.blockedReason, pulled };
+          }
+          const { changes, conflictsView } = this.changesAgainst(next);
+          const plan = planMerge(changes, choices);
+          if (plan.conflicts.length) {
+            conflicts = plan.conflicts.map((c) => conflictsView.get(c.key)!);
+          } else {
+            // シートが無くなったセルは書けない（件数を知らせる）
+            lost += plan.dropMine.filter((c) => c.theirs === null).length;
+            pulled += this.rebase(next, cur.lastModified, plan.keepMine, plan.dropMine);
+            // 相手と同じ値だったなどで、書くものが無くなった
+            if (!this.edits.size) {
+              this.needsMerge = false;
+              return { ok: false, reason: 'nothing', pulled, lost };
+            }
+          }
+        }
+        if (!conflicts.length) {
+          const backup = await this.backupIfDue(cur.bytes, auto);
+          // 書いている間に入力されたセルを未保存のまま残すため、書く内容を控えておく
+          const snap = [...this.edits].map(([k, e]) => ({ k, pos: e.pos, input: this.inputAt(e.pos) }));
+          try {
+            this.fileModified = await this.writeBook(snap.map((x) => x.pos));
+          } catch (e) {
+            // 書き込みに失敗した：保存用のブックには書きかけの値が入っているので、今の .xlsx から作り直す
+            // （残すと、後で元に戻したセルの値が別の保存のときに書かれてしまう）
+            this.loaded.book = (await readXlsx(this.fileName, cur.bytes)).book;
+            throw e;
+          }
+          for (const x of snap) {
+            // 書いた値のままなら保存済み。変わっていたら、書いた値を基準にして未保存に残す
+            if (this.inputAt(x.pos) === x.input) this.edits.delete(x.k);
+            else this.edits.set(x.k, { pos: x.pos, base: x.input });
+          }
+          this.needsMerge = false;
+          return { ok: true, backup, pulled, lost };
+        }
+      } finally {
+        await this.releaseLock(lock.token);
+      }
+      // ぶつかった：ロックを外してから選んでもらう（選んでいる間、他の人の保存を止めない）
+      if (auto) {
+        this.needsMerge = true;
+        return { ok: false, reason: 'conflict', detail: `他の人と同じセルを変えています（${conflicts.length} 個）。保存を押して、どちらを残すか選んでください`, pulled };
+      }
+      const picked = await this.resolveConflicts(conflicts);
+      if (!picked) {
+        this.needsMerge = true;
+        return { ok: false, reason: 'cancelled', pulled };
+      }
+      for (const c of conflicts) choices.set(c.key, { choice: picked.get(c.key) ?? 'mine', theirs: c.theirs });
+    }
+    return { ok: false, reason: 'busy', detail: '他の人の保存が続いています', pulled };
+  }
+}

@@ -6,7 +6,9 @@ import { colToName, toAddr } from '../core/addr';
 import { formatNumber } from '../core/format';
 import { displayText, unsupportedIn } from '../core/formula';
 import { type Sheet, cellToInput, isError } from '../core/model';
-import { type CellPos, type PeerPresence, Session } from '../core/session';
+import { MergeSession } from '../core/mergeSession';
+import { type CellPos, type PeerPresence, type SaveResult, Session } from '../core/session';
+import { chooseConflicts } from './mergeDialog';
 
 const ROW_H = 22;
 const HEAD_H = 22;
@@ -69,7 +71,9 @@ export class Editor {
     this.build();
     this.useSheet(this.sheet);
     session.onCells = (cells) => {
-      this.unsaved = true;
+      // save 方式は手元の数だけで決まる（変更を元に戻したら未保存でなくなる）
+      if (session instanceof MergeSession) this.unsaved = session.unsavedCount > 0;
+      else this.unsaved = true;
       this.render();
       if (cells.some((c) => c.sheet.toLowerCase() === this.sheet.name.toLowerCase() && c.row === this.sel.row && c.col === this.sel.col))
         this.refreshBar();
@@ -79,14 +83,67 @@ export class Editor {
       this.render();
       this.renderPeople();
     };
+    if (session instanceof MergeSession) {
+      session.resolveConflicts = (c) => chooseConflicts(c);
+      session.onReload = () => this.reloadBook();
+    }
+    session.onAutoSaved = (r) => {
+      if (r.ok || r.reason === 'nothing') this.unsaved = this.stillUnsaved();
+      this.toastPulled(r);
+      this.refreshStatus();
+    };
     this.renderPeople();
     this.refreshStatus();
     void this.checkUnsaved();
     this.timers.push(setInterval(() => void this.checkUnsaved(), 5000));
+    document.addEventListener('keydown', this.onCtrlS, true);
   }
 
   destroy() {
     for (const t of this.timers) clearInterval(t);
+    document.removeEventListener('keydown', this.onCtrlS, true);
+  }
+
+  /** Ctrl+S：ブラウザの「ページを保存」を止めて、このファイルを保存する（編集中なら確定してから） */
+  private onCtrlS = (e: KeyboardEvent) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.key.toLowerCase() !== 's') return;
+    // 選ぶ画面を開いている間も、ブラウザの「ページを保存」は出さない
+    e.preventDefault();
+    if (document.querySelector('.merge-back')) return;
+    void this.save(false);
+  };
+
+  /** save 方式で .xlsx を読み直した：同じ名前のシートを選び直し、選択とスクロールはそのまま */
+  private reloadBook() {
+    const wb = this.session.workbook;
+    const sh = wb.sheet(this.sheet.name);
+    if (!sh || sh.hidden) {
+      this.useSheet(wb.sheets.find((s) => !s.hidden) ?? wb.sheets[0]);
+      return;
+    }
+    this.sheet = sh;
+    this.merges = sh.merges.map(parseRange).filter((m): m is Merge => !!m);
+    this.nRows = Math.max(sh.maxRow + 100, this.nRows);
+    this.nCols = Math.max(sh.maxCol + 10, this.nCols);
+    this.layoutCols();
+    this.renderTabs();
+    this.refreshBar();
+    this.render();
+  }
+
+  private toastPulled(r: SaveResult) {
+    if (r.lost) this.toast(`シートが無くなっていたため、${r.lost} 個のセルの変更は保存できませんでした`, 6000);
+    else if (r.pulled) this.toast(`他の人の変更 ${r.pulled} 個を画面に反映しました`, 4000);
+  }
+
+  /** 保存し終えた後も未保存が残っているか（save 方式で、保存中に入力したセル） */
+  private stillUnsaved() {
+    return this.session instanceof MergeSession && this.session.unsavedCount > 0;
+  }
+
+  /** セルを入力している途中か（閉じる前の確認に使う） */
+  get isEditing() {
+    return !!this.edit;
   }
 
   /* ---------- 組み立て ---------- */
@@ -343,6 +400,11 @@ export class Editor {
   }
 
   private renderPeople() {
+    // save 方式は他の人の位置を読まない
+    if (this.session.mode === 'save') {
+      this.people.hidden = true;
+      return;
+    }
     const me = `<span class="person me" style="--peer:${this.session.color}" title="自分">${esc(this.session.name)}（自分）</span>`;
     this.people.innerHTML =
       me +
@@ -359,7 +421,16 @@ export class Editor {
     const s = this.session;
     const msgs: string[] = [];
     if (s.readOnlyReasons.length) {
-      msgs.push(`<b>読み取り専用</b>：このファイルは書き戻せません。<br>${s.readOnlyReasons.map(esc).join('<br>')}<br>（編集は他の人の画面には届きますが、.xlsx には保存されません）`);
+      const note = s.mode === 'save' ? '（編集はこの画面の中だけで、.xlsx には保存されません）' : '（編集は他の人の画面には届きますが、.xlsx には保存されません）';
+      msgs.push(`<b>読み取り専用</b>：このファイルは書き戻せません。<br>${s.readOnlyReasons.map(esc).join('<br>')}<br>${note}`);
+    }
+    if (s instanceof MergeSession && s.blockedReason) {
+      msgs.push(
+        `<b>保存できません</b>：${esc(s.blockedReason).replace(/\n/g, '<br>')}<br>（変更はこの画面に残っています。Excel で直したら「保存」をもう一度押してください）`,
+      );
+    }
+    if (s instanceof MergeSession && s.needsMerge) {
+      msgs.push(`<b>自動保存を止めています</b>：他の人と同じセルを変えています。「保存」（Ctrl+S）を押して、残す値を選んでください。`);
     }
     if (s.externalChange) {
       msgs.push(
@@ -372,7 +443,8 @@ export class Editor {
       if (confirm(`外で変更された内容を消して、${this.fileName()} を上書きします。よろしいですか？（上書き前の控えは残ります）`)) void this.save(true);
     });
     this.saveBtn.disabled = this.saving || s.readOnlyReasons.length > 0;
-    this.status.textContent = this.saving ? '保存中…' : this.unsaved ? '未保存の変更あり' : '保存済み';
+    const dirty = s instanceof MergeSession ? `未保存の変更 ${s.unsavedCount} 個` : '未保存の変更あり';
+    this.status.textContent = this.saving ? '保存中…' : this.unsaved ? dirty : '保存済み';
     this.status.className = 'status' + (this.unsaved ? ' dirty' : '');
   }
 
@@ -690,12 +762,16 @@ export class Editor {
     this.refreshStatus();
     try {
       const r = await this.session.save(force);
+      const lost = r.lost ? `。シートが無くなっていたため、${r.lost} 個のセルの変更は保存できませんでした` : '';
+      const pulled = (r.pulled ? `。他の人の変更 ${r.pulled} 個を画面に反映しました` : '') + lost;
       if (r.ok) {
-        this.unsaved = false;
-        this.toast(`保存しました（控え：${r.backup}）`);
+        this.unsaved = this.stillUnsaved();
+        this.toast(`保存しました（控え：${r.backup}）${pulled}`, pulled ? 5000 : 3000);
       } else if (r.reason === 'nothing') {
-        this.unsaved = false;
-        this.toast('保存する変更はありません');
+        this.unsaved = this.stillUnsaved();
+        this.toast(pulled ? `保存する変更はありません${pulled}` : '保存する変更はありません', pulled ? 5000 : 3000);
+      } else if (r.reason === 'cancelled') {
+        this.toast(`保存をやめました（変更はこの画面に残っています）${pulled}`, 5000);
       } else if (r.reason === 'busy') {
         this.toast(`${r.detail ? r.detail + ' さんが' : '他の人が'}保存中です。少し待ってからもう一度押してください`);
       } else {

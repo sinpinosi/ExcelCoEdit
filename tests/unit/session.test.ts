@@ -417,36 +417,44 @@ describe('共同編集のセッション', () => {
 describe('自動保存', () => {
   const backups = async (root: MemDir) => (await (await (await root.getDir('売上.xlsx.coedit')).getDir('backup')).list()).length;
 
-  it('編集が続いている間は書き戻さず、手が止まって1分たったら書き戻す', async () => {
-    const { t, root, sessions: [a] } = await setup(['a']);
+  it('未保存の変更があれば書き戻し、無ければ何もしない（間隔はタイマーが決める）', async () => {
+    const { root, sessions: [a] } = await setup(['a']);
+    expect(await a.autoSave()).toBeNull();
     await a.commit(P(1, 1), '5');
-    expect(await a.autoSave()).toBeNull(); // 編集した直後
-    t.now += 30_000;
-    expect(await a.autoSave()).toBeNull(); // まだ1分たっていない
-    t.now += 30_000;
     expect(await a.autoSave()).toMatchObject({ ok: true });
     expect(await a.hasUnsaved()).toBe(false);
     expect(await backups(root)).toBe(1); // 初めての書き戻しなので控えを作る
     expect(await a.autoSave()).toBeNull(); // 変更が無ければ何もしない
   });
 
-  it('編集が続いていても、5分たったら書き戻す', async () => {
-    const { t, sessions: [a] } = await setup(['a']);
-    let savedAt = -1;
-    for (let i = 0; i < 10 && savedAt < 0; i++) {
-      await a.commit(P(1, 1), String(10 + i));
-      if ((await a.autoSave())?.ok) savedAt = i;
-      t.now += 59_000; // 1分たたないうちに次の編集
+  it('自動保存の間隔は設定の autosaveMs で、0 なら動かない', async () => {
+    const w = world();
+    await w.root.write('売上.xlsx', await sampleXlsx());
+    const mk = (autosaveMs: number) => new Session({ dir: w.root, fileName: '売上.xlsx', id: 'a', name: 'A', now: () => w.t.now, sleep: async () => {}, timing: { autosaveMs } });
+    const calls: number[] = [];
+    const orig = globalThis.setInterval;
+    (globalThis as any).setInterval = (fn: () => void, ms: number) => {
+      calls.push(ms);
+      return orig(() => {}, 1e9);
+    };
+    try {
+      const s1 = mk(10 * 60_000);
+      s1.start();
+      s1.stop();
+      const s0 = mk(0);
+      s0.start();
+      s0.stop();
+    } finally {
+      globalThis.setInterval = orig;
     }
-    expect(savedAt).toBe(6); // 最初の変更から 59秒×6 = 5分54秒（5分を過ぎた最初の確認）
-    expect(await a.hasUnsaved()).toBe(false);
+    // s1: 読み書き（1秒）と自動保存（10分）、s0: 読み書きだけ
+    expect(calls).toEqual([1000, 600_000, 1000]);
   });
 
   it('自動保存の控えは30分おき、手で保存したときは毎回作る', async () => {
     const { t, root, sessions: [a] } = await setup(['a']);
     const autoAfterEdit = async (v: string) => {
       await a.commit(P(1, 1), v);
-      t.now += 60_000;
       return a.autoSave();
     };
     expect(await autoAfterEdit('1')).toMatchObject({ ok: true });
@@ -475,11 +483,10 @@ describe('自動保存', () => {
     expect(await a.autoSave()).toBeNull();
   });
 
-  it('時計が1時間進んだ人の編集があっても、手が止まって1分で書き戻す', async () => {
-    const { t, sessions: [a, b] } = await setup(['a', 'b'], { skews: [0, 3_600_000] });
+  it('時計が1時間進んだ人の編集も、自動保存で書き戻す', async () => {
+    const { sessions: [a, b] } = await setup(['a', 'b'], { skews: [0, 3_600_000] });
     await b.commit(P(1, 1), '5');
     await a.tick();
-    t.now += 60_000;
     expect(await a.autoSave()).toMatchObject({ ok: true });
   });
 

@@ -56,8 +56,10 @@ interface SaveState {
 
 export type SaveResult =
   /** backup: 作った控えの名前（自動保存で控えを作らなかったときは空） */
-  | { ok: true; backup: string }
-  | { ok: false; reason: 'readonly' | 'busy' | 'conflict' | 'nothing'; detail?: string };
+  /** lost: シートが無くなっていて保存できなかったセルの数（save 方式） */
+  | { ok: true; backup: string; pulled?: number; lost?: number }
+  /** cancelled: ぶつかったセルの選択を取り消した（save 方式） */
+  | { ok: false; reason: 'readonly' | 'busy' | 'conflict' | 'nothing' | 'cancelled'; detail?: string; pulled?: number; lost?: number };
 
 export interface SessionOptions {
   dir: Dir;
@@ -70,8 +72,23 @@ export interface SessionOptions {
   sleep?: (ms: number) => Promise<void>;
   /** ロックの確認を待つ時間 */
   confirmMs?: number;
-  /** これより古い presence の人は居ないものとする */
+  /** これより古い presence の人は居ないものとする（省くと presenceMs の3倍＋1秒） */
   aliveMs?: number;
+  /** 読み書き・保存の間隔（省いたものは既定値） */
+  timing?: Partial<Timing>;
+}
+
+export interface Timing {
+  /** 他の人の編集・選択を読む間隔（realtime のみ） */
+  pollMs: number;
+  /** 自分の presence を書き直す間隔（realtime のみ） */
+  presenceMs: number;
+  /** 未保存の変更があれば保存する間隔。0 なら自動保存しない */
+  autosaveMs: number;
+  /** 自動保存で控えを作る間隔 */
+  backupGapMs: number;
+  /** 残す控えの数 */
+  keepBackups: number;
 }
 
 export const COLORS = ['#e6194b', '#3cb44b', '#4363d8', '#f58231', '#911eb4', '#008080', '#f032e6', '#9a6324', '#800000', '#000075'];
@@ -149,17 +166,13 @@ function concat(a: Uint8Array, b: Uint8Array) {
   return r;
 }
 
-/** 自動保存の間隔。ファイルサーバへの書き込みを減らしつつ、Excel 側へ数分で反映する */
-export const AUTOSAVE = {
-  /** 書き戻すかどうかを確かめる間隔 */
-  checkMs: 60 * 1000,
-  /** 最後の編集からこれだけたったら書き戻す */
-  idleMs: 60 * 1000,
-  /** 編集が続いていても、これだけたったら書き戻す */
-  maxWaitMs: 5 * 60 * 1000,
-  /** 自動保存で控えを作る間隔 */
+/** 間隔の既定値（設定ファイルが無いとき）。.xlsx を丸ごと書く自動保存は数分おきにする */
+export const DEFAULT_TIMING: Timing = {
+  pollMs: 1000,
+  presenceMs: 3000,
+  autosaveMs: 5 * 60 * 1000,
   backupGapMs: 30 * 60 * 1000,
-  /** 残す控えの数（30分おきなら約10時間分） */
+  /** 30分おきなら約10時間分 */
   keepBackups: 20,
 };
 
@@ -187,20 +200,24 @@ export class Session {
   onCells: (cells: CellPos[]) => void = () => {};
   onPresence: () => void = () => {};
 
-  private dir: Dir;
-  readonly fileName: string;
-  private now: () => number;
-  private sleep: (ms: number) => Promise<void>;
-  private confirmMs: number;
-  private aliveMs: number;
+  /** 'save' 方式（MergeSession）は他の人の位置・鍵を扱わない */
+  readonly mode: 'realtime' | 'save' = 'realtime';
 
-  private work!: Dir;
+  protected dir: Dir;
+  readonly fileName: string;
+  protected now: () => number;
+  protected sleep: (ms: number) => Promise<void>;
+  protected confirmMs: number;
+  private aliveMs: number;
+  readonly timing: Timing;
+
+  protected work!: Dir;
   private opsDir!: Dir;
   private presenceDir!: Dir;
-  private backupDir!: Dir;
+  protected backupDir!: Dir;
 
   /** 自分の時計とファイルサーバの時計の差 */
-  private skew = 0;
+  protected skew = 0;
   private seq = 0;
   private readOffsets = new Map<string, number>();
   private partial = new Map<string, Uint8Array>();
@@ -220,13 +237,9 @@ export class Session {
   /** ops の読み書きを1本に並べる（並行すると追記が消えたり位置がずれたりする） */
   private opsQueue: Promise<unknown> = Promise.resolve();
   private stateRaw = '';
-  private timer: ReturnType<typeof setInterval> | null = null;
-  private autosaveTimer: ReturnType<typeof setInterval> | null = null;
+  protected timer: ReturnType<typeof setInterval> | null = null;
+  protected autosaveTimer: ReturnType<typeof setInterval> | null = null;
   private ticking = false;
-  /** 誰かが最後に編集した時刻（ファイルサーバの時計） */
-  private lastEditAt = 0;
-  /** 書き戻していない変更に最初に気づいた時刻（0 は無し） */
-  private unsavedSince = 0;
 
   constructor(o: SessionOptions) {
     this.dir = o.dir;
@@ -237,7 +250,10 @@ export class Session {
     this.now = o.now ?? (() => Date.now());
     this.sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.confirmMs = o.confirmMs ?? 1500;
-    this.aliveMs = o.aliveMs ?? 10000;
+    this.timing = { ...DEFAULT_TIMING, ...o.timing };
+    // presence は読み書きの回（pollMs ごと）で presenceMs たっていれば書くので、間隔は2つの長い方。
+    // 2回書き損ねても消えない長さにする（既定 3秒 → 10秒）
+    this.aliveMs = o.aliveMs ?? Math.max(this.timing.presenceMs, this.timing.pollMs) * 3 + 1000;
     this.me = { id: this.id, name: this.name, color: this.color, sel: null, editing: null };
   }
 
@@ -319,32 +335,28 @@ export class Session {
     await this.pullPresence();
   }
 
-  /** 1秒ごとの読み書きと、1分ごとの自動保存の確認を始める */
-  start(intervalMs = 1000, autosaveCheckMs = AUTOSAVE.checkMs) {
+  /** pollMs ごとの読み書きと、autosaveMs ごとの自動保存を始める */
+  start() {
     this.stop();
-    this.timer = setInterval(() => void this.tick(), intervalMs);
-    if (autosaveCheckMs > 0) this.autosaveTimer = setInterval(() => void this.autoSave().catch(() => {}), autosaveCheckMs);
+    this.timer = setInterval(() => void this.tick(), this.timing.pollMs);
+    this.startAutosave();
   }
 
-  /**
-   * 自動保存。ファイルサーバに .xlsx を丸ごと書くので、毎回は書かない。
-   * 書き戻していない変更があり、最後の編集から idleMs たった（手が止まった）か、
-   * 変更に気づいてから maxWaitMs たった（編集が続いている）ときだけ書き戻す。
-   */
+  protected startAutosave() {
+    if (this.timing.autosaveMs > 0)
+      this.autosaveTimer = setInterval(() => void this.autoSave().catch(() => {}), this.timing.autosaveMs);
+  }
+
+  /** 自動保存の結果（画面の表示用） */
+  onAutoSaved: (r: SaveResult) => void = () => {};
+
+  /** 自動保存。書き戻していない変更があるときだけ保存する */
   async autoSave(): Promise<SaveResult | null> {
-    // 外で変更されているときは、利用者が上書きを選ぶまで試さない（毎分ロックを書いて失敗するだけになる）
+    // 外で変更されているときは、利用者が上書きを選ぶまで試さない（毎回ロックを書いて失敗するだけになる）
     if (this.readOnlyReasons.length || this.externalChange) return null;
-    if (!(await this.hasUnsaved())) {
-      this.unsavedSince = 0;
-      return null;
-    }
-    const now = this.serverNow();
-    if (!this.unsavedSince) this.unsavedSince = now;
-    const idle = now - this.lastEditAt >= AUTOSAVE.idleMs;
-    const waited = now - this.unsavedSince >= AUTOSAVE.maxWaitMs;
-    if (!idle && !waited) return null;
+    if (!(await this.hasUnsaved())) return null;
     const r = await this.save(false, true);
-    if (r.ok || r.reason === 'nothing') this.unsavedSince = 0;
+    this.onAutoSaved(r);
     return r;
   }
   stop() {
@@ -377,8 +389,6 @@ export class Session {
   private applyOp(op: Op, changed: CellPos[]) {
     const k = posKey(op);
     const cur = this.stamps.get(k);
-    // 時計が進んだ人の op で先の時刻にならないよう、今の時刻までに抑える
-    this.lastEditAt = Math.max(this.lastEditAt, Math.min(op.ts, this.serverNow()));
     if (cur && !later(op, cur)) return;
     const sh = this.loaded.wb.sheet(op.sheet);
     if (!sh) return;
@@ -484,7 +494,7 @@ export class Session {
   /* ---------- 参加者・ロック ---------- */
 
   private async writePresence(force: boolean) {
-    const due = this.now() - this.lastPresenceWrite >= 3000;
+    const due = this.now() - this.lastPresenceWrite >= this.timing.presenceMs;
     if (!force && !this.presenceDirty && !due) return;
     const before = this.now();
     await this.presenceDir.write(this.id + '.json', toBytes(JSON.stringify(this.me)));
@@ -648,23 +658,9 @@ export class Session {
     await this.pullOps();
     if (!force && !(await this.hasUnsaved())) return { ok: false, reason: 'nothing' };
 
-    // save.lock を取る（古い印は無視する）
-    const readLock = async () => {
-      const f = await this.work.read('save.lock');
-      if (!f) return null;
-      try {
-        const j = JSON.parse(toText(f.bytes));
-        return { name: String(j?.name ?? ''), token: String(j?.token ?? ''), lastModified: f.lastModified };
-      } catch {
-        return { name: '', token: '', lastModified: f.lastModified };
-      }
-    };
-    const lock = await readLock();
-    if (lock && this.serverNow() - lock.lastModified < 60000) return { ok: false, reason: 'busy', detail: lock.name || undefined };
-    const token = `${this.id}:${this.serverNow()}:${Math.random().toString(36).slice(2)}`;
-    await this.work.write('save.lock', toBytes(JSON.stringify({ id: this.id, name: this.name, token })));
-    await this.sleep(this.confirmMs);
-    if ((await readLock())?.token !== token) return { ok: false, reason: 'busy' };
+    const lock = await this.takeLock();
+    if (!lock.ok) return lock.busy;
+    const token = lock.token;
 
     try {
       // ロックを待つ間に他の人が保存していたら、その基準を取り込んでから比べる
@@ -680,25 +676,8 @@ export class Session {
       // 行の途中まで読んだ分は含めない（後から開いた人がその行を頭から読めるように）
       const offsets = Object.fromEntries([...this.readOffsets].map(([id, off]) => [id, off - (this.partial.get(id)?.length ?? 0)]));
 
-      const base = this.fileName.replace(/\.[^.]+$/, '');
-      const ext = this.fileName.slice(base.length);
-      // 手で保存したとき・上書きするときは必ず控えを作る。自動保存では間を空ける
-      let backup = '';
-      if (!auto || force || this.serverNow() - (await this.lastBackupAt(base, ext)) >= AUTOSAVE.backupGapMs) {
-        backup = `${base}_${stamp(new Date(this.serverNow()))}${ext}`;
-        await this.backupDir.write(backup, cur.bytes);
-        await this.pruneBackups(base, ext, AUTOSAVE.keepBackups);
-      }
-
-      const value = (p: CellPos): Value => {
-        const sh = this.loaded.wb.sheet(p.sheet);
-        return sh ? this.engine.value(sh, p.row, p.col).value : null;
-      };
-      applyCells(this.loaded, this.touched.values(), value);
-      refreshResults(this.loaded, value);
-      const bytes = await writeXlsx(this.loaded);
-      await this.dir.write(this.fileName, bytes);
-      const lm = (await this.dir.lastModified(this.fileName)) ?? 0;
+      const backup = await this.backupIfDue(cur.bytes, auto && !force);
+      const lm = await this.writeBook(this.touched.values());
       // 上書き（force）でも、書いた中身は手元のブック＝ baseModified から作ったもの
       const state: SaveState = { xlsxModified: lm, base: this.baseModified, offsets, savedBy: this.id, savedAt: this.serverNow() };
       this.baseModified = lm;
@@ -707,9 +686,66 @@ export class Session {
       await this.work.write('state.json', toBytes(this.stateRaw));
       return { ok: true, backup };
     } finally {
-      // 自分のロックのときだけ消す（時間切れで他の人が取り直していたら残す）
-      if ((await readLock())?.token === token) await this.work.remove('save.lock');
+      await this.releaseLock(token);
     }
+  }
+
+  private async readLock() {
+    const f = await this.work.read('save.lock');
+    if (!f) return null;
+    try {
+      const j = JSON.parse(toText(f.bytes));
+      return { name: String(j?.name ?? ''), token: String(j?.token ?? ''), lastModified: f.lastModified };
+    } catch {
+      return { name: '', token: '', lastModified: f.lastModified };
+    }
+  }
+
+  /** save.lock を取る（1分より古い印は無視する）。書いてから confirmMs 待ち、自分の印のままなら取れた */
+  protected async takeLock(): Promise<{ ok: true; token: string } | { ok: false; busy: SaveResult }> {
+    const lock = await this.readLock();
+    if (lock && this.serverNow() - lock.lastModified < 60000) return { ok: false, busy: { ok: false, reason: 'busy', detail: lock.name || undefined } };
+    const token = `${this.id}:${this.serverNow()}:${Math.random().toString(36).slice(2)}`;
+    const before = this.now();
+    await this.work.write('save.lock', toBytes(JSON.stringify({ id: this.id, name: this.name, token })));
+    const written = await this.work.lastModified('save.lock');
+    // ファイルサーバの時計との差を測り直す（save 方式は presence を書かないので、ここでしか測れない）
+    if (written !== null) this.skew = written - Math.round((before + this.now()) / 2);
+    await this.sleep(this.confirmMs);
+    if ((await this.readLock())?.token !== token) return { ok: false, busy: { ok: false, reason: 'busy' } };
+    return { ok: true, token };
+  }
+
+  /** 自分のロックのときだけ消す（時間切れで他の人が取り直していたら残す） */
+  protected async releaseLock(token: string) {
+    if ((await this.readLock())?.token === token) await this.work.remove('save.lock');
+  }
+
+  /**
+   * 書き戻す前の .xlsx を控えに残す。作った控えの名前を返す（作らなかったら空）。
+   * gap: 前の控えから backupGapMs たっていなければ作らない（自動保存）。手で保存したときは必ず作る
+   */
+  protected async backupIfDue(bytes: Uint8Array, gap: boolean): Promise<string> {
+    const base = this.fileName.replace(/\.[^.]+$/, '');
+    const ext = this.fileName.slice(base.length);
+    if (gap && this.serverNow() - (await this.lastBackupAt(base, ext)) < this.timing.backupGapMs) return '';
+    const backup = `${base}_${stamp(new Date(this.serverNow()))}${ext}`;
+    await this.backupDir.write(backup, bytes);
+    await this.pruneBackups(base, ext, this.timing.keepBackups);
+    return backup;
+  }
+
+  /** 変更したセルを .xlsx に書き戻し、書いた後の更新時刻を返す */
+  protected async writeBook(cells: Iterable<CellPos>): Promise<number> {
+    const value = (p: CellPos): Value => {
+      const sh = this.loaded.wb.sheet(p.sheet);
+      return sh ? this.engine.value(sh, p.row, p.col).value : null;
+    };
+    applyCells(this.loaded, cells, value);
+    refreshResults(this.loaded, value);
+    const bytes = await writeXlsx(this.loaded);
+    await this.dir.write(this.fileName, bytes);
+    return (await this.dir.lastModified(this.fileName)) ?? 0;
   }
 
   /** このファイルの控えの名前（古い順）。「売上_メモ.xlsx」や「売上_2024.xlsx」の控えは含めない */

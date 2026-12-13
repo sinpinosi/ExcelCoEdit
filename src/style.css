@@ -530,3 +530,93 @@ button:disabled {
   z-index: 10;
   max-width: 80%;
 }
+
+/* ---------- 保存時のマージ画面（save 方式） ---------- */
+.merge-back {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 20;
+}
+.merge-dialog {
+  background: #fff;
+  border-radius: 8px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
+  width: min(720px, 100%);
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 20px 24px;
+  gap: 12px;
+}
+.merge-dialog h2 {
+  margin: 0;
+  font-size: 18px;
+}
+.merge-dialog .hint {
+  margin: 0;
+  color: var(--sub);
+  font-size: 13px;
+}
+.merge-all {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.merge-scroll {
+  overflow: auto;
+  min-height: 0;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.merge-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+.merge-table th,
+.merge-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+  word-break: break-all;
+}
+.merge-table thead th {
+  position: sticky;
+  top: 0;
+  background: var(--head);
+  font-weight: normal;
+  color: var(--sub);
+}
+.merge-table tbody th {
+  white-space: nowrap;
+  font-weight: normal;
+}
+.merge-table label {
+  display: block;
+  cursor: pointer;
+}
+.merge-table td:has(input:checked) {
+  background: var(--head-on);
+}
+.empty-val {
+  color: var(--sub);
+}
+.merge-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.merge-actions .primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.merge-actions .primary:hover:not(:disabled) {
+  background: #156a2e;
+}

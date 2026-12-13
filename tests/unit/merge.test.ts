@@ -1,0 +1,367 @@
+import { describe, expect, it } from 'vitest';
+import ExcelJS from 'exceljs';
+import JSZip from 'jszip';
+import { parseConfig } from '../../src/config';
+import { MemDir } from '../../src/core/fs';
+import { type Change, cellKey, planMerge } from '../../src/core/merge';
+import { MergeSession } from '../../src/core/mergeSession';
+import { Session } from '../../src/core/session';
+import { readXlsx } from '../../src/core/xlsxio';
+
+const P = (row: number, col: number) => ({ sheet: 'S', row, col });
+const ch = (row: number, base: string, mine: string, theirs: string | null): Change => ({ key: cellKey(P(row, 1)), pos: P(row, 1), base, mine, theirs });
+
+describe('planMerge（3方向の比較）', () => {
+  it('相手が触っていない・同じ値・シートが無い・ぶつかった、に分ける', () => {
+    const plan = planMerge([ch(1, 'a', 'b', 'a'), ch(2, 'a', 'b', 'b'), ch(3, 'a', 'b', null), ch(4, 'a', 'b', 'c')]);
+    expect(plan.keepMine.map((c) => c.pos.row)).toEqual([1]);
+    expect(plan.dropMine.map((c) => c.pos.row)).toEqual([2, 3]);
+    expect(plan.conflicts.map((c) => c.pos.row)).toEqual([4]);
+  });
+
+  it('選んだときと相手の値が同じなら選んだとおりにし、変わっていたら聞き直す', () => {
+    const c = ch(4, 'a', 'b', 'c');
+    expect(planMerge([c], new Map([[c.key, { choice: 'theirs', theirs: 'c' }]])).dropMine).toHaveLength(1);
+    expect(planMerge([c], new Map([[c.key, { choice: 'mine', theirs: 'c' }]])).keepMine).toHaveLength(1);
+    expect(planMerge([c], new Map([[c.key, { choice: 'mine', theirs: 'x' }]])).conflicts).toHaveLength(1);
+  });
+});
+
+/* ---------- save 方式のセッション ---------- */
+
+async function sampleXlsx(): Promise<Uint8Array> {
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('S');
+  ws.getCell('A1').value = 1;
+  ws.getCell('A2').value = 2;
+  ws.getCell('B1').value = { formula: 'A1+A2', result: 3 };
+  return new Uint8Array((await wb.xlsx.writeBuffer()) as ArrayBuffer);
+}
+
+/** 呼んだメソッドの名前を log に残す MemDir */
+function counted(d: MemDir, log: string[]): MemDir {
+  return new Proxy(d, {
+    get(target, prop, recv) {
+      const v = Reflect.get(target, prop, recv);
+      if (typeof v !== 'function') return v;
+      return (...args: unknown[]) => {
+        log.push(String(prop));
+        const r = v.apply(target, args);
+        // getDir で返るフォルダも数える
+        return prop === 'getDir' ? (r as Promise<MemDir>).then((x) => counted(x, log)) : r;
+      };
+    },
+  });
+}
+
+async function setupSave(n = 2) {
+  const t = { now: 1_800_000_000_000 };
+  const root = new MemDir('share', () => t.now);
+  await root.write('売上.xlsx', await sampleXlsx());
+  const logs: string[][] = [];
+  const sessions: MergeSession[] = [];
+  for (let i = 0; i < n; i++) {
+    const log: string[] = [];
+    logs.push(log);
+    const s = new MergeSession({
+      dir: counted(root, log),
+      fileName: '売上.xlsx',
+      id: 'u' + i,
+      name: 'U' + i,
+      now: () => t.now,
+      sleep: async (ms) => {
+        t.now += ms;
+      },
+    });
+    await s.open();
+    sessions.push(s);
+  }
+  // 保存のたびに .xlsx の更新時刻が変わるよう、時計を進める
+  const later = () => (t.now += 2000);
+  return { t, root, sessions, logs, later };
+}
+
+const val = (s: Session, row: number, col: number) => s.engine.value(s.workbook.sheet('S')!, row, col).value;
+const fileVal = async (root: MemDir, addr: string) => {
+  const f = await root.read('売上.xlsx');
+  const l = await readXlsx('売上.xlsx', f!.bytes);
+  const m = /^([A-Z])(\d+)$/.exec(addr)!;
+  return l.wb.sheet('S')!.get(Number(m[2]), m[1].charCodeAt(0) - 64)?.v ?? null;
+};
+
+describe('save 方式（MergeSession）', () => {
+  it('開いて編集している間はファイルサーバに何も書かない', async () => {
+    const { sessions: [a], logs } = await setupSave(1);
+    a.start();
+    await a.commit(P(1, 1), '10');
+    await a.tick();
+    a.stop();
+    expect(logs[0].filter((x) => /write|append|remove|getDir/.test(x))).toEqual([]);
+    expect(val(a, 1, 2)).toBe(12);
+    expect(await a.hasUnsaved()).toBe(true);
+  });
+
+  it('元の値に戻したら未保存でなくなる', async () => {
+    const { sessions: [a] } = await setupSave(1);
+    await a.commit(P(1, 1), '10');
+    await a.commit(P(1, 1), '1');
+    expect(await a.hasUnsaved()).toBe(false);
+  });
+
+  it('外で変わっていなければ、そのまま書く', async () => {
+    const { root, sessions: [a] } = await setupSave(1);
+    await a.commit(P(1, 1), '10');
+    expect(await a.save()).toMatchObject({ ok: true });
+    expect(await fileVal(root, 'A1')).toBe(10);
+    expect(await fileVal(root, 'B1')).toBe(12); // 数式の結果も書き直す
+    expect(await a.hasUnsaved()).toBe(false);
+  });
+
+  it('別のセルの変更は両方残り、相手の変更が画面に出る', async () => {
+    const { root, sessions: [a, b], later } = await setupSave();
+    await a.commit(P(1, 1), '10');
+    expect(await a.save()).toMatchObject({ ok: true });
+    later();
+    let reloaded = 0;
+    b.onReload = () => reloaded++;
+    await b.commit(P(2, 1), '20');
+    const r = await b.save();
+    expect(r).toMatchObject({ ok: true, pulled: 1 });
+    expect(reloaded).toBe(1);
+    expect(val(b, 1, 1)).toBe(10);
+    expect(val(b, 1, 2)).toBe(30);
+    expect(await fileVal(root, 'A1')).toBe(10);
+    expect(await fileVal(root, 'A2')).toBe(20);
+  });
+
+  it('変更が無いときの保存は、読み直すだけで書かない', async () => {
+    const { root, sessions: [a, b], logs, later } = await setupSave();
+    await a.commit(P(1, 1), '10');
+    await a.save();
+    later();
+    logs[1].length = 0;
+    expect(await b.save()).toMatchObject({ ok: false, reason: 'nothing', pulled: 1 });
+    expect(val(b, 1, 1)).toBe(10);
+    expect(logs[1].filter((x) => /write|append|remove/.test(x))).toEqual([]);
+    expect(await root.read('売上.xlsx.coedit/save.lock').catch(() => null)).toBeFalsy();
+  });
+
+  it('同じセルを違う値にしていたら選ばせる（相手を選ぶ／自分を選ぶ）', async () => {
+    const { root, sessions: [a, b, c], later } = await setupSave(3);
+    await a.commit(P(1, 1), 'A');
+    await a.save();
+    later();
+    // b は相手を選ぶ
+    await b.commit(P(1, 1), 'B');
+    await b.commit(P(2, 1), 'B2');
+    const seen: string[] = [];
+    b.resolveConflicts = async (cs) => {
+      seen.push(...cs.map((x) => `${x.mineText}/${x.theirsText}`));
+      return new Map(cs.map((x) => [x.key, 'theirs'] as const));
+    };
+    expect(await b.save()).toMatchObject({ ok: true });
+    expect(seen).toEqual(['B/A']);
+    expect(val(b, 1, 1)).toBe('A');
+    expect(await fileVal(root, 'A1')).toBe('A');
+    expect(await fileVal(root, 'A2')).toBe('B2');
+    later();
+    // c は自分を選ぶ
+    await c.commit(P(1, 1), 'C');
+    c.resolveConflicts = async (cs) => new Map(cs.map((x) => [x.key, 'mine'] as const));
+    expect(await c.save()).toMatchObject({ ok: true });
+    expect(await fileVal(root, 'A1')).toBe('C');
+    expect(await fileVal(root, 'A2')).toBe('B2');
+  });
+
+  it('選ぶのをやめたら何も書かず、変更は手元に残る', async () => {
+    const { root, sessions: [a, b], later } = await setupSave();
+    await a.commit(P(1, 1), 'A');
+    await a.save();
+    later();
+    await b.commit(P(1, 1), 'B');
+    b.resolveConflicts = async () => null;
+    expect(await b.save()).toMatchObject({ ok: false, reason: 'cancelled' });
+    expect(await fileVal(root, 'A1')).toBe('A');
+    expect(val(b, 1, 1)).toBe('B');
+    expect(await b.hasUnsaved()).toBe(true);
+    expect(b.needsMerge).toBe(true);
+  });
+
+  it('自動保存でぶつかったら選ばせずに止め、手で保存するまで自動保存しない', async () => {
+    const { root, sessions: [a, b], later } = await setupSave();
+    await a.commit(P(1, 1), 'A');
+    await a.save();
+    later();
+    await b.commit(P(1, 1), 'B');
+    let asked = 0;
+    b.resolveConflicts = async (cs) => {
+      asked++;
+      return new Map(cs.map((x) => [x.key, 'mine'] as const));
+    };
+    expect(await b.autoSave()).toMatchObject({ ok: false, reason: 'conflict' });
+    expect(asked).toBe(0);
+    expect(b.needsMerge).toBe(true);
+    expect(await b.autoSave()).toBeNull();
+    expect(await b.save()).toMatchObject({ ok: true });
+    expect(asked).toBe(1);
+    expect(b.needsMerge).toBe(false);
+    expect(await fileVal(root, 'A1')).toBe('B');
+  });
+
+  it('選んでいる間に別の人が保存したら、もう一度比べる', async () => {
+    const { root, sessions: [a, b, c], later } = await setupSave(3);
+    await a.commit(P(1, 1), 'A');
+    await a.save();
+    later();
+    await b.commit(P(1, 1), 'B');
+    await c.commit(P(1, 1), 'C');
+    let round = 0;
+    b.resolveConflicts = async (cs) => {
+      round++;
+      if (round === 1) {
+        // 選んでいる間に c が保存した
+        later();
+        c.resolveConflicts = async (x) => new Map(x.map((y) => [y.key, 'mine'] as const));
+        expect(await c.save()).toMatchObject({ ok: true });
+        later();
+      }
+      expect(cs[0].theirsText).toBe(round === 1 ? 'A' : 'C');
+      return new Map(cs.map((x) => [x.key, 'mine'] as const));
+    };
+    expect(await b.save()).toMatchObject({ ok: true });
+    expect(round).toBe(2);
+    expect(await fileVal(root, 'A1')).toBe('B');
+  });
+
+  it('他の人が保存中なら busy を返す', async () => {
+    const { root, sessions: [a] } = await setupSave(1);
+    await a.commit(P(1, 1), '10');
+    const work = await root.getDir('売上.xlsx.coedit');
+    await work.write('save.lock', new TextEncoder().encode(JSON.stringify({ id: 'x', name: 'X', token: 't' })));
+    expect(await a.save()).toMatchObject({ ok: false, reason: 'busy', detail: 'X' });
+  });
+
+  it('書いている間に入力した値は、未保存のまま残る', async () => {
+    const t = { now: 1_800_000_000_000 };
+    const root = new MemDir('share', () => t.now);
+    await root.write('売上.xlsx', await sampleXlsx());
+    let s!: MergeSession;
+    let typed = false;
+    const dir = new Proxy(root, {
+      get(target, prop, recv) {
+        const v = Reflect.get(target, prop, recv);
+        if (prop === 'write')
+          return (name: string, bytes: Uint8Array) => {
+            // .xlsx を書く瞬間に、同じセルへ次の値を入力した
+            if (name === '売上.xlsx' && !typed) {
+              typed = true;
+              void s.commit(P(1, 1), '99');
+            }
+            return target.write(name, bytes);
+          };
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    s = new MergeSession({ dir, fileName: '売上.xlsx', id: 'u', name: 'U', now: () => t.now, sleep: async (ms) => void (t.now += ms) });
+    await s.open();
+    await s.commit(P(1, 1), '10');
+    expect(await s.save()).toMatchObject({ ok: true });
+    expect(await fileVal(root, 'A1')).toBe(10);
+    expect(val(s, 1, 1)).toBe(99);
+    expect(s.unsavedCount).toBe(1);
+    t.now += 2000;
+    expect(await s.save()).toMatchObject({ ok: true });
+    expect(await fileVal(root, 'A1')).toBe(99);
+    expect(s.unsavedCount).toBe(0);
+  });
+
+  it('変更なしの保存で読み直している間に入力したら、消さずに書く', async () => {
+    const { root, sessions: [a, b], later } = await setupSave();
+    await a.commit(P(1, 1), '10');
+    await a.save();
+    later();
+    // b が .xlsx を読んでいる途中で A2 に入力した
+    const orig = root.read.bind(root);
+    let typed = false;
+    root.read = async (name: string) => {
+      const r = await orig(name);
+      if (name === '売上.xlsx' && !typed) {
+        typed = true;
+        void b.commit(P(2, 1), '20');
+      }
+      return r;
+    };
+    expect(await b.save()).toMatchObject({ ok: true });
+    expect(val(b, 1, 1)).toBe(10);
+    expect(val(b, 2, 1)).toBe(20);
+    expect(await fileVal(root, 'A1')).toBe(10);
+    expect(await fileVal(root, 'A2')).toBe(20);
+  });
+
+  it('外でグラフが足されたブックには書かない', async () => {
+    const { root, sessions: [a], later } = await setupSave(1);
+    await a.commit(P(1, 1), '10');
+    later();
+    const zip = await JSZip.loadAsync(await sampleXlsx());
+    zip.file('xl/charts/chart1.xml', '<c:chartSpace/>');
+    const withChart = await zip.generateAsync({ type: 'uint8array' });
+    await root.write('売上.xlsx', withChart);
+    expect(await a.save()).toMatchObject({ ok: false, reason: 'readonly' });
+    expect((await root.read('売上.xlsx'))!.bytes).toEqual(withChart);
+    expect(a.unsavedCount).toBe(1);
+    // 手で保存し直すまで、自動保存で何度もロックを取りに行かない
+    expect(a.blockedReason).not.toBe('');
+    expect(await a.autoSave()).toBeNull();
+  });
+
+  it('書き込みに失敗した後で元に戻したセルは、別の保存で書かれない', async () => {
+    const { root, sessions: [a] } = await setupSave(1);
+    const orig = root.write.bind(root);
+    let fail = true;
+    root.write = async (name: string, bytes: Uint8Array) => {
+      if (name === '売上.xlsx' && fail) {
+        fail = false;
+        throw new Error('ネットワークが切れた');
+      }
+      return orig(name, bytes);
+    };
+    await a.commit(P(1, 1), '10');
+    await expect(a.save()).rejects.toThrow('ネットワークが切れた');
+    await a.commit(P(1, 1), '1'); // 元に戻した
+    await a.commit(P(2, 1), '20');
+    expect(await a.save()).toMatchObject({ ok: true });
+    expect(await fileVal(root, 'A1')).toBe(1);
+    expect(await fileVal(root, 'A2')).toBe(20);
+  });
+
+  it('保存の途中は自動保存せず、続けて押した保存は前の保存を待つ', async () => {
+    const { root, sessions: [a, b], later } = await setupSave();
+    await a.commit(P(1, 1), 'A');
+    await a.save();
+    later();
+    await b.commit(P(1, 1), 'B');
+    let auto: unknown = 'not called';
+    b.resolveConflicts = async (cs) => {
+      // 選んでいる間に自動保存の時刻が来た
+      auto = await b.autoSave();
+      return new Map(cs.map((x) => [x.key, 'mine'] as const));
+    };
+    const p1 = b.save();
+    await b.commit(P(2, 1), 'B2');
+    const p2 = b.save();
+    expect(await p1).toMatchObject({ ok: true });
+    expect(auto).toBeNull();
+    expect(await p2).not.toMatchObject({ reason: 'busy' });
+    expect(await fileVal(root, 'A1')).toBe('B');
+    expect(await fileVal(root, 'A2')).toBe('B2');
+    expect(b.unsavedCount).toBe(0);
+  });
+});
+
+describe('設定', () => {
+  it('自動保存の間隔は 0（しない）か1分以上', () => {
+    expect(parseConfig({ autosaveMinutes: 0 }).autosaveMinutes).toBe(0);
+    expect(parseConfig({ autosaveMinutes: 0.1 }).autosaveMinutes).toBe(5);
+    expect(parseConfig({ autosaveMinutes: 10 }).autosaveMinutes).toBe(10);
+  });
+});

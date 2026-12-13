@@ -3,8 +3,10 @@
  * 「対応状況チェック」もここから開く。
  */
 import './style.css';
+import { type Config, loadConfig } from './config';
 import { FsaDir } from './core/fs';
-import { Session } from './core/session';
+import { MergeSession } from './core/mergeSession';
+import { Session, type Timing } from './core/session';
 import { renderCheck } from './ui/check';
 import { Editor } from './ui/editor';
 import { loadFolder, loadName, saveFolder, saveName, tabId } from './ui/store';
@@ -13,6 +15,25 @@ const app = document.getElementById('app')!;
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
 
 let current: { session: Session; editor: Editor } | null = null;
+const config = loadConfig();
+
+function timingOf(c: Config): Timing {
+  return {
+    pollMs: c.pollSeconds * 1000,
+    presenceMs: c.presenceSeconds * 1000,
+    autosaveMs: c.autosaveMinutes * 60 * 1000,
+    backupGapMs: c.backupMinutes * 60 * 1000,
+    keepBackups: c.keepBackups,
+  };
+}
+
+/** 開始画面の「保存」の説明（方式と間隔に合わせる） */
+function saveNote(c: Config): string {
+  const auto = c.autosaveMinutes > 0 ? `未保存の変更は ${c.autosaveMinutes} 分ごとに自動で保存します。` : '自動保存はしません。';
+  if (c.mode === 'save')
+    return `<b>「保存」か Ctrl+S で保存します。</b>${auto}<br>保存するときに他の人の変更を取り込み、同じセルを変えていたらどちらを残すか選べます。<br>保存しないまま閉じると変更は消えます。編集中のファイルを Excel で開いて保存しないでください。`;
+  return `<b>編集はすぐ他の人の画面に出ます。</b>${auto}<br>編集中のファイルを Excel で開いて保存しないでください（変更がぶつかります）。`;
+}
 
 type PermHandle = FileSystemDirectoryHandle & {
   queryPermission?(o: { mode: 'readwrite' }): Promise<PermissionState>;
@@ -71,7 +92,7 @@ function showStart(message = '') {
             <div class="files" data-test="files"></div>
           </div>
         </section>
-        <p class="note"><b>保存は自動です。</b><br>編集中のファイルを Excel で開いて保存しないでください（変更がぶつかります）。</p>
+        <p class="note" data-test="save-note">${saveNote(config)}</p>
         <details class="check-box"><summary>このツールで計算できるか調べる</summary><div class="check"></div></details>
       </div>
     </div>`;
@@ -156,12 +177,13 @@ function showStart(message = '') {
   });
 }
 
-async function openFile(h: FileSystemDirectoryHandle, fileName: string, name: string, opts: { intervalMs?: number } = {}) {
+async function openFile(h: FileSystemDirectoryHandle, fileName: string, name: string, c: Config = config) {
   app.innerHTML = `<div class="loading">「${esc(fileName)}」を読み込んでいます…</div>`;
   try {
-    const session = new Session({ dir: new FsaDir(h), fileName, id: tabId(), name });
+    const opts = { dir: new FsaDir(h), fileName, id: tabId(), name, timing: timingOf(c) };
+    const session = c.mode === 'save' ? new MergeSession(opts) : new Session(opts);
     await session.open();
-    session.start(opts.intervalMs ?? 1000);
+    session.start();
     const editor = new Editor(app, session);
     current = { session, editor };
     document.title = `${fileName} - Excel 共同編集`;
@@ -178,12 +200,16 @@ window.addEventListener('pagehide', () => {
   if (current) void current.session.leave();
 });
 window.addEventListener('beforeunload', (e) => {
-  if (current?.session.editing) e.preventDefault();
+  const s = current?.session;
+  // save 方式の未保存の変更は、この画面の中にしか無い
+  if (s?.editing || current?.editor.isEditing || (s instanceof MergeSession && s.unsavedCount > 0)) e.preventDefault();
 });
 
 // 画面テスト用：フォルダの選択画面を通さずに開く
 (window as any).coeditTest = {
-  openFolder: (h: FileSystemDirectoryHandle, fileName: string, name: string) => openFile(h, fileName, name),
+  openFolder: (h: FileSystemDirectoryHandle, fileName: string, name: string, c?: Partial<Config>) =>
+    openFile(h, fileName, name, { ...config, ...c }),
+  config,
   get session() {
     return current?.session;
   },
