@@ -6,7 +6,8 @@ import './style.css';
 import { type Config, loadConfig } from './config';
 import { FsaDir } from './core/fs';
 import { MergeSession } from './core/mergeSession';
-import { Session, type Timing } from './core/session';
+import { Session, type Timing, findGoodBackup, restoreBackup } from './core/session';
+import { BrokenXlsxError } from './core/xlsxio';
 import { renderCheck } from './ui/check';
 import { Editor } from './ui/editor';
 import { loadFolder, loadName, saveFolder, saveName, tabId } from './ui/store';
@@ -190,6 +191,28 @@ async function openFile(h: FileSystemDirectoryHandle, fileName: string, name: st
     (app.querySelector('.grid-wrap') as HTMLElement).focus();
     return session;
   } catch (e) {
+    // 書き込みの途中で失敗したなどで壊れている：読める控えがあれば、戻すかを聞く
+    if (e instanceof BrokenXlsxError) {
+      const dir = new FsaDir(h);
+      const good = await findGoodBackup(dir, fileName).catch(() => null);
+      if (good) {
+        const when = new Date(good.lastModified).toLocaleString('ja-JP');
+        const msg = `${fileName} が壊れていて読めません（このツールで読めないだけのこともあります）。\n${when} の控え（${good.name}）から戻しますか？\n（今のファイルは控えのフォルダに残します。控えの後に保存された変更は入りません）`;
+        if (confirm(msg)) {
+          try {
+            await restoreBackup(dir, fileName, good.name, good.brokenHash);
+          } catch (e2) {
+            showStart(`控えから戻せませんでした：${String((e2 as Error).message ?? e2)}`);
+            throw e2;
+          }
+          // 開き直しの失敗は、開き直した側で画面に出す
+          return await openFile(h, fileName, name, c);
+        }
+      } else {
+        showStart(`開けませんでした：${e.message}。読める控えもありません`);
+        throw e;
+      }
+    }
     showStart(`開けませんでした：${String((e as Error).message ?? e)}`);
     throw e;
   }

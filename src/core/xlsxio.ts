@@ -96,11 +96,26 @@ function expandSharedFormulas(ws: ExcelJS.Worksheet) {
   for (const f of fixes) f.cell.value = { formula: f.formula, result: f.result } as ExcelJS.CellFormulaValue;
 }
 
+/** 中身が壊れていて読めない（書き込みの途中で失敗したなど）。控えから戻せる */
+export class BrokenXlsxError extends Error {
+  constructor(fileName: string) {
+    super(`${fileName} が壊れていて読めません`);
+    this.name = 'BrokenXlsxError';
+  }
+}
+
 export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loaded> {
+  // 空・zip でない：書き込みの途中で失敗したもの（.xls・パスワード付きは下の inspect で別の案内を出す）
+  const ole = bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0;
+  if (!ole && !(bytes[0] === 0x50 && bytes[1] === 0x4b)) throw new BrokenXlsxError(fileName);
   const check = inspect(fileName, bytes);
   if (check.error) throw new Error(check.error);
   const book = new ExcelJS.Workbook();
-  await book.xlsx.load(bytes.slice().buffer as ArrayBuffer);
+  try {
+    await book.xlsx.load(bytes.slice().buffer as ArrayBuffer);
+  } catch {
+    throw new BrokenXlsxError(fileName);
+  }
   const wb = new Workbook();
   book.eachSheet((ws) => {
     expandSharedFormulas(ws);

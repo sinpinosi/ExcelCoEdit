@@ -5,8 +5,8 @@ import { parseConfig } from '../../src/config';
 import { MemDir } from '../../src/core/fs';
 import { type Change, cellKey, contentHash, keepMineCell, planMerge } from '../../src/core/merge';
 import { MergeSession } from '../../src/core/mergeSession';
-import { Session } from '../../src/core/session';
-import { readXlsx } from '../../src/core/xlsxio';
+import { Session, findGoodBackup, restoreBackup } from '../../src/core/session';
+import { BrokenXlsxError, readXlsx } from '../../src/core/xlsxio';
 
 const P = (row: number, col: number) => ({ sheet: 'S', row, col });
 const ch = (row: number, base: string, mine: string, theirs: string | null): Change => ({ key: cellKey(P(row, 1)), pos: P(row, 1), base, mine, theirs });
@@ -455,6 +455,105 @@ describe('keepMineCell', () => {
     // 自分が日付の形式を付けた → 自分のもの
     expect(keepMineCell({ v: 46024, fmt: 'yyyy/m/d' }, undefined, '0.00')).toEqual({ v: 46024, fmt: 'yyyy/m/d' });
     expect(keepMineCell(undefined, undefined, '0.00')).toEqual({ v: null, fmt: '0.00' });
+  });
+});
+
+describe('壊れた .xlsx', () => {
+  /** 書き込みが途中で止まったファイル（zip の後ろが欠けている） */
+  const truncated = async () => (await sampleXlsx()).slice(0, 300);
+  const backupDir = async (root: MemDir) => (await root.getDir('売上.xlsx.coedit')).getDir('backup');
+
+  it('空・途中で切れたファイルは BrokenXlsxError、.xls は今までどおりの案内', async () => {
+    await expect(readXlsx('a.xlsx', new Uint8Array())).rejects.toBeInstanceOf(BrokenXlsxError);
+    await expect(readXlsx('a.xlsx', await truncated())).rejects.toBeInstanceOf(BrokenXlsxError);
+    const ole = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0, 0, 0, 0]);
+    await expect(readXlsx('a.xls', ole)).rejects.toThrow('古い形式');
+  });
+
+  it('読める控えのうち新しいものを選び、戻すときは壊れたファイルを控えのフォルダに残す', async () => {
+    const { root } = await setupSave(0);
+    expect(await findGoodBackup(root, '売上.xlsx')).toBeNull(); // 控えのフォルダが無い
+    const bdir = await backupDir(root);
+    const good = await sampleXlsx();
+    await bdir.write('売上_20270101-090000.xlsx', good);
+    await bdir.write('売上_20270101-100000.xlsx', await truncated()); // 壊れたものの控え
+    await bdir.write('売上_メモ.xlsx', good); // 別のファイル
+    const broken = await truncated();
+    await root.write('売上.xlsx', broken);
+    const found = await findGoodBackup(root, '売上.xlsx');
+    expect(found?.name).toBe('売上_20270101-090000.xlsx');
+    // 聞いている間に誰かが書き直したら戻さない
+    await root.write('売上.xlsx', good);
+    await expect(restoreBackup(root, '売上.xlsx', found!.name, found!.brokenHash)).rejects.toThrow('書き直された');
+    await root.write('売上.xlsx', broken);
+    const kept = await restoreBackup(root, '売上.xlsx', found!.name, found!.brokenHash, new Date(2027, 0, 2, 3, 4, 5));
+    expect(kept).toMatch(/^売上_壊れた_20270102-030405-[0-9a-z]+\.xlsx$/);
+    expect((await bdir.read(kept))!.bytes).toEqual(broken);
+    expect((await root.read('売上.xlsx'))!.bytes).toEqual(good);
+    // 残した壊れたファイルは控えとして数えない（次に戻すときに選ばれない）
+    expect((await findGoodBackup(root, '売上.xlsx'))?.name).toBe('売上_20270101-090000.xlsx');
+  });
+
+  it('save 方式：自動保存では上書きせず止め、手で保存したら確かめてから上書きする', async () => {
+    const { root, sessions: [a], later } = await setupSave(1);
+    await a.commit(P(1, 1), '10');
+    later();
+    const broken = await truncated();
+    await root.write('売上.xlsx', broken);
+
+    expect(await a.save(false, true)).toMatchObject({ ok: false, reason: 'readonly' });
+    expect(a.blockedReason).toContain('壊れていて');
+    expect((await root.read('売上.xlsx'))!.bytes).toEqual(broken);
+
+    const asked: string[] = [];
+    a.confirmBroken = async (d) => (asked.push(d), false);
+    expect(await a.save()).toMatchObject({ ok: false, reason: 'cancelled' });
+    expect(asked).toHaveLength(1);
+    expect((await root.read('売上.xlsx'))!.bytes).toEqual(broken);
+    // 断ったら自動保存は止めたまま
+    expect(a.blockedReason).toContain('壊れていて');
+    // 聞いている間はロックを持たない
+    expect(await (await root.getDir('売上.xlsx.coedit')).read('save.lock')).toBeNull();
+
+    a.confirmBroken = async () => true;
+    const r = await a.save();
+    expect(r).toMatchObject({ ok: true });
+    expect(await fileVal(root, 'A1')).toBe(10);
+    expect(await fileVal(root, 'A2')).toBe(2);
+    expect(a.blockedReason).toBe('');
+    // 壊れたファイルは控えに残る
+    const bdir = await backupDir(root);
+    expect((await bdir.read((r as { backup: string }).backup))!.bytes).toEqual(broken);
+  });
+
+  it('save 方式：壊れたファイルへの上書きが失敗しても、元に戻したセルは後で書かれない', async () => {
+    const { root, sessions: [a], later } = await setupSave(1);
+    later();
+    await root.write('売上.xlsx', await truncated());
+    const orig = root.write.bind(root);
+    let fail = true;
+    root.write = async (name: string, bytes: Uint8Array) => {
+      if (name === '売上.xlsx' && fail) {
+        fail = false;
+        throw new Error('ネットワークが切れた');
+      }
+      return orig(name, bytes);
+    };
+    a.confirmBroken = async () => true;
+    await a.commit(P(1, 1), '10');
+    await expect(a.save()).rejects.toThrow('ネットワークが切れた');
+    await a.commit(P(1, 1), '1'); // 元に戻した
+    await a.commit(P(2, 1), '20');
+    expect(await a.save()).toMatchObject({ ok: true });
+    expect(await fileVal(root, 'A1')).toBe(1);
+    expect(await fileVal(root, 'A2')).toBe(20);
+  });
+
+  it('save 方式：書くものが無いときに壊れていたら、画面はそのままで知らせる', async () => {
+    const { root, sessions: [a] } = await setupSave(1);
+    await root.write('売上.xlsx', await truncated());
+    expect(await a.save()).toMatchObject({ ok: false, reason: 'readonly' });
+    expect(val(a, 1, 2)).toBe(3);
   });
 });
 

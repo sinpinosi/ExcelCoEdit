@@ -14,7 +14,17 @@ import { formatNumber } from './format';
 import { type Change, type Choice, type Choices, cellKey, changedCells, contentHash, keepMineCell, planMerge } from './merge';
 import { cellToInput } from './model';
 import { type CellPos, type SaveResult, Session, type SessionOptions, applyInput, validPos } from './session';
-import { readXlsx } from './xlsxio';
+import { BrokenXlsxError, readXlsx } from './xlsxio';
+
+/** 読めなければ null（壊れている）。それ以外の失敗はそのまま投げる */
+async function readOrNull(fileName: string, bytes: Uint8Array) {
+  try {
+    return await readXlsx(fileName, bytes);
+  } catch (e) {
+    if (e instanceof BrokenXlsxError) return null;
+    throw e;
+  }
+}
 
 export interface Conflict extends Change {
   /** 画面に出す文字列（日付は日付で） */
@@ -33,6 +43,8 @@ export class MergeSession extends Session {
 
   /** 手元のブックを作った .xlsx の中身の指紋 */
   private fileHash = '';
+  /** 手元のブックの元になった .xlsx の中身（書き込みに失敗したとき、保存用のブックを作り直すのに使う） */
+  private goodBytes: Uint8Array = new Uint8Array();
   /** 自分が変えたセルと、最初に触る前の入力・表示形式 */
   private edits = new Map<string, { pos: CellPos; base: string; baseFmt?: string }>();
   private workReady = false;
@@ -45,6 +57,8 @@ export class MergeSession extends Session {
 
   /** ぶつかったセルを利用者に選ばせる。null なら取り消し */
   resolveConflicts: (conflicts: Conflict[]) => Promise<Map<string, Choice> | null> = async () => null;
+  /** 保存しようとした .xlsx が壊れていた。true ならこの画面の内容で上書きする（手で保存したときだけ聞く） */
+  confirmBroken: (detail: string) => Promise<boolean> = async () => false;
   /** 新しい .xlsx を読み直してブックを差し替えた（画面はシートを取り直す） */
   onReload: () => void = () => {};
 
@@ -58,6 +72,7 @@ export class MergeSession extends Session {
     this.loaded = await readXlsx(this.fileName, f.bytes);
     this.engine = new Engine(this.loaded.wb);
     this.fileHash = contentHash(f.bytes);
+    this.goodBytes = f.bytes;
   }
 
   /** 手元のブックを作った後に .xlsx の中身が変わったか（更新時刻だけ変わって中身が同じなら、変わっていない） */
@@ -178,6 +193,7 @@ export class MergeSession extends Session {
     this.loaded = next;
     this.engine = new Engine(next.wb);
     this.fileHash = contentHash(file.bytes);
+    this.goodBytes = file.bytes;
     this.onReload();
     return pulled;
   }
@@ -202,6 +218,8 @@ export class MergeSession extends Session {
     if (this.readOnlyReasons.length) return { ok: false, reason: 'readonly', detail: this.readOnlyReasons.join('\n') };
     this.blockedReason = '';
     const choices: Choices = new Map();
+    /** 上書きを了承した、壊れた .xlsx の指紋 */
+    let allowBroken = '';
     let pulled = 0;
     let lost = 0;
     for (let round = 0; round < MAX_ROUNDS; round++) {
@@ -209,9 +227,11 @@ export class MergeSession extends Session {
         // 書くものが無い：.xlsx が変わっていれば読み直して画面に出す（ロックは要らない）
         const f = await this.dir.read(this.fileName);
         if (f && this.fileChanged(f)) {
-          const next = await readXlsx(this.fileName, f.bytes);
+          const next = await readOrNull(this.fileName, f.bytes);
           // 読んでいる間に入力されたら、読み直すと消えてしまうので、書く流れに回す
           if (this.edits.size) continue;
+          // 壊れていて読めない：画面はそのまま（開き直すと控えから戻せる）
+          if (!next) return { ok: false, reason: 'readonly', detail: `${this.fileName} が壊れていて読めません。開き直すと控えから戻せます`, pulled };
           pulled += this.rebase(next, f, [], []);
         }
         this.needsMerge = false;
@@ -221,42 +241,54 @@ export class MergeSession extends Session {
       const lock = await this.takeLock();
       if (!lock.ok) return lock.busy;
       let conflicts: Conflict[] = [];
+      let askBroken = '';
       try {
         const cur = await this.dir.read(this.fileName);
         if (!cur) return { ok: false, reason: 'conflict', detail: `${this.fileName} が見つかりません` };
         if (this.fileChanged(cur)) {
-          const next = await readXlsx(this.fileName, cur.bytes);
-          // 外（Excel など）でグラフ・ピボットなどが足されていたら、書き戻すと消えるので書かない
-          if (next.readOnlyReasons.length) {
-            this.blockedReason = `${this.fileName} が他で変更され、このツールでは保存できない内容になりました。\n${next.readOnlyReasons.join('\n')}`;
+          const next = await readOrNull(this.fileName, cur.bytes);
+          if (!next) {
+            // 他の人の書き込みが途中で失敗したなど。他の人の変更は取り出せないので、この画面の内容で上書きするかを聞く
+            // （このツールで読めないだけの正しいファイルかもしれないので、黙って上書きはしない。上書き前の中身は控えに残す）
+            if (auto) {
+              this.blockedReason = `${this.fileName} が壊れていて読めません。保存を押すと、この画面の内容で上書きできます`;
+              return { ok: false, reason: 'readonly', detail: this.blockedReason, pulled };
+            }
+            // 了承済みで、壊れたファイルが前に見たものと同じなら書く。違えば（誰かが書き直した）聞き直す
+            if (allowBroken !== contentHash(cur.bytes)) askBroken = contentHash(cur.bytes);
+          } else if (next.readOnlyReasons.length) {
+            // 外（Excel など）でグラフ・ピボットなどが足されていたら、書き戻すと消えるので書かない
+            this.blockedReason = `${this.fileName} が他で変更され、このツールでは保存できない内容になりました。\n${next.readOnlyReasons.join('\n')}\nExcel で直したら「保存」をもう一度押してください`;
             return { ok: false, reason: 'readonly', detail: this.blockedReason, pulled };
-          }
-          const { changes, conflictsView } = this.changesAgainst(next);
-          const plan = planMerge(changes, choices);
-          if (plan.conflicts.length) {
-            conflicts = plan.conflicts.map((c) => conflictsView.get(c.key)!);
           } else {
-            // シートが無くなったセルは書けない（件数を知らせる）
-            lost += plan.dropMine.filter((c) => c.theirs === null).length;
-            pulled += this.rebase(next, cur, plan.keepMine, plan.dropMine);
-            // 相手と同じ値だったなどで、書くものが無くなった
-            if (!this.edits.size) {
-              this.needsMerge = false;
-              return { ok: false, reason: 'nothing', pulled, lost };
+            const { changes, conflictsView } = this.changesAgainst(next);
+            const plan = planMerge(changes, choices);
+            if (plan.conflicts.length) {
+              conflicts = plan.conflicts.map((c) => conflictsView.get(c.key)!);
+            } else {
+              // シートが無くなったセルは書けない（件数を知らせる）
+              lost += plan.dropMine.filter((c) => c.theirs === null).length;
+              pulled += this.rebase(next, cur, plan.keepMine, plan.dropMine);
+              // 相手と同じ値だったなどで、書くものが無くなった
+              if (!this.edits.size) {
+                this.needsMerge = false;
+                return { ok: false, reason: 'nothing', pulled, lost };
+              }
             }
           }
         }
-        if (!conflicts.length) {
+        if (!conflicts.length && !askBroken) {
           const backup = await this.backupIfDue(cur.bytes, auto);
           // 書いている間に入力されたセルを未保存のまま残すため、書く内容を控えておく
           const snap = [...this.edits].map(([k, e]) => ({ k, pos: e.pos, input: this.inputAt(e.pos), fmt: this.fmtAt(e.pos) }));
           try {
             await this.writeBook(snap.map((x) => x.pos));
             this.fileHash = contentHash(this.lastWritten!);
+            this.goodBytes = this.lastWritten!;
           } catch (e) {
-            // 書き込みに失敗した：保存用のブックには書きかけの値が入っているので、今の .xlsx から作り直す
-            // （残すと、後で元に戻したセルの値が別の保存のときに書かれてしまう）
-            this.loaded.book = (await readXlsx(this.fileName, cur.bytes)).book;
+            // 書き込みに失敗した：保存用のブックには書きかけの値が入っているので、手元のブックの元の .xlsx から作り直す
+            // （残すと、後で元に戻したセルの値が別の保存のときに書かれてしまう。.xlsx が壊れていたときも作り直せるよう、今の .xlsx は使わない）
+            this.loaded.book = (await readXlsx(this.fileName, this.goodBytes)).book;
             throw e;
           }
           for (const x of snap) {
@@ -269,6 +301,19 @@ export class MergeSession extends Session {
         }
       } finally {
         await this.releaseLock(lock.token);
+      }
+      // .xlsx が壊れていた：ロックを外してから、この画面の内容で上書きするかを聞く
+      if (askBroken) {
+        const ok = await this.confirmBroken(`${this.fileName} が壊れていて読めません（このツールで読めないだけのこともあります）。`);
+        if (!ok) {
+          // 自動保存がまた読み書きしないよう止めておく
+          this.blockedReason = `${this.fileName} が壊れていて読めません。保存を押すと、この画面の内容で上書きできます`;
+          return { ok: false, reason: 'cancelled', pulled };
+        }
+        allowBroken = askBroken;
+        // 了承の往復は周回に数えない（最後の周回で了承しても書けるように）
+        round--;
+        continue;
       }
       // ぶつかった：ロックを外してから選んでもらう（選んでいる間、他の人の保存を止めない）
       if (auto) {

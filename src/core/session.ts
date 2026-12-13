@@ -200,6 +200,79 @@ function stamp(d = new Date()) {
   return `${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}`;
 }
 
+/* ---------- 壊れた .xlsx を控えから戻す ---------- */
+
+async function backupDirOf(dir: Dir, fileName: string): Promise<Dir | null> {
+  try {
+    return await (await dir.getDir(fileName + '.coedit', false)).getDir('backup', false);
+  } catch (e) {
+    if (e instanceof DOMException && (e.name === 'NotFoundError' || e.name === 'TypeMismatchError')) return null;
+    throw e;
+  }
+}
+
+/**
+ * 読める控えのうち、いちばん新しいもの（無ければ null）。
+ * 壊れたファイルの控えが作られていることもあるので、新しい順に読んで確かめる
+ */
+export async function findGoodBackup(
+  dir: Dir,
+  fileName: string,
+): Promise<{ name: string; lastModified: number; brokenHash: string } | null> {
+  const bdir = await backupDirOf(dir, fileName);
+  if (!bdir) return null;
+  // 戻すかを聞いている間に誰かが直したら戻さないよう、今の .xlsx の指紋を控えておく
+  const cur = await dir.read(fileName);
+  const brokenHash = cur ? contentHash(cur.bytes) : '';
+  const base = fileName.replace(/\.[^.]+$/, '');
+  const ext = fileName.slice(base.length);
+  const names = (await bdir.list())
+    .filter((e) => e.kind === 'file' && isBackupOf(e.name, base, ext))
+    .map((e) => e.name)
+    .sort()
+    .reverse();
+  for (const name of names) {
+    const f = await bdir.read(name);
+    if (!f) continue;
+    try {
+      await readXlsx(fileName, f.bytes);
+      return { name, lastModified: f.lastModified, brokenHash };
+    } catch {
+      // この控えも読めない：1つ前を見る
+    }
+  }
+  return null;
+}
+
+/**
+ * .xlsx を控えの中身で置き換える。今の .xlsx は「<名前>_壊れた_<日時>」として控えのフォルダに残す
+ * （このツールで読めないだけの正しいファイルだったときに、取り戻せるように）。残した名前を返す。
+ * 今の .xlsx が brokenHash（戻すかを聞いたときの指紋）と違えば、誰かが書き直したので戻さない
+ */
+export async function restoreBackup(
+  dir: Dir,
+  fileName: string,
+  backupName: string,
+  brokenHash: string,
+  now = new Date(),
+): Promise<string> {
+  const bdir = await backupDirOf(dir, fileName);
+  const good = bdir && (await bdir.read(backupName));
+  if (!bdir || !good) throw new Error(`控え ${backupName} が見つかりません`);
+  const base = fileName.replace(/\.[^.]+$/, '');
+  const ext = fileName.slice(base.length);
+  let kept = '';
+  const cur = await dir.read(fileName);
+  if ((cur ? contentHash(cur.bytes) : '') !== brokenHash) throw new Error(`${fileName} が他で書き直されたので、戻しませんでした。開き直してください`);
+  if (cur) {
+    // 同じ秒に2人が戻しても重ならないよう、乱数を足す
+    kept = `${base}_壊れた_${stamp(now)}-${Math.random().toString(36).slice(2, 6)}${ext}`;
+    await bdir.write(kept, cur.bytes);
+  }
+  await dir.write(fileName, good.bytes);
+  return kept;
+}
+
 export class Session {
   readonly id: string;
   name: string;

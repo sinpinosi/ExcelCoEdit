@@ -85,6 +85,8 @@ export class Editor {
     };
     if (session instanceof MergeSession) {
       session.resolveConflicts = (c) => chooseConflicts(c);
+      session.confirmBroken = async (detail) =>
+        confirm(`${detail}\n他の人の保存が途中で失敗したおそれがあります。この画面の内容で上書きしますか？\n（壊れたファイルは控えに残します。この画面で読み込んだ後の他の人の変更は入りません）`);
       session.onReload = () => this.reloadBook();
     }
     session.onAutoSaved = (r) => {
@@ -426,7 +428,7 @@ export class Editor {
     }
     if (s instanceof MergeSession && s.blockedReason) {
       msgs.push(
-        `<b>保存できません</b>：${esc(s.blockedReason).replace(/\n/g, '<br>')}<br>（変更はこの画面に残っています。Excel で直したら「保存」をもう一度押してください）`,
+        `<b>保存できません</b>：${esc(s.blockedReason).replace(/\n/g, '<br>')}<br>（変更はこの画面に残っています）`,
       );
     }
     if (s instanceof MergeSession && s.needsMerge) {
