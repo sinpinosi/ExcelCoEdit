@@ -3,7 +3,8 @@
  * 比べるのはセルの「入力の文字列」（cellToInput）。基準＝自分が触る前、自分＝今の手元、相手＝今の .xlsx。
  */
 import { formatNumber } from './format';
-import { type Cell, type Workbook, cellToInput } from './model';
+import { type Cell, type Workbook, Sheet, cellToInput } from './model';
+import { type CellStyle, STYLE_KEYS, sameStyle } from './style';
 
 /**
  * .xlsx の中身の指紋（cyrb53 ＋ 大きさ）。更新時刻だけだと、ファイルサーバの時刻の粒度（1〜2秒）の中で
@@ -61,6 +62,10 @@ export interface Change {
   baseFmt?: string;
   mineFmt?: string;
   theirsFmt?: string;
+  /** 書式（値とは別に、項目ごとに3方向で合わせる） */
+  baseStyle?: CellStyle;
+  mineStyle?: CellStyle;
+  theirsStyle?: CellStyle;
 }
 
 export type Choice = 'mine' | 'theirs';
@@ -75,14 +80,39 @@ export interface MergePlan {
   dropMine: Change[];
   /** まだ選んでいない、ぶつかったセル */
   conflicts: Change[];
+  /** 値は変えず書式だけ変えたセル（値は相手のまま、書式だけ合わせる） */
+  styleOnly: Change[];
+}
+
+/**
+ * 書式を項目ごとに3方向で合わせる。自分が変えた項目は自分の値、それ以外は相手の値
+ * （同じ項目を両方が違う値にしていたら自分を優先する。値のように選ばせるほどではないため）
+ */
+export function mergeStyle(base: CellStyle | undefined, mine: CellStyle | undefined, theirs: CellStyle | undefined): CellStyle | undefined {
+  const out: Record<string, unknown> = {};
+  for (const k of STYLE_KEYS) {
+    const v = (mine?.[k] ?? undefined) !== (base?.[k] ?? undefined) ? mine?.[k] : theirs?.[k];
+    if (v !== undefined) out[k] = v;
+  }
+  return Object.keys(out).length ? (out as CellStyle) : undefined;
 }
 
 export function planMerge(changes: Change[], choices: Choices = new Map()): MergePlan {
-  const plan: MergePlan = { keepMine: [], dropMine: [], conflicts: [] };
+  const plan: MergePlan = { keepMine: [], dropMine: [], conflicts: [], styleOnly: [] };
   for (const c of changes) {
+    // シートが無くなった
+    if (c.theirs === null) {
+      plan.dropMine.push(c);
+      continue;
+    }
+    // 値も表示形式も変えていない（書式だけ変えた）
+    if (c.mine === c.base && c.mineFmt === c.baseFmt) {
+      plan.styleOnly.push(c);
+      continue;
+    }
     // 入力が相手と同じでも、自分だけが表示形式を変えていたら、その表示形式を書く
-    if (c.theirs !== null && c.theirs === c.mine && c.mineFmt !== c.theirsFmt && c.mineFmt !== c.baseFmt) plan.keepMine.push(c);
-    else if (c.theirs === null || c.theirs === c.mine) plan.dropMine.push(c);
+    if (c.theirs === c.mine && c.mineFmt !== c.theirsFmt && c.mineFmt !== c.baseFmt) plan.keepMine.push(c);
+    else if (c.theirs === c.mine) plan.dropMine.push(c);
     else if (c.theirs === c.base) plan.keepMine.push(c);
     else {
       const ch = choices.get(c.key);
@@ -93,7 +123,7 @@ export function planMerge(changes: Change[], choices: Choices = new Map()): Merg
   return plan;
 }
 
-/** before と after で入力が違うセル（両方にあるシートだけ）。skip のセルは除く */
+/** before と after で入力か書式が違うセル（両方にあるシートだけ）。skip のセルは除く */
 export function changedCells(before: Workbook, after: Workbook, skip: Set<string> = new Set()): CellPos[] {
   const out: CellPos[] = [];
   for (const sa of after.sheets) {
@@ -103,13 +133,19 @@ export function changedCells(before: Workbook, after: Workbook, skip: Set<string
     const check = (row: number, col: number) => {
       const p = { sheet: sa.name, row, col };
       if (skip.has(cellKey(p))) return;
-      if (cellToInput(sb.get(row, col)) !== cellToInput(sa.get(row, col))) out.push(p);
+      if (cellToInput(sb.get(row, col)) !== cellToInput(sa.get(row, col)) || !sameStyle(sb.style(row, col), sa.style(row, col))) out.push(p);
     };
-    for (const [row, col] of sa.entries()) {
-      seen.add(row * 16384 + col);
-      check(row, col);
-    }
-    for (const [row, col] of sb.entries()) if (!seen.has(row * 16384 + col)) check(row, col);
+    // 値か書式のあるセル
+    const visit = (sh: typeof sa) => {
+      for (const [row, col] of [...sh.entries(), ...sh.styledCells()]) {
+        const k = Sheet.key(row, col);
+        if (seen.has(k)) continue;
+        seen.add(k);
+        check(row, col);
+      }
+    };
+    visit(sa);
+    visit(sb);
   }
   return out;
 }

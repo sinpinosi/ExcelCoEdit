@@ -15,6 +15,7 @@ import type { Dir, FileInfo } from './fs';
 import { toBytes, toText } from './fs';
 import { type Value, Sheet, Workbook, parseInput } from './model';
 import { contentHash } from './merge';
+import { type StylePatch, cleanPatch } from './style';
 import { type Loaded, applyCells, readXlsx, refreshResults, writeXlsx } from './xlsxio';
 
 export interface CellPos {
@@ -28,17 +29,20 @@ export interface Op extends CellPos {
   ts: number;
   user: string;
   seq: number;
-  /** 打ち込んだ文字列そのもの（"" は消去） */
-  input: string;
+  /** 打ち込んだ文字列そのもの（"" は消去）。書式だけを変えるときは無い */
+  input?: string;
   /** 表示形式も一緒に変えるとき（コピー・オートフィル・元に戻す）。'General' は標準に戻す。無ければセルの表示形式を残す */
   fmt?: string;
+  /** 書式を変える項目（項目ごとに後勝ち） */
+  style?: StylePatch;
 }
 
-/** まとめて書くときの1セル分 */
+/** まとめて書くときの1セル分。input が無ければ値はそのまま */
 export interface CellInput {
   pos: CellPos;
-  input: string;
+  input?: string;
   fmt?: string;
+  style?: StylePatch;
 }
 
 export interface Presence {
@@ -161,6 +165,12 @@ const DAY = 24 * 60 * 60 * 1000;
 /** now はファイルサーバの時計。ts が極端に先の行は、以後のすべての編集に勝ってしまうので捨てる */
 function validOp(o: any, now: number): o is Op {
   const x = o as any;
+  // 書式が読めない行（新しい版が書いた項目など）でも、値は受け付ける。書式だけを捨てる
+  if (x && typeof x === 'object' && x.style !== undefined) {
+    const st = cleanPatch(x.style);
+    if (st) x.style = st;
+    else delete x.style;
+  }
   return (
     validPos(o) &&
     Number.isFinite(x.ts) &&
@@ -169,8 +179,9 @@ function validOp(o: any, now: number): o is Op {
     x.ts <= now + DAY &&
     typeof x.user === 'string' &&
     isInt(x.seq, 0, Number.MAX_SAFE_INTEGER) &&
-    typeof x.input === 'string' &&
-    (x.fmt === undefined || (typeof x.fmt === 'string' && x.fmt.length <= 255))
+    (x.input === undefined || typeof x.input === 'string') &&
+    (x.fmt === undefined || (typeof x.fmt === 'string' && x.fmt.length <= 255)) &&
+    (x.input !== undefined || x.style !== undefined)
   );
 }
 function cleanPresence(p: any, id: string): Presence | null {
@@ -492,15 +503,50 @@ export class Session {
 
   private applyOp(op: Op, changed: CellPos[]) {
     const k = posKey(op);
-    const cur = this.stamps.get(k);
-    if (cur && !later(op, cur)) return;
     const sh = this.loaded.wb.sheet(op.sheet);
     if (!sh) return;
-    this.stamps.set(k, { ts: op.ts, user: op.user, seq: op.seq });
-    applyInput(sh, op.row, op.col, op.input, op.fmt);
+    let hit = false;
+    // 値（表示形式を含む）と書式の項目は、それぞれ後勝ちで当てる（値を書いた人と色を付けた人がぶつからない）
+    if (op.input !== undefined) {
+      const cur = this.stamps.get(k);
+      if (!cur || later(op, cur)) {
+        this.stamps.set(k, { ts: op.ts, user: op.user, seq: op.seq });
+        applyInput(sh, op.row, op.col, op.input, op.fmt);
+        hit = true;
+      }
+    }
+    const style = op.style && cleanPatch(op.style);
+    if (style) {
+      const patch: Record<string, unknown> = {};
+      for (const [name, v] of Object.entries(style)) {
+        const sk = k + '\u0000' + name;
+        const cur = this.stamps.get(sk);
+        if (cur && !later(op, cur)) continue;
+        this.stamps.set(sk, { ts: op.ts, user: op.user, seq: op.seq });
+        patch[name] = v;
+      }
+      if (Object.keys(patch).length) {
+        sh.patchStyle(op.row, op.col, patch as StylePatch, this.loaded.wb.defaultFont);
+        hit = true;
+      }
+    }
+    if (!hit) return;
     const pos = { sheet: sh.name, row: op.row, col: op.col };
     this.touched.set(k, pos);
     changed.push(pos);
+  }
+
+  /** このセルの今の記録より後になる時刻（自分の時計が遅れていても、自分の操作が前の操作に負けないように） */
+  private nextTs(now: number, pos: CellPos, input: string | undefined, style: StylePatch | undefined) {
+    const k = posKey(pos);
+    let ts = now;
+    const after = (key: string) => {
+      const cur = this.stamps.get(key);
+      if (cur) ts = Math.max(ts, cur.ts + 1);
+    };
+    if (input !== undefined) after(k);
+    for (const name of Object.keys(style ?? {})) after(k + '\u0000' + name);
+    return ts;
   }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
@@ -514,8 +560,7 @@ export class Session {
     if (!validPos(pos)) return;
     const changed: CellPos[] = [];
     await this.serial(async () => {
-      const cur = this.stamps.get(posKey(pos));
-      const ts = Math.max(this.serverNow(), cur ? cur.ts + 1 : 0);
+      const ts = this.nextTs(this.serverNow(), pos, input, undefined);
       const op: Op = { sheet: pos.sheet, row: pos.row, col: pos.col, ts, user: this.id, seq: ++this.seq, input };
       this.applyOp(op, changed);
       this.engine.invalidate();
@@ -539,16 +584,25 @@ export class Session {
 
   /** 複数のセルをまとめて確定する（範囲の Delete・貼り付け）。記録ファイルへは1回で書く */
   async commitMany(items: CellInput[]) {
-    const ok = items.filter((it) => validPos(it.pos));
+    const ok = items.filter((it) => validPos(it.pos) && (it.input !== undefined || (it.style && cleanPatch(it.style))));
     if (!ok.length) return;
     const changed: CellPos[] = [];
     await this.serial(async () => {
       const now = this.serverNow();
       let text = '';
-      for (const { pos, input, fmt } of ok) {
-        const cur = this.stamps.get(posKey(pos));
-        const ts = Math.max(now, cur ? cur.ts + 1 : 0);
-        const op: Op = { sheet: pos.sheet, row: pos.row, col: pos.col, ts, user: this.id, seq: ++this.seq, input, ...(fmt !== undefined ? { fmt } : {}) };
+      for (const { pos, input, fmt, style } of ok) {
+        const ts = this.nextTs(now, pos, input, style);
+        const op: Op = {
+          sheet: pos.sheet,
+          row: pos.row,
+          col: pos.col,
+          ts,
+          user: this.id,
+          seq: ++this.seq,
+          ...(input !== undefined ? { input } : {}),
+          ...(input !== undefined && fmt !== undefined ? { fmt } : {}),
+          ...(style ? { style } : {}),
+        };
         this.applyOp(op, changed);
         text += JSON.stringify(op) + '\n';
       }

@@ -8,13 +8,19 @@
 import ExcelJS from 'exceljs';
 import { jsDateToSerial } from './format';
 import { type Cell, type Value, Sheet, Workbook, addXlfn, isError } from './model';
-import { BASE_FONT_PT, readStyle, themeColors } from './style';
+import { type CellStyle, type DefaultFont, diffStyle, readStyle, themeColors } from './style';
 
 export interface Loaded {
   wb: Workbook;
   book: ExcelJS.Workbook;
   /** 空でなければ書き戻さない（理由の一覧） */
   readOnlyReasons: string[];
+  /**
+   * 元のファイルに無く、書き戻すときに作ったセルと、そこへ最後に書いた書式。
+   * ExcelJS は新しいセルに行・列の書式を引き継ぐので、そのセルの書式は「最後に書いたもの」との差分だけを書く
+   * （引き継いだ列の塗りなどを消さない。付けた太字を外したときは外す）
+   */
+  written?: Map<string, CellStyle | undefined>;
 }
 
 /* ---------- ZIP の中のファイル名（中央ディレクトリだけを読む） ---------- */
@@ -150,13 +156,13 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
     wb.sheets.push(sh);
   });
   dropDefaultFont(wb);
-  return { wb, book, readOnlyReasons: check.readOnlyReasons };
+  return { wb, book, readOnlyReasons: check.readOnlyReasons, written: new Map() };
 }
 
 /**
- * ブックの既定のフォント（名前・大きさ）と同じ指定は消す。
+ * ブックの既定のフォント（名前・大きさ）を決め、それと同じ指定は消す。
  * Excel は書式なしのセルも既定のフォントで出すが、画面では書式なしのセルは画面のフォントで出すので、
- * 既定のフォントを付けたセルだけ字体が変わって見えないようにする。
+ * 既定のフォントを付けたセルだけ字体が変わって見えないようにする。大きさは既定に対する比で画面に出す（styleCss）。
  * ExcelJS は読み込んだ後に styles.xml の既定を捨てるので、セルで一番多く使われているものを既定とみなす
  */
 function dropDefaultFont(wb: Workbook) {
@@ -169,15 +175,83 @@ function dropDefaultFont(wb: Workbook) {
     }
   const top = <T>(m: Map<T, number>) => [...m].sort((a, b) => b[1] - a[1])[0]?.[0];
   const name = top(names);
-  const size = top(sizes);
+  wb.defaultFont = { ...(name ? { name } : {}), size: top(sizes) ?? 11 };
   for (const sh of wb.sheets)
     for (const [k, st] of sh.styles) {
-      if (st.font === name) delete st.font;
-      // 大きさは既定に対する比で持ち直す（既定が 10pt のブックでも、既定の文字を画面の標準の大きさにする）
-      if (st.size === size) delete st.size;
-      else if (st.size && size) st.size = Math.round(((st.size * BASE_FONT_PT) / size) * 100) / 100;
+      if (st.font === wb.defaultFont.name) delete st.font;
+      if (st.size === wb.defaultFont.size) delete st.size;
       if (!Object.keys(st).length) sh.styles.delete(k);
     }
+}
+
+/** 画面の書式（既定のフォントは持たない）と比べられるよう、ファイルのセルの書式を読む */
+function fileStyle(xc: ExcelJS.Cell, theme: string[], def: DefaultFont): CellStyle | undefined {
+  const st = readStyle(xc, theme);
+  if (!st) return undefined;
+  if (st.font === def.name) delete st.font;
+  if (st.size === def.size) delete st.size;
+  return st;
+}
+
+const argb = (hex: string) => ({ argb: 'FF' + hex.slice(1).toUpperCase() });
+
+/**
+ * セルの書式をファイルに書く。読んだときと違う項目だけを書き、変えていない項目（網かけの模様・テーマの色など）は残す。
+ * ExcelJS は同じ書式のセルで style のオブジェクトを共有しているので、font などを直接書き換えず丸ごと差し替える
+ */
+function writeStyle(xc: ExcelJS.Cell, want: CellStyle | undefined, theme: string[], def: DefaultFont, base: { style: CellStyle | undefined } | null) {
+  // base が無ければ元のファイルにあったセルで、今のファイルの書式と比べる。
+  // あれば新しく作ったセル（行・列の書式を引き継いでいる）で、前に書いた書式と比べて変わった項目だけを書く
+  const d = diffStyle(base ? base.style : fileStyle(xc, theme, def), want);
+  if (!d) return;
+  const style: Partial<ExcelJS.Style> = { ...xc.style };
+  if (['color', 'font', 'size', 'bold', 'italic', 'underline', 'strike'].some((k) => k in d)) {
+    const f: Partial<ExcelJS.Font> & Record<string, unknown> = { ...(xc.style?.font ?? {}) };
+    if ('color' in d) {
+      if (d.color) f.color = argb(d.color) as ExcelJS.Color;
+      else delete f.color;
+    }
+    if ('font' in d) {
+      const n = d.font ?? def.name;
+      if (n) f.name = n;
+      else delete f.name;
+      // テーマのフォント（scheme）が残ると、Excel は名前よりテーマのフォントを使う
+      delete f.scheme;
+    }
+    if ('size' in d) f.size = d.size ?? def.size;
+    for (const k of ['bold', 'italic', 'strike'] as const)
+      if (k in d) {
+        if (d[k]) f[k] = true;
+        else delete f[k];
+      }
+    if ('underline' in d) {
+      if (d.underline) f.underline = d.underline;
+      else delete f.underline;
+    }
+    style.font = f as ExcelJS.Font;
+  }
+  if ('fill' in d) {
+    if (d.fill) style.fill = { type: 'pattern', pattern: 'solid', fgColor: argb(d.fill) as ExcelJS.Color };
+    else delete style.fill;
+  }
+  if ('h' in d || 'v' in d || 'wrap' in d) {
+    const a: Partial<ExcelJS.Alignment> = { ...(xc.style?.alignment ?? {}) };
+    if ('h' in d) {
+      if (d.h) a.horizontal = d.h;
+      else delete a.horizontal;
+    }
+    if ('v' in d) {
+      if (d.v) a.vertical = d.v;
+      else delete a.vertical;
+    }
+    if ('wrap' in d) {
+      if (d.wrap) a.wrapText = true;
+      else delete a.wrapText;
+    }
+    if (Object.keys(a).length) style.alignment = a;
+    else delete style.alignment;
+  }
+  xc.style = style as ExcelJS.Style;
 }
 
 /* ---------- 書き戻し ---------- */
@@ -199,12 +273,19 @@ export interface CellRef {
  * result は数式の計算結果（Excel で開いたときに再計算するまでの表示用）。
  */
 export function applyCells(loaded: Loaded, refs: Iterable<CellRef>, result: (ref: CellRef) => Value) {
+  const theme = themeColors(loaded.book);
   for (const ref of refs) {
     const sh = loaded.wb.sheet(ref.sheet);
     const ws = loaded.book.getWorksheet(sh?.name ?? ref.sheet);
     if (!sh || !ws) continue;
     const cell = sh.get(ref.row, ref.col);
+    const key = `${ws.name}!${ref.row},${ref.col}`;
+    const written = (loaded.written ??= new Map());
+    const added = written.has(key) || !ws.findCell(ref.row, ref.col);
+    const want = sh.style(ref.row, ref.col);
     const xc = ws.getCell(ref.row, ref.col);
+    writeStyle(xc, want, theme, loaded.wb.defaultFont, added ? { style: written.get(key) } : null);
+    if (added) written.set(key, want);
     if (!cell) {
       xc.value = null;
       continue;
@@ -214,7 +295,8 @@ export function applyCells(loaded: Loaded, refs: Iterable<CellRef>, result: (ref
     } else {
       xc.value = toExcelValue(cell.v);
     }
-    if (cell.fmt && xc.numFmt !== cell.fmt) xc.numFmt = cell.fmt;
+    // numFmt の setter は共有の style を書き換えて、同じ書式の他のセルにも移るので、丸ごと差し替える
+    if (cell.fmt && xc.numFmt !== cell.fmt) xc.style = { ...xc.style, numFmt: cell.fmt };
   }
 }
 

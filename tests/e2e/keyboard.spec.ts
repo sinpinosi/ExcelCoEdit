@@ -416,3 +416,52 @@ for (const mode of ['save', 'realtime'] as const) {
     await expect(bar(page)).toHaveValue('=B2');
   });
 }
+
+/* ---------- 書式（ツールバー・書式のコピー。2方式とも） ---------- */
+
+for (const mode of ['save', 'realtime'] as const) {
+  test(`[${mode}] ツールバーと Ctrl+B で書式を変え、書式のコピーで貼り、Ctrl+Z で戻す`, async ({ page }) => {
+    await open(page, mode);
+    const st = async (a: string) => (await cell(page, a).getAttribute('style')) ?? '';
+    // Ctrl+B で太字。ボタンも押された状態になる
+    await cell(page, 'B2').click();
+    await page.keyboard.press('Control+b');
+    await expect(cell(page, 'B2')).toHaveAttribute('style', /font-weight:700/);
+    await expect(page.locator('[data-test=fmt-bold]')).toHaveClass(/\bon\b/);
+    await expect(page.locator('[data-test=grid]')).toBeFocused();
+    // 範囲に斜体と塗り
+    await cell(page, 'C3').click({ modifiers: ['Shift'] });
+    await page.locator('[data-test=fmt-italic]').click();
+    for (const a of ['B2', 'C2', 'B3', 'C3']) await expect(cell(page, a)).toHaveAttribute('style', /font-style:italic/);
+    await page.locator('[data-test=fmt-fill-menu]').click();
+    await expect(page.locator('[data-test=palette]')).toBeVisible();
+    await page.locator('[data-test=palette] button[data-c="#ff0000"]').click();
+    await expect(page.locator('[data-test=palette]')).toBeHidden();
+    for (const a of ['B2', 'C2', 'B3', 'C3']) await expect(cell(page, a)).toHaveAttribute('style', /--fill:#ff0000/);
+    await expect.poll(() => st('B4')).not.toMatch(/--fill/);
+    // 塗りのボタン本体は最後の色で塗る
+    await cell(page, 'A4').click();
+    await page.locator('[data-test=fmt-fill]').click();
+    await expect(cell(page, 'A4')).toHaveAttribute('style', /--fill:#ff0000/);
+    // 書式のコピー：B2 の書式を E6 に貼る。貼ったらはけは終わる
+    await cell(page, 'B2').click();
+    await page.locator('[data-test=fmt-painter]').click();
+    await expect(page.locator('[data-test=fmt-painter]')).toHaveClass(/\bon\b/);
+    await cell(page, 'E6').click();
+    await expect(cell(page, 'E6')).toHaveAttribute('style', /font-weight:700/);
+    await expect(cell(page, 'E6')).toHaveAttribute('style', /--fill:#ff0000/);
+    await expect(page.locator('[data-test=fmt-painter]')).not.toHaveClass(/\bon\b/);
+    // 値は変わらない
+    await expect(cell(page, 'B2')).toHaveText('120');
+    // Ctrl+Z で書式の貼り付け・塗りを戻す
+    await page.keyboard.press('Control+z');
+    await expect.poll(() => st('E6')).not.toMatch(/--fill|font-weight/);
+    await page.keyboard.press('Control+z');
+    await expect.poll(() => st('A4')).not.toMatch(/--fill/);
+    await expect(cell(page, 'B2')).toHaveAttribute('style', /--fill:#ff0000/);
+    // Esc ではけをやめる
+    await page.locator('[data-test=fmt-painter]').click();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('[data-test=fmt-painter]')).not.toHaveClass(/\bon\b/);
+  });
+}

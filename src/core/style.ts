@@ -1,6 +1,7 @@
 /**
- * ファイルのセルの書式（文字色・塗り・フォント・太字・斜体・下線・取り消し線・寄せ・折り返し）を、表示用に読み取る。
- * 表示だけに使い、共同編集の記録（ops）には入れない。ファイルへ書き戻すときは ExcelJS のブックの書式がそのまま残る。
+ * セルの書式（文字色・塗り・フォント・太字・斜体・下線・取り消し線・寄せ・折り返し）。
+ * ファイルから読み、ツールバーで変えたものは共同編集の記録（ops）に項目ごとに入れる。
+ * ファイルへ書き戻すときは、読んだときと違う項目だけを ExcelJS のブックに書く（変えていない模様などを残すため）。
  */
 import type ExcelJS from 'exceljs';
 
@@ -10,7 +11,7 @@ export interface CellStyle {
   /** 塗り（#rrggbb） */
   fill?: string;
   font?: string;
-  /** フォントの大きさ（pt。読み込み後は、ブックの既定の大きさを 11pt とした換算） */
+  /** フォントの大きさ（pt）。ブックの既定と同じなら持たない */
   size?: number;
   bold?: boolean;
   italic?: boolean;
@@ -139,21 +140,87 @@ export function readStyle(cell: ExcelJS.Cell, theme: string[]): CellStyle | unde
   return Object.keys(out).length ? out : undefined;
 }
 
-/** 既定のフォントの大きさ（pt）。この大きさを画面の 13px にする */
-export const BASE_FONT_PT = 11;
+/** ブックの既定のフォント。この大きさを画面の 13px にする */
+export interface DefaultFont {
+  name?: string;
+  size: number;
+}
+export const BASE_FONT: DefaultFont = { size: 11 };
 const BASE_PX = 13;
+
+/** 書式の一部を変える指示。null はその項目を消す（自動・既定に戻す） */
+export type StylePatch = { [K in keyof CellStyle]?: CellStyle[K] | null };
+
+export const STYLE_KEYS = ['color', 'fill', 'font', 'size', 'bold', 'italic', 'underline', 'strike', 'h', 'v', 'wrap'] as const satisfies readonly (keyof CellStyle)[];
+
+const HEX = /^#[0-9a-f]{6}$/;
+/** 他の人が書いた記録の書式を確かめる（壊れた・細工した値は捨てる）。正しければ整えたものを返す */
+export function cleanPatch(p: unknown): StylePatch | null {
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return null;
+  const o = p as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(o)) {
+    const v = o[k];
+    if (!(STYLE_KEYS as readonly string[]).includes(k)) return null;
+    if (v === null) {
+      out[k] = null;
+      continue;
+    }
+    const ok =
+      k === 'color' || k === 'fill'
+        ? typeof v === 'string' && HEX.test(v)
+        : k === 'font'
+          ? typeof v === 'string' && v.length > 0 && v.length <= 31
+          : k === 'size'
+            ? typeof v === 'number' && v >= 1 && v <= 409
+            : k === 'underline'
+              ? v === 'single' || v === 'double'
+              : k === 'h'
+                ? v === 'left' || v === 'center' || v === 'right' || v === 'justify'
+                : k === 'v'
+                  ? v === 'top' || v === 'middle' || v === 'bottom'
+                  : typeof v === 'boolean';
+    if (!ok) return null;
+    out[k] = v;
+  }
+  return Object.keys(out).length ? (out as StylePatch) : null;
+}
+
+/** 書式に変更を当てた結果（何も残らなければ undefined）。既定と同じフォント名・大きさ、false の項目は持たない */
+export function patchStyle(s: CellStyle | undefined, patch: StylePatch, def: DefaultFont): CellStyle | undefined {
+  const out: Record<string, unknown> = { ...(s ?? {}) };
+  for (const k of STYLE_KEYS) {
+    if (!(k in patch)) continue;
+    const v = patch[k];
+    if (v === null || v === undefined || v === false || (k === 'font' && v === def.name) || (k === 'size' && v === def.size)) delete out[k];
+    else out[k] = v;
+  }
+  return Object.keys(out).length ? (out as CellStyle) : undefined;
+}
+
+/** 2つの書式が同じか */
+export function sameStyle(a: CellStyle | undefined, b: CellStyle | undefined): boolean {
+  return STYLE_KEYS.every((k) => (a?.[k] ?? undefined) === (b?.[k] ?? undefined));
+}
+
+/** a から b にする変更（違う項目だけ。無ければ undefined） */
+export function diffStyle(a: CellStyle | undefined, b: CellStyle | undefined): StylePatch | undefined {
+  const out: Record<string, unknown> = {};
+  for (const k of STYLE_KEYS) if ((a?.[k] ?? undefined) !== (b?.[k] ?? undefined)) out[k] = b?.[k] ?? null;
+  return Object.keys(out).length ? (out as StylePatch) : undefined;
+}
 
 /**
  * 表示用の CSS（style 属性に足す文字列）。塗りと文字色は CSS 変数で渡し、
  * 編集中・未対応の関数・エラーなどの状態の色が上に出るようにする
  */
-export function styleCss(s: CellStyle | undefined, merged: boolean): string {
+export function styleCss(s: CellStyle | undefined, merged: boolean, base: DefaultFont = BASE_FONT): string {
   if (!s) return '';
   let css = '';
   if (s.fill) css += `--fill:${s.fill};`;
   if (s.color) css += `--fc:${s.color};`;
   if (s.font) css += `font-family:"${s.font.replace(/["\\;{}<>]/g, '')}",'Yu Gothic UI','Meiryo',system-ui,sans-serif;`;
-  if (s.size && s.size !== BASE_FONT_PT) css += `font-size:${Math.round(((s.size * BASE_PX) / BASE_FONT_PT) * 10) / 10}px;`;
+  if (s.size && s.size !== base.size) css += `font-size:${Math.round(((s.size * BASE_PX) / base.size) * 10) / 10}px;`;
   if (s.bold) css += 'font-weight:700;';
   if (s.italic) css += 'font-style:italic;';
   const deco = [s.underline ? 'underline' : '', s.strike ? 'line-through' : ''].filter(Boolean).join(' ');

@@ -59,7 +59,7 @@ describe('書式の読み込み', () => {
     expect(s.style(5, 3)).toEqual({ bold: true });
     expect(s.style(5, 1)?.h).toBe('right');
   });
-  it('既定が 10pt のブックでは、大きさを 11pt 基準に換算する。網かけは前景色を薄く混ぜる', async () => {
+  it('既定のフォントはブックで一番多いものとして持ち、大きさはそのまま持つ。網かけは前景色を薄く混ぜる', async () => {
     const book = new ExcelJS.Workbook();
     const ws = book.addWorksheet('S');
     for (const a of ['A1', 'A2', 'A3']) ws.getCell(a).font = { name: 'MS Gothic', size: 10 };
@@ -69,7 +69,8 @@ describe('書式の読み込み', () => {
     const bytes = new Uint8Array((await book.xlsx.writeBuffer()) as ArrayBuffer);
     const s = (await readXlsx('s.xlsx', bytes)).wb.sheet('S')!;
     expect(s.style(1, 1)).toBeUndefined();
-    expect(s.style(1, 2)).toEqual({ size: 22 });
+    expect(s.style(1, 2)).toEqual({ size: 20 });
+    expect((await readXlsx('s.xlsx', bytes)).wb.defaultFont).toEqual({ name: 'MS Gothic', size: 10 });
     expect(s.style(1, 3)?.fill).toBe('#bfbfbf');
     expect(s.style(2, 3)?.fill).toBe('#4000bf');
   });
@@ -85,6 +86,9 @@ describe('表示用の CSS', () => {
     expect(css).toContain('text-decoration:underline line-through;');
     expect(css).toContain('text-align:right;');
     expect(styleCss({ size: 22 }, false)).toContain('font-size:26px;');
+    // 既定が 10pt のブックでは 20pt が 26px、10pt は書かない
+    expect(styleCss({ size: 20 }, false, { name: 'MS Gothic', size: 10 })).toContain('font-size:26px;');
+    expect(styleCss({ size: 10 }, false, { name: 'MS Gothic', size: 10 })).not.toContain('font-size');
   });
   it('結合セルは flex の寄せ', () => {
     expect(styleCss({ h: 'left', v: 'top' }, true)).toContain('justify-content:flex-start;');

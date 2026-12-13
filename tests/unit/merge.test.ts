@@ -3,7 +3,7 @@ import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { parseConfig } from '../../src/config';
 import { MemDir } from '../../src/core/fs';
-import { type Change, cellKey, contentHash, keepMineCell, planMerge } from '../../src/core/merge';
+import { type Change, cellKey, contentHash, keepMineCell, mergeStyle, planMerge } from '../../src/core/merge';
 import { MergeSession } from '../../src/core/mergeSession';
 import { Session, findGoodBackup, restoreBackup } from '../../src/core/session';
 import { BrokenXlsxError, readXlsx } from '../../src/core/xlsxio';
@@ -570,5 +570,55 @@ describe('設定', () => {
     expect(parseConfig({ autosaveMinutes: 0 }).autosaveMinutes).toBe(0);
     expect(parseConfig({ autosaveMinutes: 0.1 }).autosaveMinutes).toBe(5);
     expect(parseConfig({ autosaveMinutes: 10 }).autosaveMinutes).toBe(10);
+  });
+});
+
+describe('書式の保存（save 方式）', () => {
+  const fileStyle = async (root: MemDir, row: number, col: number) => {
+    const f = await root.read('売上.xlsx');
+    return (await readXlsx('売上.xlsx', f!.bytes)).wb.sheet('S')!.style(row, col);
+  };
+
+  it('mergeStyle は項目ごとに、自分が変えた項目は自分の、それ以外は相手のものにする', () => {
+    expect(mergeStyle({ bold: true }, { bold: true, fill: '#ff0000' }, { italic: true })).toEqual({ fill: '#ff0000', italic: true });
+    expect(mergeStyle(undefined, { fill: '#ff0000' }, { fill: '#00ff00', bold: true })).toEqual({ fill: '#ff0000', bold: true });
+    expect(mergeStyle({ fill: '#ff0000' }, undefined, { fill: '#ff0000', bold: true })).toEqual({ bold: true });
+  });
+
+  it('書式だけの変更は相手の値の変更とぶつからず、両方残る', async () => {
+    const { root, sessions: [a, b], later } = await setupSave();
+    await a.commit(P(1, 1), '10');
+    expect(await a.save()).toMatchObject({ ok: true });
+    later();
+    await b.commitMany([{ pos: P(1, 1), style: { bold: true } }]);
+    b.resolveConflicts = async () => {
+      throw new Error('聞かないはず');
+    };
+    expect(await b.save()).toMatchObject({ ok: true });
+    expect(await fileVal(root, 'A1')).toBe(10);
+    expect(await fileStyle(root, 1, 1)).toEqual({ bold: true });
+    expect(val(b, 1, 1)).toBe(10);
+  });
+
+  it('同じセルの書式の違う項目は両方残り、同じ項目は後から保存した人のものになる（選ばせない）', async () => {
+    const { root, sessions: [a, b], later } = await setupSave();
+    await a.commitMany([{ pos: P(2, 1), style: { fill: '#ff0000', italic: true } }]);
+    expect(await a.save()).toMatchObject({ ok: true });
+    later();
+    await b.commitMany([{ pos: P(2, 1), style: { fill: '#00ff00', bold: true } }]);
+    expect(await b.save()).toMatchObject({ ok: true });
+    expect(await fileStyle(root, 2, 1)).toEqual({ fill: '#00ff00', bold: true, italic: true });
+    expect(b.workbook.sheet('S')!.style(2, 1)).toEqual({ fill: '#00ff00', bold: true, italic: true });
+    // 他のセルには付かない
+    expect(await fileStyle(root, 1, 1)).toBeUndefined();
+    expect(await fileStyle(root, 3, 1)).toBeUndefined();
+  });
+
+  it('書式を元に戻したら未保存でなくなる', async () => {
+    const { sessions: [a] } = await setupSave(1);
+    await a.commitMany([{ pos: P(1, 1), style: { bold: true } }]);
+    expect(await a.hasUnsaved()).toBe(true);
+    await a.commitMany([{ pos: P(1, 1), style: { bold: null } }]);
+    expect(await a.hasUnsaved()).toBe(false);
   });
 });

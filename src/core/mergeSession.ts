@@ -11,9 +11,10 @@
  */
 import { Engine } from './formula';
 import { formatNumber } from './format';
-import { type Change, type Choice, type Choices, cellKey, changedCells, contentHash, keepMineCell, planMerge } from './merge';
+import { type Change, type Choice, type Choices, cellKey, changedCells, contentHash, keepMineCell, mergeStyle, planMerge } from './merge';
 import { cellToInput } from './model';
 import { type CellInput, type CellPos, type SaveResult, Session, type SessionOptions, applyInput, validPos } from './session';
+import { type CellStyle, type StylePatch, patchStyle, sameStyle } from './style';
 import { BrokenXlsxError, readXlsx } from './xlsxio';
 
 /** 読めなければ null（壊れている）。それ以外の失敗はそのまま投げる */
@@ -45,8 +46,8 @@ export class MergeSession extends Session {
   private fileHash = '';
   /** 手元のブックの元になった .xlsx の中身（書き込みに失敗したとき、保存用のブックを作り直すのに使う） */
   private goodBytes: Uint8Array = new Uint8Array();
-  /** 自分が変えたセルと、最初に触る前の入力・表示形式 */
-  private edits = new Map<string, { pos: CellPos; base: string; baseFmt?: string }>();
+  /** 自分が変えたセルと、最初に触る前の入力・表示形式・書式 */
+  private edits = new Map<string, { pos: CellPos; base: string; baseFmt?: string; baseStyle?: CellStyle }>();
   private workReady = false;
   /** 実行中の保存（保存の途中や、ぶつかったセルを選んでいる間は次の保存を待たせる） */
   private running: Promise<SaveResult> | null = null;
@@ -102,14 +103,14 @@ export class MergeSession extends Session {
   }
 
   override async commitMany(items: CellInput[]) {
-    const changed = items.map((it) => this.applyLocal(it.pos, it.input, it.fmt)).filter((p): p is CellPos => !!p);
+    const changed = items.map((it) => this.applyLocal(it.pos, it.input, it.fmt, it.style)).filter((p): p is CellPos => !!p);
     if (!changed.length) return;
     this.engine.invalidate();
     this.onCells(changed);
   }
 
   /** 手元のブックに当てて、変更の一覧を更新する */
-  private applyLocal(pos: CellPos, input: string, fmt?: string): CellPos | undefined {
+  private applyLocal(pos: CellPos, input: string | undefined, fmt?: string, style?: StylePatch): CellPos | undefined {
     if (!validPos(pos)) return;
     const sh = this.loaded.wb.sheet(pos.sheet);
     if (!sh) return;
@@ -119,11 +120,13 @@ export class MergeSession extends Session {
     const before = sh.get(p.row, p.col);
     const base = prev ? prev.base : cellToInput(before);
     const baseFmt = prev ? prev.baseFmt : before?.fmt;
-    applyInput(sh, p.row, p.col, input, fmt);
-    // 元の入力・表示形式に戻したら、変更なしとして扱う
+    const baseStyle = prev ? prev.baseStyle : sh.style(p.row, p.col);
+    if (input !== undefined) applyInput(sh, p.row, p.col, input, fmt);
+    if (style) sh.patchStyle(p.row, p.col, style, this.loaded.wb.defaultFont);
+    // 元の入力・表示形式・書式に戻したら、変更なしとして扱う
     const now = sh.get(p.row, p.col);
-    if (cellToInput(now) === base && now?.fmt === baseFmt) this.edits.delete(k);
-    else this.edits.set(k, { pos: p, base, baseFmt });
+    if (cellToInput(now) === base && now?.fmt === baseFmt && sameStyle(sh.style(p.row, p.col), baseStyle)) this.edits.delete(k);
+    else this.edits.set(k, { pos: p, base, baseFmt, baseStyle });
     return p;
   }
 
@@ -161,6 +164,9 @@ export class MergeSession extends Session {
   private fmtAt(p: CellPos) {
     return this.loaded.wb.sheet(p.sheet)?.get(p.row, p.col)?.fmt;
   }
+  private styleAt(p: CellPos) {
+    return this.loaded.wb.sheet(p.sheet)?.style(p.row, p.col);
+  }
 
   /** 新しい .xlsx と手元の変更を比べる */
   private changesAgainst(next: Awaited<ReturnType<typeof readXlsx>>): { changes: Change[]; conflictsView: Map<string, Conflict> } {
@@ -179,6 +185,9 @@ export class MergeSession extends Session {
         baseFmt: e.baseFmt,
         mineFmt: mineCell?.fmt,
         theirsFmt: theirsCell?.fmt,
+        baseStyle: e.baseStyle,
+        mineStyle: this.styleAt(e.pos),
+        theirsStyle: ns?.style(e.pos.row, e.pos.col),
       };
       changes.push(c);
       view.set(key, { ...c, mineText: show(c.mine, mineCell), theirsText: show(c.theirs, theirsCell) });
@@ -187,22 +196,35 @@ export class MergeSession extends Session {
   }
 
   /**
-   * 新しい .xlsx を手元のブックにする。自分の変更のうち keep のセルだけを当て直し、基準を新しい .xlsx に進める。
-   * 戻り値は、相手の変更で値が変わったセルの数
+   * 新しい .xlsx を手元のブックにする。自分の変更のうち keep のセルは値を当て直し、
+   * drop・styleOnly のセルは値を相手のままにする。書式はどれも項目ごとに3方向で合わせる（シートが無くなったセルは捨てる）。
+   * 基準は新しい .xlsx に進める。戻り値は、相手の変更で値か書式が変わったセルの数
    */
-  private rebase(next: Awaited<ReturnType<typeof readXlsx>>, file: { bytes: Uint8Array }, keep: Change[], drop: Change[]): number {
+  private rebase(next: Awaited<ReturnType<typeof readXlsx>>, file: { bytes: Uint8Array }, keep: Change[], drop: Change[], styleOnly: Change[] = []): number {
     const old = this.loaded.wb;
     const pulled = changedCells(old, next.wb, new Set(this.edits.keys())).length;
-    for (const c of drop) this.edits.delete(c.key);
-    for (const c of keep) {
-      const ns = next.wb.sheet(c.pos.sheet)!;
-      const mine = old.sheet(c.pos.sheet)?.get(c.pos.row, c.pos.col);
-      const theirsFmt = ns.get(c.pos.row, c.pos.col)?.fmt;
-      const placed = keepMineCell(mine, this.edits.get(c.key)?.baseFmt, theirsFmt);
-      ns.set(c.pos.row, c.pos.col, placed);
-      // これからは新しい .xlsx が基準（その後で相手がまた変えたら、そこからの差で比べる）。
-      // 表示形式は手元に置いたものを基準にする（相手の値に戻したときに、表示形式の違いだけで未保存に残らないように）
-      this.edits.set(c.key, { pos: { ...c.pos, sheet: ns.name }, base: c.theirs ?? '', baseFmt: placed?.fmt });
+    const keepSet = new Set(keep);
+    for (const c of [...keep, ...drop, ...styleOnly]) {
+      const ns = next.wb.sheet(c.pos.sheet);
+      const e = this.edits.get(c.key);
+      if (!ns || c.theirs === null || !e) {
+        this.edits.delete(c.key);
+        continue;
+      }
+      const { row, col } = c.pos;
+      const style = patchStyle(undefined, mergeStyle(e.baseStyle, c.mineStyle, c.theirsStyle) ?? {}, next.wb.defaultFont);
+      ns.setStyle(row, col, style);
+      const pos = { ...c.pos, sheet: ns.name };
+      if (keepSet.has(c)) {
+        const placed = keepMineCell(old.sheet(c.pos.sheet)?.get(row, col), e.baseFmt, c.theirsFmt);
+        ns.set(row, col, placed);
+        // これからは新しい .xlsx が基準（その後で相手がまた変えたら、そこからの差で比べる）。
+        // 表示形式は手元に置いたものを基準にする（相手の値に戻したときに、表示形式の違いだけで未保存に残らないように）
+        this.edits.set(c.key, { pos, base: c.theirs, baseFmt: placed?.fmt, baseStyle: c.theirsStyle });
+      } else if (!sameStyle(style, c.theirsStyle)) {
+        // 値は相手のまま、自分の書式だけを書く
+        this.edits.set(c.key, { pos, base: c.theirs, baseFmt: c.theirsFmt, baseStyle: c.theirsStyle });
+      } else this.edits.delete(c.key);
     }
     this.loaded = next;
     this.engine = new Engine(next.wb);
@@ -282,7 +304,7 @@ export class MergeSession extends Session {
             } else {
               // シートが無くなったセルは書けない（件数を知らせる）
               lost += plan.dropMine.filter((c) => c.theirs === null).length;
-              pulled += this.rebase(next, cur, plan.keepMine, plan.dropMine);
+              pulled += this.rebase(next, cur, plan.keepMine, plan.dropMine, plan.styleOnly);
               // 相手と同じ値だったなどで、書くものが無くなった
               if (!this.edits.size) {
                 this.needsMerge = false;
@@ -294,7 +316,8 @@ export class MergeSession extends Session {
         if (!conflicts.length && !askBroken) {
           const backup = await this.backupIfDue(cur.bytes, auto);
           // 書いている間に入力されたセルを未保存のまま残すため、書く内容を控えておく
-          const snap = [...this.edits].map(([k, e]) => ({ k, pos: e.pos, input: this.inputAt(e.pos), fmt: this.fmtAt(e.pos) }));
+          const snap = [...this.edits].map(([k, e]) => ({ k, pos: e.pos, input: this.inputAt(e.pos), fmt: this.fmtAt(e.pos), style: this.styleAt(e.pos) }));
+          const written = new Map(this.loaded.written);
           try {
             await this.writeBook(snap.map((x) => x.pos));
             this.fileHash = contentHash(this.lastWritten!);
@@ -303,12 +326,13 @@ export class MergeSession extends Session {
             // 書き込みに失敗した：保存用のブックには書きかけの値が入っているので、手元のブックの元の .xlsx から作り直す
             // （残すと、後で元に戻したセルの値が別の保存のときに書かれてしまう。.xlsx が壊れていたときも作り直せるよう、今の .xlsx は使わない）
             this.loaded.book = (await readXlsx(this.fileName, this.goodBytes)).book;
+            this.loaded.written = written;
             throw e;
           }
           for (const x of snap) {
             // 書いた値のままなら保存済み。変わっていたら、書いた値を基準にして未保存に残す
-            if (this.inputAt(x.pos) === x.input && this.fmtAt(x.pos) === x.fmt) this.edits.delete(x.k);
-            else this.edits.set(x.k, { pos: x.pos, base: x.input, baseFmt: x.fmt });
+            if (this.inputAt(x.pos) === x.input && this.fmtAt(x.pos) === x.fmt && sameStyle(this.styleAt(x.pos), x.style)) this.edits.delete(x.k);
+            else this.edits.set(x.k, { pos: x.pos, base: x.input, baseFmt: x.fmt, baseStyle: x.style });
           }
           this.needsMerge = false;
           return { ok: true, backup, pulled, lost };

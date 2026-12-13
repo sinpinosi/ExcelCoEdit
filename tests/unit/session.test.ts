@@ -581,3 +581,62 @@ describe('自動保存', () => {
     expect((await bdir.list()).map((e) => e.name)).toContain('売上_メモ.xlsx');
   });
 });
+
+describe('書式の共同編集（realtime 方式）', () => {
+  const style = (s: Session, row: number, col: number) => s.workbook.sheet('S')!.style(row, col);
+
+  it('書式の変更が相手に届き、保存すると .xlsx に書き戻される（他のセルには漏れない）', async () => {
+    const { root, sessions: [a, b] } = await setup(['a', 'b']);
+    await a.commitMany([{ pos: P(5, 1), style: { bold: true, fill: '#ff0000', color: '#0000ff', size: 16, h: 'center' } }]);
+    await b.tick();
+    expect(style(b, 5, 1)).toEqual({ bold: true, fill: '#ff0000', color: '#0000ff', size: 16, h: 'center' });
+    // 書式だけのセルは値のセルにならない
+    expect(b.workbook.sheet('S')!.get(5, 1)).toBeUndefined();
+    expect((await b.save()).ok).toBe(true);
+    const book = new ExcelJS.Workbook();
+    await book.xlsx.load((await root.read('売上.xlsx'))!.bytes.slice().buffer as ArrayBuffer);
+    const ws = book.getWorksheet('S')!;
+    const a5 = ws.getCell('A5');
+    expect(a5.font?.bold).toBe(true);
+    expect(a5.font?.size).toBe(16);
+    expect(a5.font?.color?.argb).toBe('FF0000FF');
+    expect((a5.fill as ExcelJS.FillPattern).fgColor?.argb).toBe('FFFF0000');
+    expect(a5.alignment?.horizontal).toBe('center');
+    // 元からあった書式は残り、触っていないセルに書式は付かない
+    expect(ws.getCell('C1').font?.bold).toBe(true);
+    for (const addr of ['A1', 'A2', 'A4', 'A6', 'B5']) {
+      const c = ws.getCell(addr);
+      expect(c.font?.bold, addr).toBeFalsy();
+      expect((c.fill as ExcelJS.FillPattern | undefined)?.fgColor, addr).toBeUndefined();
+    }
+  });
+
+  it('値と書式、書式の違う項目は両方残る。同じ項目は後の方が残る', async () => {
+    const { sessions: [a, b] } = await setup(['a', 'b']);
+    await a.commit(P(1, 1), '7');
+    await b.commitMany([{ pos: P(1, 1), style: { bold: true, fill: '#00ff00' } }]);
+    await a.commitMany([{ pos: P(1, 1), style: { italic: true } }]);
+    await b.commitMany([{ pos: P(1, 1), style: { fill: '#ffff00' } }]);
+    await a.tick();
+    await b.tick();
+    for (const s of [a, b]) {
+      expect(val(s, 1, 1)).toBe(7);
+      expect(style(s, 1, 1)).toEqual({ bold: true, italic: true, fill: '#ffff00' });
+    }
+    // null で項目を消す（塗りなし・太字の解除）
+    await a.commitMany([{ pos: P(1, 1), style: { fill: null, bold: false } }]);
+    await b.tick();
+    expect(style(b, 1, 1)).toEqual({ italic: true });
+  });
+
+  it('壊れた書式の指示は書かない', async () => {
+    const { sessions: [a, b] } = await setup(['a', 'b']);
+    await a.commitMany([{ pos: P(5, 1), style: { color: 'red' } as never }]);
+    // 読めない書式（新しい版が足した項目など）が付いていても、値は受け付ける
+    await a.commitMany([{ pos: P(6, 1), input: '3', style: { glow: true } as never }]);
+    await b.tick();
+    expect(style(b, 5, 1)).toBeUndefined();
+    expect(val(b, 6, 1)).toBe(3);
+    expect(style(b, 6, 1)).toBeUndefined();
+  });
+});

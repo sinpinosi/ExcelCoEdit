@@ -200,7 +200,7 @@ test('Ctrl+Z は自分の操作だけを戻し、後から B が書き換えた�
   await typeInto(b, 'C2', '20');
   await expect(cell(a, 'C2')).toHaveText('20', { timeout: 4000 });
   await a.keyboard.press('Control+z');
-  await expect(a.locator('[data-test=toast]')).toContainText('他の人が後から変更したセル 1 個');
+  await expect(a.locator('[data-test=toast]')).toContainText('他の人が後から変更した部分（1 セル）');
   await expect(cell(a, 'C2')).toHaveText('20');
   await expect(cell(b, 'C2')).toHaveText('20');
 
@@ -210,4 +210,16 @@ test('Ctrl+Z は自分の操作だけを戻し、後から B が書き換えた�
   await a.keyboard.press('Control+z');
   await expect(cell(a, 'C3')).toHaveText('5');
   await expect(cell(b, 'C3')).toHaveText('5', { timeout: 4000 });
+
+  // B が後から太字にしただけなら、A の入力は戻せて、B の太字は残る
+  await typeInto(a, 'F2', 'x');
+  await expect(cell(b, 'F2')).toHaveText('x', { timeout: 4000 });
+  await cell(b, 'F2').click();
+  await b.keyboard.press('Control+b');
+  await expect(cell(a, 'F2')).toHaveCSS('font-weight', '700', { timeout: 4000 });
+  await a.keyboard.press('Control+z');
+  await expect(cell(a, 'F2')).toHaveText('');
+  await expect(cell(a, 'F2')).toHaveCSS('font-weight', '700');
+  await expect(cell(b, 'F2')).toHaveText('', { timeout: 4000 });
+  await expect(cell(b, 'F2')).toHaveCSS('font-weight', '700');
 });

@@ -3,7 +3,7 @@
  * 編集の記録（ops）には入力した文字列そのものを残し、当てるときにここで解釈する。
  */
 import { dateToSerial } from './format';
-import type { CellStyle } from './style';
+import { type CellStyle, type DefaultFont, type StylePatch, BASE_FONT, patchStyle } from './style';
 
 export interface ErrorValue {
   error: string;
@@ -29,7 +29,7 @@ export class Sheet {
   cells = new Map<number, Cell>();
   merges: string[] = [];
   colWidths = new Map<number, number>();
-  /** ファイルの書式（表示だけに使う。値の編集では変わらない） */
+  /** セルの書式（値の編集では変わらない。ツールバーで変える） */
   styles = new Map<number, CellStyle>();
   maxRow = 0;
   maxCol = 0;
@@ -54,6 +54,19 @@ export class Sheet {
   }
   style(row: number, col: number): CellStyle | undefined {
     return this.styles.get(Sheet.key(row, col));
+  }
+  setStyle(row: number, col: number, s: CellStyle | undefined) {
+    const k = Sheet.key(row, col);
+    if (s && Object.keys(s).length) this.styles.set(k, s);
+    else this.styles.delete(k);
+  }
+  /** 書式の一部を変える。既定と同じフォント名・大きさは持たない */
+  patchStyle(row: number, col: number, patch: StylePatch, def: DefaultFont) {
+    this.setStyle(row, col, patchStyle(this.style(row, col), patch, def));
+  }
+  /** 書式のあるセルの行・列 */
+  *styledCells(): Generator<[number, number, CellStyle]> {
+    for (const [k, s] of this.styles) yield [Math.floor(k / ROW_SHIFT), k % ROW_SHIFT, s];
   }
   *entries(): Generator<[number, number, Cell]> {
     for (const [k, c] of this.cells) yield [Math.floor(k / ROW_SHIFT), k % ROW_SHIFT, c];
@@ -115,6 +128,8 @@ const MAX_COL = 16384;
 
 export class Workbook {
   sheets: Sheet[] = [];
+  /** ブックの既定のフォント（一番多く使われているもの） */
+  defaultFont: DefaultFont = { ...BASE_FONT };
   sheet(name: string): Sheet | undefined {
     const lower = name.toLowerCase();
     return this.sheets.find((s) => s.name.toLowerCase() === lower);

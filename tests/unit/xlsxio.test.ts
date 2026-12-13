@@ -142,3 +142,32 @@ describe('xlsx の読み書き', () => {
     expect(new Engine(again.wb).value(again.wb.sheet('売上')!, 7, 2).value).toBe('林檎×5');
   });
 });
+
+describe('列の書式のあるファイルへの書き戻し', () => {
+  it('列に塗りのある空のセルに書いても塗りは残り、付けた太字は2回目の保存で外せる', async () => {
+    const book = new ExcelJS.Workbook();
+    const ws = book.addWorksheet('S');
+    ws.getColumn(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFF00' } };
+    ws.getCell('B1').value = 1;
+    const loaded = await readXlsx('s.xlsx', new Uint8Array((await book.xlsx.writeBuffer()) as ArrayBuffer));
+    const sh = loaded.wb.sheet('S')!;
+    const save = async () => {
+      applyCells(loaded, [{ sheet: 'S', row: 3, col: 1 }], () => null);
+      const back = new ExcelJS.Workbook();
+      await back.xlsx.load((await writeXlsx(loaded)).slice().buffer as ArrayBuffer);
+      return back.getWorksheet('S')!.getCell('A3');
+    };
+    sh.set(3, 1, { v: 5 });
+    let a3 = await save();
+    expect(a3.value).toBe(5);
+    expect((a3.fill as ExcelJS.FillPattern).fgColor?.argb).toBe('FFFFFF00');
+    sh.setStyle(3, 1, { bold: true });
+    a3 = await save();
+    expect(a3.font?.bold).toBe(true);
+    expect((a3.fill as ExcelJS.FillPattern).fgColor?.argb).toBe('FFFFFF00');
+    sh.setStyle(3, 1, undefined);
+    a3 = await save();
+    expect(a3.font?.bold).toBeFalsy();
+    expect((a3.fill as ExcelJS.FillPattern).fgColor?.argb).toBe('FFFFFF00');
+  });
+});

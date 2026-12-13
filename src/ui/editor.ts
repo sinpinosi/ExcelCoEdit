@@ -11,7 +11,7 @@ import { MergeSession } from '../core/mergeSession';
 import { type CellInput, type CellPos, type PeerPresence, type SaveResult, Session } from '../core/session';
 import { type FormulaRef, type PointedRef, REF_COLORS, findRefs, pointSpan, refColors } from '../core/refs';
 import { parseTsv, toTsv } from '../core/tsv';
-import { styleCss } from '../core/style';
+import { type CellStyle, type StylePatch, STYLE_KEYS, diffStyle, patchStyle, resolveColor, sameStyle, styleCss } from '../core/style';
 import { chooseConflicts } from './mergeDialog';
 
 const ROW_H = 22;
@@ -24,13 +24,39 @@ const MAX_COL = 16384;
 const FILL_LIMIT = 10000;
 /** 元に戻せる操作の数 */
 const UNDO_LIMIT = 100;
-/** セルの中身を書き戻せる形で取ったもの（入力と表示形式） */
+/** セルの中身を書き戻せる形で取ったもの（入力・表示形式・書式） */
 interface Snap {
   input: string;
   fmt?: string;
+  style?: CellStyle;
 }
-/** 比べるための文字列（表示形式の 'General' は無しと同じ） */
-const snapKey = (s: Snap) => s.input + '\u0000' + (s.fmt && s.fmt !== 'General' ? s.fmt : '');
+/** 値と表示形式を比べるための文字列（表示形式の 'General' は無しと同じ） */
+const valueKey = (s: Snap) => s.input + '\u0000' + (s.fmt && s.fmt !== 'General' ? s.fmt : '');
+/** 書式も含めて比べるための文字列 */
+const snapKey = (s: Snap) => valueKey(s) + '\u0000' + STYLE_KEYS.map((k) => s.style?.[k] ?? '').join('\u0001');
+
+/** フォントの一覧（ブックの既定とセルのフォントは、無ければ足す） */
+const FONTS = ['游ゴシック', '游明朝', 'MS Pゴシック', 'MS ゴシック', 'MS P明朝', 'MS 明朝', 'メイリオ', 'Meiryo UI', 'BIZ UDPゴシック', 'BIZ UDゴシック', 'Calibri', 'Arial', 'Times New Roman'];
+const SIZES = [8, 9, 10, 10.5, 11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 36, 48, 72];
+/** パレットのテーマの色（Office の既定のテーマ）と、列ごとの明るさの段階（Excel の色の選択と同じ並び） */
+const THEME = ['FFFFFF', '000000', 'E7E6E6', '44546A', '4472C4', 'ED7D31', 'A5A5A5', 'FFC000', '5B9BD5', '70AD47'];
+const THEME_NAMES = ['白', '黒', '灰色', '青灰色', '青', 'オレンジ', '灰色', 'ゴールド', '青', '緑'];
+const TINTS = (i: number) =>
+  i === 0 ? [-0.05, -0.15, -0.25, -0.35, -0.5] : i === 1 ? [0.5, 0.35, 0.25, 0.15, 0.05] : i === 2 ? [-0.1, -0.25, -0.5, -0.75, -0.9] : [0.8, 0.6, 0.4, -0.25, -0.5];
+const STANDARD: [string, string][] = [
+  ['#c00000', '濃い赤'],
+  ['#ff0000', '赤'],
+  ['#ffc000', 'オレンジ'],
+  ['#ffff00', '黄'],
+  ['#92d050', '薄い緑'],
+  ['#00b050', '緑'],
+  ['#00b0f0', '薄い青'],
+  ['#0070c0', '青'],
+  ['#002060', '濃い青'],
+  ['#7030a0', '紫'],
+];
+type ColorKind = 'color' | 'fill';
+type ToggleKey = 'bold' | 'italic' | 'underline' | 'strike';
 /** 1つのセルの変更（元に戻す・やり直すの記録） */
 interface Change {
   pos: CellPos;
@@ -124,7 +150,13 @@ export class Editor {
   /** 新しい操作を記録するたびに増やす（元に戻している途中に新しい操作が入ったかを見る） */
   private recordGen = 0;
   /** このツールでコピーした範囲（同じ文字列を貼るときは、数式をずらし表示形式も付けて貼る） */
-  private clip: { text: string; r1: number; c1: number; cells: (Cell | undefined)[][] } | null = null;
+  private clip: { text: string; r1: number; c1: number; cells: (Cell | undefined)[][]; styles: (CellStyle | undefined)[][] } | null = null;
+  /** 書式のコピーで取った書式（sticky はダブルクリックで続けて貼るとき） */
+  private painter: { cells: (CellStyle | undefined)[][]; sticky: boolean } | null = null;
+  /** 色のボタンの本体を押したときに使う色（最後に選んだ色） */
+  private lastColor: Record<ColorKind, string | null> = { color: '#ff0000', fill: '#ffff00' };
+  private fmtBar!: HTMLElement;
+  private palette!: HTMLElement;
   /** ■をドラッグしている間の、埋める先の範囲（点線で見せる） */
   private fillPreview: Merge | null = null;
   /** 確定したが、まだ書いていない入力（realtime で他の人と重なっていないかの確認を待つ間、先に表に出す） */
@@ -175,7 +207,16 @@ export class Editor {
   destroy() {
     for (const t of this.timers) clearInterval(t);
     document.removeEventListener('keydown', this.onCtrlS, true);
+    document.removeEventListener('mousedown', this.onDocDown, true);
   }
+
+  /** 色の一覧の外を押したら閉じる */
+  private onDocDown = (e: MouseEvent) => {
+    if (!this.palette || this.palette.hidden) return;
+    const t = e.target as HTMLElement;
+    if (this.palette.contains(t) || t.closest?.('.split .drop')) return;
+    this.palette.hidden = true;
+  };
 
   /** Ctrl+S：ブラウザの「ページを保存」を止めて、このファイルを保存する（編集中なら確定してから） */
   private onCtrlS = (e: KeyboardEvent) => {
@@ -232,6 +273,25 @@ export class Editor {
           <span class="spacer-flex"></span>
           <span class="people" data-test="people"></span>
         </div>
+        <div class="fmtbar" data-test="fmtbar">
+          <select class="font" data-test="fmt-font" title="フォント"></select>
+          <select class="size" data-test="fmt-size" title="フォント サイズ"></select>
+          <span class="sep"></span>
+          <button class="tb" data-k="bold" data-test="fmt-bold" title="太字 (Ctrl+B)"><b>B</b></button>
+          <button class="tb" data-k="italic" data-test="fmt-italic" title="斜体 (Ctrl+I)"><i>I</i></button>
+          <button class="tb" data-k="underline" data-test="fmt-underline" title="下線 (Ctrl+U)"><u>U</u></button>
+          <button class="tb" data-k="strike" data-test="fmt-strike" title="取り消し線 (Ctrl+5)"><s>S</s></button>
+          <span class="sep"></span>
+          <span class="split" data-kind="fill"><button class="tb main" data-test="fmt-fill" title="塗りつぶしの色"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M3 7l5-5 5 5-5 5z" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M13.5 9.5c0 1 .7 1.6.7 2.3a.7.7 0 0 1-1.4 0c0-.7.7-1.3.7-2.3z" fill="currentColor"/></svg><span class="swatch"></span></button><button class="tb drop" data-test="fmt-fill-menu" title="塗りつぶしの色を選ぶ">▾</button></span>
+          <span class="split" data-kind="color"><button class="tb main" data-test="fmt-color" title="フォントの色"><span class="glyph">A</span><span class="swatch"></span></button><button class="tb drop" data-test="fmt-color-menu" title="フォントの色を選ぶ">▾</button></span>
+          <span class="sep"></span>
+          <button class="tb" data-h="left" data-test="fmt-left" title="左揃え"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M2 6.5h8M2 10h12M2 13.5h8" stroke="currentColor" stroke-width="1.4"/></svg></button>
+          <button class="tb" data-h="center" data-test="fmt-center" title="中央揃え"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M4 6.5h8M2 10h12M4 13.5h8" stroke="currentColor" stroke-width="1.4"/></svg></button>
+          <button class="tb" data-h="right" data-test="fmt-right" title="右揃え"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M6 6.5h8M2 10h12M6 13.5h8" stroke="currentColor" stroke-width="1.4"/></svg></button>
+          <span class="sep"></span>
+          <button class="tb painter" data-test="fmt-painter" title="書式のコピー/貼り付け：押してから、書式を貼るセルを選ぶ（ダブルクリックすると続けて貼れる。Esc でやめる）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="2" y="1.5" width="10" height="4" rx="1" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M12 3.5h2v4H7.5v2" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="6.2" y="9.5" width="2.6" height="5" rx=".8" fill="currentColor"/></svg></button>
+        </div>
+        <div class="palette" data-test="palette" hidden></div>
         <div class="banner" data-test="banner" hidden></div>
         <div class="formula-bar">
           <span class="addr" data-test="addr"></span>
@@ -261,6 +321,9 @@ export class Editor {
     this.banner = q('.banner');
     this.toastEl = q('.toast');
     this.saveBtn = q('.save');
+    this.fmtBar = q('.fmtbar');
+    this.palette = q('.palette');
+    this.buildFmtBar();
 
     this.wrap.addEventListener('scroll', () => this.render());
     window.addEventListener('resize', () => this.render());
@@ -417,7 +480,7 @@ export class Editor {
         if (ev.link) title = `${ev.link}（Ctrl+クリックで開く）`;
       }
       const lock = lockAt.get(`${row},${col}`);
-      let style = `left:${x}px;top:${y}px;width:${wpx}px;height:${hpx}px;` + styleCss(sh.style(row, col), !!m);
+      let style = `left:${x}px;top:${y}px;width:${wpx}px;height:${hpx}px;` + styleCss(sh.style(row, col), !!m, this.session.workbook.defaultFont);
       const attrs: Record<string, string> = { 'data-addr': toAddr(row, col) };
       if (lock) {
         cls += ' locked';
@@ -846,6 +909,7 @@ export class Editor {
 
   private refreshBar() {
     this.addrBox.textContent = toAddr(this.sel.row, this.sel.col);
+    this.refreshTools();
     if (this.edit) return;
     const cell = this.sheet.get(this.sel.row, this.sel.col);
     this.bar.value = cellToInput(cell, (v, f) => formatNumber(v, f));
@@ -922,6 +986,8 @@ export class Editor {
     const up = () => {
       window.removeEventListener('mousemove', move);
       window.removeEventListener('mouseup', up);
+      // 書式のコピー中なら、選び終えた範囲に書式を貼る
+      if (this.painter) void this.paint();
     };
     window.addEventListener('mousemove', move);
     window.addEventListener('mouseup', up);
@@ -1123,6 +1189,21 @@ export class Editor {
         if (!ctrl || e.altKey || shift) return this.typeKey(e);
         void this.fillCopyKey(e.key.toLowerCase() === 'd');
         break;
+      case 'b':
+      case 'B':
+      case 'i':
+      case 'I':
+      case 'u':
+      case 'U':
+      case '5':
+        if (!ctrl || e.altKey || shift) return this.typeKey(e);
+        void this.toggleStyle(({ b: 'bold', i: 'italic', u: 'underline', '5': 'strike' } as const)[e.key.toLowerCase() as 'b' | 'i' | 'u' | '5']);
+        break;
+      case 'Escape':
+        if (!this.painter && this.palette.hidden) return;
+        this.palette.hidden = true;
+        this.setPainter(null);
+        break;
       case 'F2':
         void this.startEdit(undefined, 'cell');
         break;
@@ -1208,8 +1289,8 @@ export class Editor {
     } else if (e.key === 'Escape') {
       e.preventDefault();
       this.cancelEdit();
-    } else if ((e.ctrlKey || e.metaKey) && !e.altKey && /^[dr]$/i.test(e.key)) {
-      // 入力中の Ctrl+D・Ctrl+R はブラウザのブックマーク・再読み込みになるので止める（Excel でも入力中は効かない）
+    } else if ((e.ctrlKey || e.metaKey) && !e.altKey && /^[driub]$/i.test(e.key)) {
+      // 入力中の Ctrl+D・R・I・U・B はブラウザのブックマーク・再読み込み・ページ情報・ソース表示などになるので止める（書式は入力を確定してから変える）
       e.preventDefault();
     }
   }
@@ -1331,8 +1412,10 @@ export class Editor {
 
   /** セルの今の中身を、書き戻せる入力の形で取る（日付は数のまま。表示形式も一緒に戻す） */
   private snap(pos: CellPos): Snap {
-    const c = this.session.workbook.sheet(pos.sheet)?.get(pos.row, pos.col);
-    return { input: cellToInput(c), ...(c?.fmt ? { fmt: c.fmt } : {}) };
+    const sh = this.session.workbook.sheet(pos.sheet);
+    const c = sh?.get(pos.row, pos.col);
+    const style = sh?.style(pos.row, pos.col);
+    return { input: cellToInput(c), ...(c?.fmt ? { fmt: c.fmt } : {}), ...(style ? { style } : {}) };
   }
 
   /** 自分の1回の操作を記録する。新しい操作をしたら、やり直しの記録は捨てる */
@@ -1378,22 +1461,48 @@ export class Editor {
       return;
     }
     const done: Change[] = [];
+    const writes: CellInput[] = [];
     let changed = 0;
     let locked = 0;
     for (const x of c) {
-      if (snapKey(this.snap(x.pos)) !== snapKey(redo ? x.before : x.after)) changed++;
-      else if (this.session.lockedBy(x.pos)) locked++;
-      else done.push(x);
+      const exp = redo ? x.before : x.after;
+      const tgt = redo ? x.after : x.before;
+      const cur = this.snap(x.pos);
+      // 値と書式の項目ごとに確かめる。この操作で変えた部分のうち、今も操作の後のままの部分だけを戻す
+      // （相手が後から太字にしただけなら、自分の入力は戻せる。相手の太字は残る）
+      let conflict = false;
+      let value = false;
+      if (valueKey(exp) !== valueKey(tgt)) {
+        if (valueKey(cur) === valueKey(exp)) value = true;
+        else conflict = true;
+      }
+      const style: StylePatch = {};
+      for (const k of STYLE_KEYS) {
+        const e = exp.style?.[k];
+        const t = tgt.style?.[k];
+        if (e === t) continue;
+        if (cur.style?.[k] === e) (style as Record<string, unknown>)[k] = t ?? null;
+        else conflict = true;
+      }
+      const hasStyle = Object.keys(style).length > 0;
+      if (!value && !hasStyle) {
+        if (conflict) changed++;
+        else if (snapKey(cur) === snapKey(exp)) done.push(x);
+        else changed++;
+        continue;
+      }
+      if (this.session.lockedBy(x.pos)) {
+        locked++;
+        continue;
+      }
+      if (conflict) changed++;
+      done.push(x);
+      writes.push({ pos: x.pos, ...(value ? { input: tgt.input, fmt: tgt.fmt ?? 'General' } : {}), ...(hasStyle ? { style } : {}) });
     }
     if (done.length) {
       const gen = this.recordGen;
       try {
-        await this.session.commitMany(
-          done.map((x) => {
-            const s = redo ? x.after : x.before;
-            return { pos: x.pos, input: s.input, fmt: s.fmt ?? 'General' };
-          }),
-        );
+        if (writes.length) await this.session.commitMany(writes);
       } catch (e) {
         from.push(c);
         this.toast(`${redo ? 'やり直せ' : '元に戻せ'}ませんでした: ${e instanceof Error ? e.message : String(e)}`, 5000);
@@ -1413,7 +1522,7 @@ export class Editor {
     if (!this.edit) this.refreshBar();
     this.render();
     const msg: string[] = [];
-    if (changed) msg.push(`他の人が後から変更したセル ${changed} 個`);
+    if (changed) msg.push(`他の人が後から変更した部分（${changed} セル）`);
     if (locked) msg.push(`他の人が編集中のセル ${locked} 個`);
     if (msg.length) this.toast(`${msg.join('と、')}は${redo ? 'やり直し' : '元に戻し'}ませんでした`, 5000);
     else if (!done.length) this.toast(`${redo ? 'やり直せる' : '元に戻せる'}セルはありませんでした`, 3000);
@@ -1446,10 +1555,12 @@ export class Editor {
     const inMerge = (r: number, c: number) => this.inMergeTail(r, c);
     // このツールでコピーしたものなら、数式は参照をずらし、表示形式も付けて貼る（Windows では改行が \r\n に変わることがある）
     const clip = this.clip && this.clip.text.replace(/\r/g, '') === text.replace(/\r/g, '') ? this.clip : null;
-    const put = (r: number, c: number, plain: string, src?: Cell, from?: { r: number; c: number }) => {
-      if (!clip || !from) return items.push({ pos: this.pos(r, c), input: plain });
-      const o = copyCell(src, r - from.r, c - from.c);
-      items.push({ pos: this.pos(r, c), input: o.input, fmt: o.fmt ?? 'General' });
+    // i, j はコピーした範囲の中の位置。書式もコピー元に合わせる
+    const put = (r: number, c: number, plain: string, i: number, j: number) => {
+      if (!clip) return items.push({ pos: this.pos(r, c), input: plain });
+      const o = copyCell(clip.cells[i]?.[j], r - (clip.r1 + i), c - (clip.c1 + j));
+      const style = diffStyle(this.sheet.style(r, c), clip.styles[i]?.[j]);
+      items.push({ pos: this.pos(r, c), input: o.input, fmt: o.fmt ?? 'General', ...(style ? { style } : {}) });
     };
     let ext: { row: number; col: number };
     if (rows.length === 1 && rows[0].length === 1 && this.isMulti()) {
@@ -1459,7 +1570,7 @@ export class Editor {
         return;
       }
       for (let r = g.r1; r <= g.r2; r++)
-        for (let c = g.c1; c <= g.c2; c++) if (!inMerge(r, c)) put(r, c, rows[0][0], clip?.cells[0][0], clip ? { r: clip.r1, c: clip.c1 } : undefined);
+        for (let c = g.c1; c <= g.c2; c++) if (!inMerge(r, c)) put(r, c, rows[0][0], 0, 0);
       ext = { row: g.r2, col: g.c2 };
     } else {
       // 範囲の左上から貼る
@@ -1468,7 +1579,7 @@ export class Editor {
         for (const [j, v] of cols.entries()) {
           const r = g.r1 + i;
           const c = g.c1 + j;
-          if (r <= MAX_ROW && c <= MAX_COL && !inMerge(r, c)) put(r, c, v, clip?.cells[i]?.[j], clip ? { r: clip.r1 + i, c: clip.c1 + j } : undefined);
+          if (r <= MAX_ROW && c <= MAX_COL && !inMerge(r, c)) put(r, c, v, i, j);
         }
       ext = { row: Math.min(MAX_ROW, g.r1 + rows.length - 1), col: Math.min(MAX_COL, g.c1 + w - 1) };
     }
@@ -1489,22 +1600,26 @@ export class Editor {
     const c2 = g.c2 === MAX_COL ? Math.max(g.c1, Math.min(g.c2, last.col)) : g.c2;
     const rows: string[][] = [];
     const cells: (Cell | undefined)[][] = [];
+    const styles: (CellStyle | undefined)[][] = [];
     for (let r = g.r1; r <= r2; r++) {
       const line: string[] = [];
       const cline: (Cell | undefined)[] = [];
+      const sline: (CellStyle | undefined)[] = [];
       for (let c = g.c1; c <= c2; c++) {
         const cell = this.sheet.get(r, c);
         line.push(cell ? displayText(this.session.engine.value(this.sheet, r, c).value, cell.fmt) : '');
         cline.push(cell ? { ...cell } : undefined);
+        sline.push(this.sheet.style(r, c));
       }
       rows.push(line);
       cells.push(cline);
+      styles.push(sline);
     }
     // 1セルだけなら改行を付けない（他のアプリの入力欄へ貼るとき邪魔になる）
     const one = rows.length === 1 && rows[0].length === 1 && !/[\t\n\r"]/.test(rows[0][0]);
     const text = one ? rows[0][0] : toTsv(rows);
     e.clipboardData?.setData('text/plain', text);
-    this.clip = { text, r1: g.r1, c1: g.c1, cells };
+    this.clip = { text, r1: g.r1, c1: g.c1, cells, styles };
     e.preventDefault();
   }
 
@@ -1591,14 +1706,25 @@ export class Editor {
     if (vertical) {
       for (let c = g.c1; c <= g.c2; c++) {
         const src: (Cell | undefined)[] = [];
-        for (let r = g.r1; r <= g.r2; r++) src.push(this.sheet.get(r, c));
-        fillSeries(src, n, back, 'row').forEach((o, k) => this.pushFill(items, back ? g.r1 - 1 - k : g.r2 + 1 + k, c, o));
+        const sty: (CellStyle | undefined)[] = [];
+        for (let r = g.r1; r <= g.r2; r++) {
+          src.push(this.sheet.get(r, c));
+          sty.push(this.sheet.style(r, c));
+        }
+        // 書式は元の範囲を繰り返す（上へ埋めるときは下から）
+        const L = sty.length;
+        fillSeries(src, n, back, 'row').forEach((o, k) => this.pushFill(items, back ? g.r1 - 1 - k : g.r2 + 1 + k, c, o, sty[back ? L - 1 - (k % L) : k % L]));
       }
     } else {
       for (let r = g.r1; r <= g.r2; r++) {
         const src: (Cell | undefined)[] = [];
-        for (let c = g.c1; c <= g.c2; c++) src.push(this.sheet.get(r, c));
-        fillSeries(src, n, back, 'col').forEach((o, k) => this.pushFill(items, r, back ? g.c1 - 1 - k : g.c2 + 1 + k, o));
+        const sty: (CellStyle | undefined)[] = [];
+        for (let c = g.c1; c <= g.c2; c++) {
+          src.push(this.sheet.get(r, c));
+          sty.push(this.sheet.style(r, c));
+        }
+        const L = sty.length;
+        fillSeries(src, n, back, 'col').forEach((o, k) => this.pushFill(items, r, back ? g.c1 - 1 - k : g.c2 + 1 + k, o, sty[back ? L - 1 - (k % L) : k % L]));
       }
     }
     const skipped = await this.quickSetMany(items);
@@ -1610,14 +1736,18 @@ export class Editor {
     if (skipped) this.toast(`編集中のセル ${skipped} 個には入力しませんでした`);
   }
 
-  /** 埋める1セル分を足す。結合セルの途中と、空のままのセルは飛ばす */
-  private pushFill(items: CellInput[], r: number, c: number, o: FillOut) {
+  /** 埋める1セル分を足す（書式は src に合わせる）。結合セルの途中は飛ばし、空のままのセルには書式だけを書く */
+  private pushFill(items: CellInput[], r: number, c: number, o: FillOut, src: CellStyle | undefined) {
     if (this.inMergeTail(r, c)) return;
+    const style = diffStyle(this.sheet.style(r, c), src);
     if (o.input === '' && !o.fmt) {
       const cur = this.sheet.get(r, c);
-      if (!cur || (cur.v === null && !cur.f && !cur.fmt)) return;
+      if (!cur || (cur.v === null && !cur.f && !cur.fmt)) {
+        if (style) items.push({ pos: this.pos(r, c), style });
+        return;
+      }
     }
-    items.push({ pos: this.pos(r, c), input: o.input, fmt: o.fmt ?? 'General' });
+    items.push({ pos: this.pos(r, c), input: o.input, fmt: o.fmt ?? 'General', ...(style ? { style } : {}) });
   }
 
   /** Ctrl+D（下へ）・Ctrl+R（右へ）。範囲の先頭の行（列）を写す。1行（列）だけなら上（左）のセルから写す */
@@ -1637,12 +1767,235 @@ export class Editor {
     }
     const items: CellInput[] = [];
     if (down) {
-      for (let c = g.c1; c <= c2; c++) fillCopy([this.sheet.get(src, c)], count, false, 'row').forEach((o, k) => this.pushFill(items, src + 1 + k, c, o));
+      for (let c = g.c1; c <= c2; c++) fillCopy([this.sheet.get(src, c)], count, false, 'row').forEach((o, k) => this.pushFill(items, src + 1 + k, c, o, this.sheet.style(src, c)));
     } else {
-      for (let r = g.r1; r <= r2; r++) fillCopy([this.sheet.get(r, src)], count, false, 'col').forEach((o, k) => this.pushFill(items, r, src + 1 + k, o));
+      for (let r = g.r1; r <= r2; r++) fillCopy([this.sheet.get(r, src)], count, false, 'col').forEach((o, k) => this.pushFill(items, r, src + 1 + k, o, this.sheet.style(r, src)));
     }
     const skipped = await this.quickSetMany(items);
     if (skipped) this.toast(`編集中のセル ${skipped} 個には入力しませんでした`);
+  }
+
+  /* ---------- 書式（ツールバー・書式のコピー） ---------- */
+
+  private buildFmtBar() {
+    const bar = this.fmtBar;
+    // ボタンを押しても表からフォーカスを外さない
+    bar.addEventListener('mousedown', (e) => {
+      if ((e.target as HTMLElement).closest('button')) e.preventDefault();
+    });
+    const font = bar.querySelector<HTMLSelectElement>('.font')!;
+    const size = bar.querySelector<HTMLSelectElement>('.size')!;
+    font.addEventListener('change', () => {
+      void this.applyStyle({ font: font.value || null });
+      this.wrap.focus();
+    });
+    size.addEventListener('change', () => {
+      void this.applyStyle({ size: Number(size.value) });
+      this.wrap.focus();
+    });
+    for (const b of bar.querySelectorAll<HTMLButtonElement>('button[data-k]')) b.addEventListener('click', () => void this.toggleStyle(b.dataset.k as ToggleKey));
+    for (const b of bar.querySelectorAll<HTMLButtonElement>('button[data-h]'))
+      b.addEventListener('click', () => {
+        const h = b.dataset.h as 'left' | 'center' | 'right';
+        // 押している寄せをもう一度押したら外す（Excel と同じ）
+        void this.applyStyle({ h: this.curStyle()?.h === h ? null : h });
+      });
+    for (const sp of bar.querySelectorAll<HTMLElement>('.split')) {
+      const kind = sp.dataset.kind as ColorKind;
+      sp.querySelector('.main')!.addEventListener('click', () => void this.applyColor(kind, this.lastColor[kind]));
+      sp.querySelector('.drop')!.addEventListener('click', (e) => this.openPalette(kind, e.currentTarget as HTMLElement));
+    }
+    const painter = bar.querySelector<HTMLButtonElement>('.painter')!;
+    painter.addEventListener('click', (e) => {
+      // 2回目のクリック（ダブルクリック）なら続けて貼る形にする
+      if (e.detail === 2 && this.painter) {
+        this.painter.sticky = true;
+        this.refreshTools();
+      } else if (this.painter) this.setPainter(null);
+      else void this.startPainter();
+    });
+    document.addEventListener('mousedown', this.onDocDown, true);
+    this.paintSwatches();
+  }
+
+  /** アクティブセルの書式 */
+  private curStyle() {
+    return this.sheet.style(this.sel.row, this.sel.col);
+  }
+
+  /** ツールバーをアクティブセルの書式に合わせる */
+  private refreshTools() {
+    if (!this.fmtBar) return;
+    const st = this.curStyle();
+    const def = this.session.workbook.defaultFont;
+    const font = this.fmtBar.querySelector<HTMLSelectElement>('.font')!;
+    const size = this.fmtBar.querySelector<HTMLSelectElement>('.size')!;
+    const fonts = [...new Set([...(def.name ? [def.name] : []), ...FONTS, ...(st?.font ? [st.font] : [])])];
+    const fopts = (def.name ? '' : '<option value="">（既定のフォント）</option>') + fonts.map((f) => `<option value="${esc(f)}">${esc(f)}</option>`).join('');
+    if (font.dataset.opts !== fopts) {
+      font.innerHTML = fopts;
+      font.dataset.opts = fopts;
+    }
+    font.value = st?.font ?? def.name ?? '';
+    const fsize = st?.size ?? def.size;
+    const sizes = [...new Set([...SIZES, def.size, fsize])].sort((a, b) => a - b);
+    const sopts = sizes.map((n) => `<option value="${n}">${n}</option>`).join('');
+    if (size.dataset.opts !== sopts) {
+      size.innerHTML = sopts;
+      size.dataset.opts = sopts;
+    }
+    size.value = String(fsize);
+    for (const b of this.fmtBar.querySelectorAll<HTMLButtonElement>('button[data-k]')) b.classList.toggle('on', !!st?.[b.dataset.k as ToggleKey]);
+    for (const b of this.fmtBar.querySelectorAll<HTMLButtonElement>('button[data-h]')) b.classList.toggle('on', st?.h === b.dataset.h);
+    this.fmtBar.querySelector('.painter')!.classList.toggle('on', !!this.painter);
+  }
+
+  /** 色のボタンの下の帯を、最後に選んだ色にする */
+  private paintSwatches() {
+    for (const sp of this.fmtBar.querySelectorAll<HTMLElement>('.split')) {
+      const c = this.lastColor[sp.dataset.kind as ColorKind];
+      const sw = sp.querySelector<HTMLElement>('.swatch')!;
+      sw.style.background = c ?? 'transparent';
+      sw.classList.toggle('none', !c);
+    }
+  }
+
+  /** 選んでいる範囲（列・行をまるごと選んでいるときは、値のある所まで） */
+  private usedRange(): Merge {
+    const g = this.range();
+    const last = this.sheet.lastUsed();
+    return {
+      r1: g.r1,
+      c1: g.c1,
+      r2: g.r2 === MAX_ROW ? Math.max(g.r1, Math.min(g.r2, last.row)) : g.r2,
+      c2: g.c2 === MAX_COL ? Math.max(g.c1, Math.min(g.c2, last.col)) : g.c2,
+    };
+  }
+
+  /** 選んでいる範囲の書式を変える。結合セルの途中と、変わらないセルは飛ばす */
+  private async applyStyle(patch: StylePatch) {
+    if (this.edit) await this.finishEdit(true);
+    const g = this.usedRange();
+    if ((g.r2 - g.r1 + 1) * (g.c2 - g.c1 + 1) > FILL_LIMIT) {
+      this.toast(`選んでいる範囲が広すぎるため書式を変えませんでした（${FILL_LIMIT.toLocaleString()} セルまで）`, 5000);
+      return;
+    }
+    const def = this.session.workbook.defaultFont;
+    const items: CellInput[] = [];
+    for (let r = g.r1; r <= g.r2; r++)
+      for (let c = g.c1; c <= g.c2; c++) {
+        if (this.inMergeTail(r, c)) continue;
+        const cur = this.sheet.style(r, c);
+        if (!sameStyle(cur, patchStyle(cur, patch, def))) items.push({ pos: this.pos(r, c), style: patch });
+      }
+    const skipped = await this.quickSetMany(items);
+    this.render();
+    if (skipped) this.toast(`編集中のセル ${skipped} 個は書式を変えませんでした`);
+  }
+
+  /** 太字・斜体・下線・取り消し線を、アクティブセルの状態の逆にする */
+  private toggleStyle(k: ToggleKey) {
+    const st = this.curStyle();
+    return this.applyStyle(k === 'underline' ? { underline: st?.underline ? null : 'single' } : { [k]: !st?.[k] });
+  }
+
+  private applyColor(kind: ColorKind, c: string | null) {
+    this.lastColor[kind] = c;
+    this.paintSwatches();
+    this.palette.hidden = true;
+    return this.applyStyle({ [kind]: c });
+  }
+
+  /** 色を選ぶ一覧を出す（なし・テーマの色・標準の色・その他の色） */
+  private openPalette(kind: ColorKind, btn: HTMLElement) {
+    const p = this.palette;
+    if (!p.hidden && p.dataset.kind === kind) {
+      p.hidden = true;
+      return;
+    }
+    const cell = (hex: string, name: string) => `<button class="sw" data-c="${hex}" title="${esc(name)}" style="background:${hex}"></button>`;
+    const hex = (i: number, tint?: number) => resolveColor({ theme: i, ...(tint ? { tint } : {}) } as any, THEME)!;
+    let theme = '';
+    for (let i = 0; i < THEME.length; i++) {
+      theme += `<div class="col">${cell(hex(i), THEME_NAMES[i])}`;
+      for (const t of TINTS(i)) theme += cell(hex(i, t), `${THEME_NAMES[i]}、${t > 0 ? '白' : '黒'} + ${Math.round(Math.abs(t) * 100)}%`);
+      theme += '</div>';
+    }
+    p.dataset.kind = kind;
+    p.innerHTML = `
+      <button class="auto" data-c="" data-test="palette-none">${kind === 'fill' ? '塗りつぶしなし' : '自動'}</button>
+      <div class="ph">テーマの色</div><div class="theme">${theme}</div>
+      <div class="ph">標準の色</div><div class="std">${STANDARD.map(([h, n]) => cell(h, n)).join('')}</div>
+      <label class="more">その他の色…<input type="color" data-test="palette-more" value="${this.lastColor[kind] ?? '#000000'}" /></label>`;
+    p.querySelectorAll<HTMLButtonElement>('button[data-c]').forEach((b) =>
+      b.addEventListener('click', () => {
+        void this.applyColor(kind, b.dataset.c || null);
+        this.wrap.focus();
+      }),
+    );
+    p.querySelector<HTMLInputElement>('input[type=color]')!.addEventListener('change', (e) => {
+      void this.applyColor(kind, (e.target as HTMLInputElement).value.toLowerCase());
+      this.wrap.focus();
+    });
+    const r = btn.getBoundingClientRect();
+    const host = (p.parentElement ?? this.el).getBoundingClientRect();
+    p.style.left = `${Math.max(4, r.left - host.left - 24)}px`;
+    p.style.top = `${r.bottom - host.top + 2}px`;
+    p.hidden = false;
+  }
+
+  /** 書式のコピー：選んでいる範囲の書式を取る */
+  private async startPainter() {
+    if (this.edit) await this.finishEdit(true);
+    const g = this.usedRange();
+    if ((g.r2 - g.r1 + 1) * (g.c2 - g.c1 + 1) > FILL_LIMIT) {
+      this.toast(`選んでいる範囲が広すぎるため書式をコピーしませんでした（${FILL_LIMIT.toLocaleString()} セルまで）`, 5000);
+      return;
+    }
+    const cells: (CellStyle | undefined)[][] = [];
+    for (let r = g.r1; r <= g.r2; r++) {
+      const line: (CellStyle | undefined)[] = [];
+      for (let c = g.c1; c <= g.c2; c++) line.push(this.sheet.style(r, c));
+      cells.push(line);
+    }
+    this.setPainter({ cells, sticky: false });
+    this.wrap.focus();
+  }
+
+  private setPainter(p: Editor['painter']) {
+    this.painter = p;
+    this.wrap.classList.toggle('painting', !!p);
+    this.refreshTools();
+  }
+
+  /** 書式のコピー：選び終えた範囲に貼る。1セルだけ選んだらコピー元と同じ大きさに、広い範囲には繰り返して貼る */
+  private async paint() {
+    const pt = this.painter;
+    if (!pt) return;
+    if (!pt.sticky) this.setPainter(null);
+    const g = this.usedRange();
+    const h = pt.cells.length;
+    const w = pt.cells[0].length;
+    const one = !this.isMulti();
+    const r2 = one ? Math.min(MAX_ROW, g.r1 + h - 1) : g.r2;
+    const c2 = one ? Math.min(MAX_COL, g.c1 + w - 1) : g.c2;
+    if ((r2 - g.r1 + 1) * (c2 - g.c1 + 1) > FILL_LIMIT) {
+      this.toast(`範囲が広すぎるため書式を貼りませんでした（${FILL_LIMIT.toLocaleString()} セルまで）`, 5000);
+      return;
+    }
+    const items: CellInput[] = [];
+    for (let r = g.r1; r <= r2; r++)
+      for (let c = g.c1; c <= c2; c++) {
+        if (this.inMergeTail(r, c)) continue;
+        const style = diffStyle(this.sheet.style(r, c), pt.cells[(r - g.r1) % h][(c - g.c1) % w]);
+        if (style) items.push({ pos: this.pos(r, c), style });
+      }
+    const skipped = await this.quickSetMany(items);
+    this.anchor = { row: g.r1, col: g.c1 };
+    this.ext = { row: r2, col: c2 };
+    this.ensureSize(r2, c2);
+    this.setActive(this.sel.row, this.sel.col, false);
+    if (skipped) this.toast(`編集中のセル ${skipped} 個には書式を貼りませんでした`);
   }
 
   /* ---------- 保存 ---------- */
