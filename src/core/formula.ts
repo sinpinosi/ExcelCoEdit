@@ -1,0 +1,684 @@
+/**
+ * 数式の計算。部品は fast-formula-parser（MIT）。
+ * - 必要になったセルだけを計算してキャッシュする（変更があればキャッシュを捨てる）
+ * - 循環参照は #REF! にして印を付ける
+ * - 部品の中身が空の関数・不具合のある関数は、ここで上書きする（CUSTOM の一覧）
+ * - 文字列の比較を Excel と同じく大文字・小文字を区別しないようにし、& の数値は15桁で丸める
+ */
+import FormulaParser from 'fast-formula-parser';
+import operators from 'fast-formula-parser/formulas/operators.js';
+import { formatGeneral, formatNumber } from './format';
+import { type Cell, type Value, Sheet, Workbook, functionNames, isError, parseDate, parseNumber, stripXlfn } from './model';
+
+const FormulaError: any = (FormulaParser as any).FormulaError;
+
+/* ---------- 演算子の補正（部品のモジュールを直接書き換える） ---------- */
+
+const Infix = ((operators as any).default ?? operators).Infix;
+if (!Infix.__coeditPatched) {
+  const origCompare = Infix.compareOp;
+  Infix.compareOp = (v1: any, infix: string, v2: any, a1: boolean, a2: boolean) => {
+    if (a1) v1 = v1[0][0];
+    if (a2) v2 = v2[0][0];
+    if (typeof v1 === 'string' && typeof v2 === 'string') {
+      v1 = v1.toLowerCase();
+      v2 = v2.toLowerCase();
+    }
+    // 空白と "" は等しい（Excel の動き）
+    if (v1 == null && typeof v2 === 'string') v1 = '';
+    if (v2 == null && typeof v1 === 'string') v2 = '';
+    return origCompare(v1, infix, v2, false, false);
+  };
+  Infix.concatOp = (v1: any, _infix: string, v2: any, a1: boolean, a2: boolean) => {
+    if (a1) v1 = v1[0][0];
+    if (a2) v2 = v2[0][0];
+    return toText(v1) + toText(v2);
+  };
+  Infix.__coeditPatched = true;
+}
+
+/** Excel が文字列に変えるときの形（数値は有効15桁、真偽値は TRUE/FALSE） */
+export function toText(v: unknown): string {
+  if (v == null) return '';
+  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
+  if (typeof v === 'number') return String(Number(v.toPrecision(15)));
+  return String(v);
+}
+
+/* ---------- 引数の扱い ---------- */
+
+interface Arg {
+  value: any;
+  isArray: boolean;
+  isRangeRef: boolean;
+  isCellRef: boolean;
+}
+
+const isFErr = (v: unknown) => v instanceof FormulaError;
+
+function flat(arg: Arg | undefined): any[] {
+  if (!arg) return [];
+  const v = arg.value;
+  if (Array.isArray(v)) return v.flat();
+  return [v];
+}
+
+function grid(arg: Arg): any[][] {
+  const v = arg.value;
+  if (Array.isArray(v)) return v;
+  return [[v]];
+}
+
+function scalar(arg: Arg | undefined): any {
+  if (!arg) return undefined;
+  const v = arg.value;
+  if (Array.isArray(v)) return v[0]?.[0];
+  return v;
+}
+
+/** 数値への変換（直接の引数用）。変換できなければ #VALUE! を投げる */
+function num(v: any): number {
+  if (isFErr(v)) throw v;
+  if (v == null || v === '') return 0;
+  if (typeof v === 'number') return v;
+  if (typeof v === 'boolean') return v ? 1 : 0;
+  const n = parseNumber(String(v)) ?? parseDate(String(v));
+  if (n === null) throw FormulaError.VALUE;
+  return n;
+}
+
+function str(v: any): string {
+  if (isFErr(v)) throw v;
+  return toText(v);
+}
+
+/** MAX・MIN などの数値の集め方。範囲の中は数値だけ、直接の引数は変換する */
+function numbers(args: Arg[]): number[] {
+  const out: number[] = [];
+  for (const a of args) {
+    if (a.isRangeRef || a.isArray) {
+      for (const v of flat(a)) {
+        if (isFErr(v)) throw v;
+        if (typeof v === 'number') out.push(v);
+      }
+    } else {
+      const v = a.value;
+      if (isFErr(v)) throw v;
+      if (a.isCellRef) {
+        if (typeof v === 'number') out.push(v);
+      } else if (v != null) out.push(num(v));
+    }
+  }
+  return out;
+}
+
+/* ---------- COUNTIF などの条件 ---------- */
+
+type Pred = (v: any) => boolean;
+
+function wildcardRe(s: string): RegExp {
+  let re = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === '~' && i + 1 < s.length) {
+      re += s[++i].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    } else if (c === '*') re += '.*';
+    else if (c === '?') re += '.';
+    else re += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp('^' + re + '$', 'is');
+}
+
+export function criteria(c: any): Pred {
+  if (isFErr(c)) throw c;
+  if (typeof c === 'number') return (v) => typeof v === 'number' ? v === c : typeof v === 'string' && parseNumber(v) === c;
+  if (typeof c === 'boolean') return (v) => v === c;
+  if (c == null) return (v) => v == null || v === '';
+  const s = String(c);
+  const m = /^(<=|>=|<>|<|>|=)?([\s\S]*)$/.exec(s)!;
+  const op = m[1] ?? '=';
+  const rest = m[2];
+  const n = rest === '' ? null : parseNumber(rest) ?? parseDate(rest);
+  const boolRest = /^(true|false)$/i.test(rest) ? /^true$/i.test(rest) : null;
+  const cmp = (a: number | string, b: number | string) => (a < b ? -1 : a > b ? 1 : 0);
+  const test = (r: number) =>
+    op === '=' ? r === 0 : op === '<>' ? r !== 0 : op === '<' ? r < 0 : op === '>' ? r > 0 : op === '<=' ? r <= 0 : r >= 0;
+  if (rest === '') {
+    if (op === '=') return (v) => v == null || v === '';
+    if (op === '<>') return (v) => !(v == null || v === '');
+    return () => false;
+  }
+  if (n !== null) {
+    return (v) => {
+      if (typeof v === 'number') return test(cmp(v, n));
+      if (op === '=' && typeof v === 'string') return parseNumber(v) === n;
+      if (op === '<>') return true;
+      return false;
+    };
+  }
+  if (boolRest !== null) {
+    return (v) => (op === '=' ? v === boolRest : op === '<>' ? v !== boolRest : false);
+  }
+  if (op === '=' || op === '<>') {
+    const re = wildcardRe(rest);
+    return (v) => {
+      const hit = typeof v === 'string' && re.test(v);
+      return op === '=' ? hit : !hit;
+    };
+  }
+  const low = rest.toLowerCase();
+  return (v) => typeof v === 'string' && test(cmp(v.toLowerCase(), low));
+}
+
+/** 条件の組（範囲, 条件, 範囲, 条件, …）で一致する位置の一覧 */
+function matchMask(pairs: Arg[]): boolean[][] {
+  if (pairs.length < 2 || pairs.length % 2) throw FormulaError.VALUE;
+  const first = grid(pairs[0]);
+  const rows = first.length;
+  const cols = first[0]?.length ?? 0;
+  const mask = first.map((r) => r.map(() => true));
+  for (let i = 0; i < pairs.length; i += 2) {
+    const g = grid(pairs[i]);
+    if (g.length !== rows || (g[0]?.length ?? 0) !== cols) throw FormulaError.VALUE;
+    const pred = criteria(scalar(pairs[i + 1]));
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) if (mask[r][c] && !pred(g[r][c])) mask[r][c] = false;
+  }
+  return mask;
+}
+
+function sumWhere(target: Arg, mask: boolean[][]): { sum: number; count: number } {
+  const g = grid(target);
+  let sum = 0;
+  let count = 0;
+  for (let r = 0; r < mask.length; r++)
+    for (let c = 0; c < mask[r].length; c++) {
+      if (!mask[r][c]) continue;
+      const v = g[r]?.[c];
+      if (isFErr(v)) throw v;
+      if (typeof v === 'number') {
+        sum += v;
+        count++;
+      }
+    }
+  return { sum, count };
+}
+
+const countMask = (mask: boolean[][]) => mask.reduce((a, r) => a + r.filter(Boolean).length, 0);
+
+/* ---------- 上書き・追加する関数 ---------- */
+
+function lookupEq(a: any, b: any): boolean {
+  if (typeof a === 'string' && typeof b === 'string') return a.toLowerCase() === b.toLowerCase();
+  return a === b;
+}
+
+function nth(args: Arg[], k: Arg, largest: boolean) {
+  const xs = numbers([args[0]]).sort((a, b) => (largest ? b - a : a - b));
+  const i = Math.floor(num(scalar(k)));
+  if (i < 1 || i > xs.length) return FormulaError.NUM;
+  return xs[i - 1];
+}
+
+function median(xs: number[]) {
+  if (!xs.length) return FormulaError.NUM;
+  const s = [...xs].sort((a, b) => a - b);
+  const m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+
+function stdev(xs: number[], sample: boolean) {
+  const n = xs.length;
+  if (n < (sample ? 2 : 1)) return FormulaError.DIV0;
+  const mean = xs.reduce((a, b) => a + b, 0) / n;
+  return Math.sqrt(xs.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - (sample ? 1 : 0)));
+}
+
+function wrap(fn: (...args: Arg[]) => any) {
+  return (...args: Arg[]) => {
+    try {
+      return fn(...args);
+    } catch (e) {
+      if (isFErr(e)) return e;
+      throw e;
+    }
+  };
+}
+
+export interface EvalHooks {
+  onLink(url: string): void;
+}
+
+function customFunctions(hooks: EvalHooks): Record<string, (...a: Arg[]) => any> {
+  const isBlank = (v: any) => v == null || v === '';
+  const fns: Record<string, (...a: Arg[]) => any> = {
+    SUBSTITUTE: (text, oldT, newT, inst) => {
+      const s = str(scalar(text));
+      const o = str(scalar(oldT));
+      const n = str(scalar(newT));
+      if (o === '') return s;
+      if (inst === undefined) return s.split(o).join(n);
+      const k = Math.floor(num(scalar(inst)));
+      if (k < 1) return FormulaError.VALUE;
+      let idx = -1;
+      for (let i = 0; i < k; i++) {
+        idx = s.indexOf(o, idx + 1);
+        if (idx < 0) return s;
+      }
+      return s.slice(0, idx) + n + s.slice(idx + o.length);
+    },
+    COUNTA: (...args) => {
+      let c = 0;
+      for (const a of args) {
+        if (a.isRangeRef || a.isCellRef) c += flat(a).filter((v) => v != null).length;
+        else c += flat(a).length;
+      }
+      return c;
+    },
+    COUNTBLANK: (range) => flat(range).filter(isBlank).length,
+    HYPERLINK: (link, name) => {
+      const url = str(scalar(link));
+      hooks.onLink(url);
+      const label = name === undefined ? url : scalar(name);
+      return label == null ? 0 : label;
+    },
+    COUNTIF: (range, crit) => countMask(matchMask([range, crit])),
+    COUNTIFS: (...pairs) => countMask(matchMask(pairs)),
+    SUMIF: (range, crit, sumRange) => sumWhere(sumRange ?? range, matchMask([range, crit])).sum,
+    SUMIFS: (sumRange, ...pairs) => sumWhere(sumRange, matchMask(pairs)).sum,
+    AVERAGEIF: (range, crit, avgRange) => {
+      const r = sumWhere(avgRange ?? range, matchMask([range, crit]));
+      return r.count ? r.sum / r.count : FormulaError.DIV0;
+    },
+    AVERAGEIFS: (avgRange, ...pairs) => {
+      const r = sumWhere(avgRange, matchMask(pairs));
+      return r.count ? r.sum / r.count : FormulaError.DIV0;
+    },
+    MAX: (...args) => {
+      const xs = numbers(args);
+      return xs.length ? Math.max(...xs) : 0;
+    },
+    MIN: (...args) => {
+      const xs = numbers(args);
+      return xs.length ? Math.min(...xs) : 0;
+    },
+    MAXIFS: (range, ...pairs) => {
+      const mask = matchMask(pairs);
+      const g = grid(range);
+      const xs = mask.flatMap((r, i) => r.flatMap((ok, j) => (ok && typeof g[i]?.[j] === 'number' ? [g[i][j]] : [])));
+      return xs.length ? Math.max(...xs) : 0;
+    },
+    MINIFS: (range, ...pairs) => {
+      const mask = matchMask(pairs);
+      const g = grid(range);
+      const xs = mask.flatMap((r, i) => r.flatMap((ok, j) => (ok && typeof g[i]?.[j] === 'number' ? [g[i][j]] : [])));
+      return xs.length ? Math.min(...xs) : 0;
+    },
+    LARGE: (range, k) => nth([range], k, true),
+    SMALL: (range, k) => nth([range], k, false),
+    MEDIAN: (...args) => median(numbers(args)),
+    'STDEV.S': (...args) => stdev(numbers(args), true),
+    'STDEV.P': (...args) => stdev(numbers(args), false),
+    MATCH: (value, range, type) => {
+      const v = scalar(value);
+      if (isFErr(v)) return v;
+      const xs = flat(range);
+      const t = type === undefined ? 1 : num(scalar(type));
+      if (t === 0) {
+        const pred = typeof v === 'string' ? criteria(v.replace(/^([<>=])/, '~$1')) : (x: any) => lookupEq(x, v);
+        const i = xs.findIndex((x) => pred(x));
+        return i < 0 ? FormulaError.NA : i + 1;
+      }
+      // 並んでいる前提の近似一致（1: 以下で最大 / -1: 以上で最小）
+      let found = -1;
+      for (let i = 0; i < xs.length; i++) {
+        const x = xs[i];
+        if (x == null || typeof x !== typeof v) continue;
+        const c = typeof x === 'string' ? x.toLowerCase().localeCompare((v as string).toLowerCase()) : x - v;
+        if (t > 0 ? c <= 0 : c >= 0) found = i;
+        else break;
+      }
+      return found < 0 ? FormulaError.NA : found + 1;
+    },
+    XLOOKUP: (value, lookup, ret, ifNotFound) => {
+      const v = scalar(value);
+      if (isFErr(v)) return v;
+      const xs = flat(lookup);
+      const i = xs.findIndex((x) => lookupEq(x, v));
+      if (i < 0) return ifNotFound === undefined ? FormulaError.NA : scalar(ifNotFound);
+      const g = grid(ret);
+      const vertical = grid(lookup).length > 1;
+      return vertical ? g[i]?.[0] : g[0]?.[i];
+    },
+    CHOOSE: (index, ...values) => {
+      const i = Math.floor(num(scalar(index)));
+      if (i < 1 || i > values.length) return FormulaError.VALUE;
+      return values[i - 1].value;
+    },
+    SWITCH: (expr, ...rest) => {
+      const v = scalar(expr);
+      if (isFErr(v)) return v;
+      for (let i = 0; i + 1 < rest.length; i += 2) if (lookupEq(scalar(rest[i]), v)) return scalar(rest[i + 1]);
+      return rest.length % 2 ? scalar(rest[rest.length - 1]) : FormulaError.NA;
+    },
+    TEXTJOIN: (delim, ignoreEmpty, ...args) => {
+      const d = str(scalar(delim));
+      const ign = !!scalar(ignoreEmpty);
+      const parts: string[] = [];
+      for (const a of args)
+        for (const v of flat(a)) {
+          if (isFErr(v)) return v;
+          if (ign && (v == null || v === '')) continue;
+          parts.push(toText(v));
+        }
+      return parts.join(d);
+    },
+    TEXT: (value, format) => {
+      const v = scalar(value);
+      const f = str(scalar(format));
+      if (isFErr(v)) return v;
+      if (typeof v === 'string') {
+        const n = parseNumber(v) ?? parseDate(v);
+        return n === null ? v : formatNumber(n, f);
+      }
+      return formatNumber(num(v), f);
+    },
+    UPPER: (t) => str(scalar(t)).toUpperCase(),
+    VALUE: (t) => {
+      const v = scalar(t);
+      if (typeof v === 'number') return v;
+      return num(str(v).trim());
+    },
+    SUBTOTAL: (fnum, ...args) => {
+      const n = Math.floor(num(scalar(fnum))) % 100;
+      const xs = numbers(args);
+      switch (n) {
+        case 1:
+          return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : FormulaError.DIV0;
+        case 2:
+          return xs.length;
+        case 3:
+          return fns.COUNTA(...args);
+        case 4:
+          return xs.length ? Math.max(...xs) : 0;
+        case 5:
+          return xs.length ? Math.min(...xs) : 0;
+        case 6:
+          return xs.reduce((a, b) => a * b, 1);
+        case 7:
+          return stdev(xs, true);
+        case 8:
+          return stdev(xs, false);
+        case 9:
+          return xs.reduce((a, b) => a + b, 0);
+        default:
+          return FormulaError.VALUE;
+      }
+    },
+    'RANK.EQ': (value, range, order) => {
+      const v = num(scalar(value));
+      const xs = numbers([range]);
+      if (!xs.includes(v)) return FormulaError.NA;
+      const asc = order !== undefined && num(scalar(order)) !== 0;
+      return xs.filter((x) => (asc ? x < v : x > v)).length + 1;
+    },
+  };
+  fns.RANK = fns['RANK.EQ'];
+  fns.STDEV = fns['STDEV.S'];
+  fns.STDEVP = fns['STDEV.P'];
+  const out: Record<string, (...a: Arg[]) => any> = {};
+  for (const [k, f] of Object.entries(fns)) out[k] = wrap(f);
+  return out;
+}
+
+/** 自前で用意した関数の名前 */
+export const CUSTOM_FUNCTIONS = Object.keys(customFunctions({ onLink() {} }));
+
+/* ---------- 対応している関数の一覧 ---------- */
+
+let supportedCache: Set<string> | null = null;
+export function supportedFunctions(): Set<string> {
+  if (supportedCache) return supportedCache;
+  const p = new (FormulaParser as any)({});
+  const set = new Set<string>();
+  for (const [name, f] of Object.entries(p.functions as Record<string, Function>)) {
+    // 中身が空の関数（部品の未実装）は除く
+    if (/=>\s*\{\s*(\/\/[^\n]*\s*)*\}\s*$/.test(f.toString())) continue;
+    set.add(name);
+  }
+  for (const name of Object.keys(p.functionsNeedContext ?? {})) set.add(name);
+  for (const name of CUSTOM_FUNCTIONS) set.add(name);
+  supportedCache = set;
+  return set;
+}
+
+export function unsupportedIn(formula: string): string[] {
+  const s = supportedFunctions();
+  return functionNames(formula).filter((n) => !s.has(n));
+}
+
+/* ---------- 計算 ---------- */
+
+export interface Evaluated {
+  value: Value;
+  /** HYPERLINK のリンク先 */
+  link?: string;
+  /** 未対応の関数があり、ファイルに保存されていた値を出している */
+  unsupported?: string[];
+  circular?: boolean;
+}
+
+const toModelValue = (v: any): Value => {
+  if (isFErr(v)) return { error: v.error ?? String(v) };
+  if (Array.isArray(v)) return toModelValue(v[0]?.[0]);
+  if (v === undefined) return null;
+  if (typeof v === 'number' && !Number.isFinite(v)) return { error: '#NUM!' };
+  return v as Value;
+};
+
+const toParserValue = (v: Value): any => {
+  if (isError(v)) return new FormulaError(v.error);
+  return v;
+};
+
+interface Ref {
+  sheet: string;
+  row?: number;
+  col?: number;
+  from?: { row: number; col: number };
+  to?: { row: number; col: number };
+}
+
+interface Node {
+  sheet: Sheet;
+  row: number;
+  col: number;
+  cell: Cell;
+  key: string;
+  deps?: Node[];
+  i: number;
+  circular?: boolean;
+}
+
+const cellKey = (sheet: Sheet, row: number, col: number) => `${sheet.name} ${row} ${col}`;
+
+/**
+ * 部品の parser は計算の途中で別の数式を計算させる（再入する）と壊れる。
+ * そこで、計算の前に DepParser で参照先を調べ、参照先の数式を先に計算してキャッシュに入れておく。
+ * 参照先をたどるのは再帰でなくループなので、数千行の連鎖（A2=A1+1 …）でもスタックが溢れない。
+ */
+export class Engine {
+  private cache = new Map<string, Evaluated>();
+  private parser: any;
+  private depParser: any;
+  private link: string | undefined;
+  private circularHit = false;
+
+  constructor(private wb: Workbook) {
+    const read = (sh: Sheet, r: number, c: number) => {
+      const cell = sh.get(r, c);
+      if (!cell) return null;
+      if (!cell.f) return toParserValue(cell.v);
+      const hit = this.cache.get(cellKey(sh, r, c));
+      if (hit) return toParserValue(hit.value);
+      // 先に計算できなかった＝循環している
+      this.circularHit = true;
+      return FormulaError.REF;
+    };
+    this.parser = new (FormulaParser as any)({
+      onCell: (ref: { sheet: string; row: number; col: number }) => {
+        const sh = this.wb.sheet(ref.sheet);
+        if (!sh) return FormulaError.REF;
+        return read(sh, ref.row, ref.col);
+      },
+      onRange: (ref: { sheet: string; from: { row: number; col: number }; to: { row: number; col: number } }) => {
+        const sh = this.wb.sheet(ref.sheet);
+        if (!sh) return FormulaError.REF;
+        // A:A のような列全体の指定は、使っている範囲まで縮める
+        const toRow = Math.max(ref.from.row, Math.min(ref.to.row, sh.maxRow));
+        const toCol = Math.max(ref.from.col, Math.min(ref.to.col, sh.maxCol));
+        const out: any[][] = [];
+        for (let r = ref.from.row; r <= toRow; r++) {
+          const row: any[] = [];
+          for (let c = ref.from.col; c <= toCol; c++) row.push(read(sh, r, c));
+          out.push(row);
+        }
+        return out;
+      },
+      functions: customFunctions({
+        onLink: (url) => {
+          this.link = url;
+        },
+      }),
+    });
+    // 部品は SUMIF・AVERAGEIF・CHOOSE を特別扱いし、上書きした関数に違う形の引数を渡すので外す
+    const own = ['SUMIF', 'AVERAGEIF', 'CHOOSE'];
+    this.parser.funsNeedContextAndNoDataRetrieve = this.parser.funsNeedContextAndNoDataRetrieve.filter((n: string) => !own.includes(n));
+    this.parser.funsNeedContext = this.parser.funsNeedContext.filter((n: string) => !own.includes(n));
+    this.depParser = new (FormulaParser as any).DepParser({});
+  }
+
+  /** セルの変更があったら呼ぶ（全部捨てて、表示に必要な分だけ計算し直す） */
+  invalidate() {
+    this.cache.clear();
+  }
+
+  value(sheet: Sheet, row: number, col: number): Evaluated {
+    const cell = sheet.get(row, col);
+    if (!cell) return { value: null };
+    if (!cell.f) return { value: cell.v };
+    const key = cellKey(sheet, row, col);
+    return this.cache.get(key) ?? this.run({ sheet, row, col, cell, key, i: 0 }, true);
+  }
+
+  /** 保存されていない数式を試しに計算する（入力中の確認・テスト用） */
+  evaluate(sheet: Sheet, row: number, col: number, formula: string): Evaluated {
+    return this.run({ sheet, row, col, cell: { v: null, f: formula }, key: 'tmp', i: 0 }, false);
+  }
+
+  /** 参照先の数式を、参照される側から順に計算する */
+  private run(root: Node, cacheRoot: boolean): Evaluated {
+    const path: Node[] = [root];
+    const onPath = new Map<string, number>([[root.key, 0]]);
+    let rootResult: Evaluated = { value: null };
+    while (path.length) {
+      const t = path[path.length - 1];
+      t.deps ??= this.formulaDeps(t);
+      let pushed = false;
+      while (t.i < t.deps.length) {
+        const d = t.deps[t.i++];
+        if (this.cache.has(d.key)) continue;
+        const at = onPath.get(d.key);
+        if (at !== undefined) {
+          for (let k = at; k < path.length; k++) path[k].circular = true;
+          continue;
+        }
+        onPath.set(d.key, path.length);
+        path.push(d);
+        pushed = true;
+        break;
+      }
+      if (pushed) continue;
+      const res = t.circular ? { value: { error: '#REF!' }, circular: true } : this.compute(t);
+      path.pop();
+      onPath.delete(t.key);
+      if (t === root) {
+        rootResult = res;
+        if (cacheRoot) this.cache.set(t.key, res);
+      } else this.cache.set(t.key, res);
+    }
+    return rootResult;
+  }
+
+  /** 数式が参照しているセルのうち、数式が入っているもの */
+  private formulaDeps(t: Node): Node[] {
+    const formula = stripXlfn(t.cell.f!);
+    if (unsupportedIn(formula).length) return [];
+    let refs: Ref[];
+    try {
+      refs = this.depParser.parse(formula, { sheet: t.sheet.name, row: t.row, col: t.col });
+    } catch {
+      return [];
+    }
+    const out: Node[] = [];
+    const seen = new Set<string>();
+    const add = (sh: Sheet, r: number, c: number, cell: Cell) => {
+      if (!cell.f) return;
+      const key = cellKey(sh, r, c);
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ sheet: sh, row: r, col: c, cell, key, i: 0 });
+    };
+    for (const ref of refs) {
+      const sh = this.wb.sheet(ref.sheet);
+      if (!sh) continue;
+      if (ref.from && ref.to) {
+        const r1 = ref.from.row;
+        const c1 = ref.from.col;
+        const r2 = Math.min(ref.to.row, sh.maxRow);
+        const c2 = Math.min(ref.to.col, sh.maxCol);
+        if (r2 < r1 || c2 < c1) continue;
+        if ((r2 - r1 + 1) * (c2 - c1 + 1) > sh.cells.size) {
+          for (const [r, c, cell] of sh.entries()) if (r >= r1 && r <= r2 && c >= c1 && c <= c2) add(sh, r, c, cell);
+        } else {
+          for (let r = r1; r <= r2; r++)
+            for (let c = c1; c <= c2; c++) {
+              const cell = sh.get(r, c);
+              if (cell) add(sh, r, c, cell);
+            }
+        }
+      } else if (ref.row && ref.col) {
+        const cell = sh.get(ref.row, ref.col);
+        if (cell) add(sh, ref.row, ref.col, cell);
+      }
+    }
+    return out;
+  }
+
+  private compute(t: Node): Evaluated {
+    const formula = stripXlfn(t.cell.f!);
+    const unsupported = unsupportedIn(formula);
+    if (unsupported.length) return { value: t.cell.v, unsupported };
+    this.link = undefined;
+    this.circularHit = false;
+    try {
+      const raw = this.parser.parse(formula, { sheet: t.sheet.name, row: t.row, col: t.col });
+      let value = toModelValue(raw);
+      // =A1 で A1 が空白のときは 0
+      if (value === null) value = 0;
+      if (this.circularHit) return { value: { error: '#REF!' }, circular: true };
+      return { value, link: this.link };
+    } catch (e: any) {
+      if (isFErr(e)) return { value: { error: e.error ?? '#ERROR!' } };
+      return { value: { error: '#NAME?' } };
+    }
+  }
+}
+
+/** 表示用の文字列 */
+export function displayText(v: Value, fmt: string | undefined): string {
+  if (v === null) return '';
+  if (isError(v)) return v.error;
+  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
+  if (typeof v === 'number') return fmt ? formatNumber(v, fmt) : formatGeneral(v);
+  return v;
+}

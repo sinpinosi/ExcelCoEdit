@@ -1,0 +1,35 @@
+// 画面テスト用の .xlsx を作る／読み直す（Playwright の中から ExcelJS を読み込めないため別プロセスで動かす）
+//   node xlsx-helper.mjs make <出力先>
+//   node xlsx-helper.mjs check <xlsx>   → JSON を標準出力へ
+import ExcelJS from 'exceljs';
+
+const [cmd, path] = process.argv.slice(2);
+
+if (cmd === 'make') {
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('売上');
+  ws.columns = [{ width: 14 }, { width: 10 }, { width: 10 }, { width: 12 }];
+  ws.addRow(['商品', '単価', '数量', '金額']);
+  ws.addRow(['りんご', 120, 3, { formula: 'B2*C2' }]);
+  ws.addRow(['みかん', 80, 5, { formula: 'B3*C3' }]);
+  ws.addRow(['合計', null, null, { formula: 'SUM(D2:D3)' }]);
+  ws.getRow(1).font = { bold: true };
+  ws.getCell('D4').border = { top: { style: 'thin' } };
+  const s2 = wb.addWorksheet('メモ');
+  s2.getCell('A1').value = '担当';
+  s2.mergeCells('A2:C2');
+  s2.getCell('A2').value = '結合したセル';
+  await wb.xlsx.writeFile(path);
+} else if (cmd === 'check') {
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.readFile(path);
+  const ws = wb.getWorksheet('売上');
+  console.log(
+    JSON.stringify({
+      C2: ws.getCell('C2').value,
+      D4: ws.getCell('D4').value,
+      bold: !!ws.getRow(1).font?.bold,
+      merged: wb.getWorksheet('メモ').getCell('A2').isMerged,
+    }),
+  );
+}

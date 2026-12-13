@@ -1,0 +1,711 @@
+/**
+ * 編集画面：ツールバー・数式バー・表（仮想スクロール）・シートのタブ・参加者一覧。
+ * 表は見えている範囲のセルだけを DOM に置き、スクロールのたびに作り直す。
+ */
+import { colToName, toAddr } from '../core/addr';
+import { formatNumber } from '../core/format';
+import { displayText, unsupportedIn } from '../core/formula';
+import { type Sheet, cellToInput, isError } from '../core/model';
+import { type CellPos, type PeerPresence, Session } from '../core/session';
+
+const ROW_H = 22;
+const HEAD_H = 22;
+const HEAD_W = 46;
+const DEFAULT_W = 72;
+
+const cellKey = (p: CellPos) => `${p.sheet}!${p.row},${p.col}`;
+const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
+
+interface Merge {
+  r1: number;
+  c1: number;
+  r2: number;
+  c2: number;
+}
+
+function parseRange(a: string): Merge | null {
+  const m = /^([A-Z]+)(\d+):([A-Z]+)(\d+)$/i.exec(a);
+  if (!m) return null;
+  const col = (s: string) => [...s.toUpperCase()].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0);
+  return { r1: Number(m[2]), c1: col(m[1]), r2: Number(m[4]), c2: col(m[3]) };
+}
+
+export class Editor {
+  private sheet: Sheet;
+  private sel = { row: 1, col: 1 };
+  private nRows = 0;
+  private nCols = 0;
+  private colX: number[] = [];
+  private merges: Merge[] = [];
+
+  private el: HTMLElement;
+  private wrap!: HTMLElement;
+  private spacer!: HTMLElement;
+  private layer!: HTMLElement;
+  private input!: HTMLInputElement;
+  private bar!: HTMLInputElement;
+  private addrBox!: HTMLElement;
+  private tabs!: HTMLElement;
+  private people!: HTMLElement;
+  private status!: HTMLElement;
+  private banner!: HTMLElement;
+  private toastEl!: HTMLElement;
+  private saveBtn!: HTMLButtonElement;
+
+  /** 編集中のセルと、ロックの確認の結果 */
+  private edit: { pos: CellPos; confirmed: Promise<boolean>; since: number; via: 'cell' | 'bar' } | null = null;
+  /** 確認を待って書き込む途中の確定（セルごと） */
+  private finishing = new Map<string, Promise<void>>();
+  private unsaved = false;
+  private saving = false;
+  private timers: ReturnType<typeof setInterval>[] = [];
+
+  constructor(
+    root: HTMLElement,
+    readonly session: Session,
+  ) {
+    this.el = root;
+    this.sheet = session.workbook.sheets.find((s) => !s.hidden) ?? session.workbook.sheets[0];
+    this.build();
+    this.useSheet(this.sheet);
+    session.onCells = (cells) => {
+      this.unsaved = true;
+      this.render();
+      if (cells.some((c) => c.sheet.toLowerCase() === this.sheet.name.toLowerCase() && c.row === this.sel.row && c.col === this.sel.col))
+        this.refreshBar();
+      this.refreshStatus();
+    };
+    session.onPresence = () => {
+      this.render();
+      this.renderPeople();
+    };
+    this.renderPeople();
+    this.refreshStatus();
+    void this.checkUnsaved();
+    this.timers.push(setInterval(() => void this.checkUnsaved(), 5000));
+  }
+
+  destroy() {
+    for (const t of this.timers) clearInterval(t);
+  }
+
+  /* ---------- 組み立て ---------- */
+
+  private build() {
+    const s = this.session;
+    this.el.innerHTML = `
+      <div class="editor">
+        <div class="toolbar">
+          <span class="file">${esc(s.fileName)}</span>
+          <button class="save" data-test="save">保存</button>
+          <span class="status" data-test="status"></span>
+          <span class="spacer-flex"></span>
+          <span class="people" data-test="people"></span>
+        </div>
+        <div class="banner" data-test="banner" hidden></div>
+        <div class="formula-bar">
+          <span class="addr" data-test="addr"></span>
+          <span class="fx">fx</span>
+          <input class="bar" data-test="formula-bar" spellcheck="false" autocomplete="off" />
+        </div>
+        <div class="grid-wrap" tabindex="0" data-test="grid">
+          <div class="grid-spacer"></div>
+          <div class="grid-layer"></div>
+          <input class="cell-input" data-test="cell-input" spellcheck="false" autocomplete="off" hidden />
+        </div>
+        <div class="tabs" data-test="tabs"></div>
+        <div class="toast" data-test="toast" hidden></div>
+      </div>`;
+    const q = <T extends HTMLElement>(sel: string) => this.el.querySelector(sel) as T;
+    this.wrap = q('.grid-wrap');
+    this.spacer = q('.grid-spacer');
+    this.layer = q('.grid-layer');
+    this.input = q('.cell-input');
+    this.bar = q('.bar');
+    this.addrBox = q('.addr');
+    this.tabs = q('.tabs');
+    this.people = q('.people');
+    this.status = q('.status');
+    this.banner = q('.banner');
+    this.toastEl = q('.toast');
+    this.saveBtn = q('.save');
+
+    this.wrap.addEventListener('scroll', () => this.render());
+    window.addEventListener('resize', () => this.render());
+    this.layer.addEventListener('mousedown', (e) => this.onMouseDown(e));
+    this.wrap.addEventListener('keydown', (e) => this.onGridKey(e));
+    this.wrap.addEventListener('paste', (e) => void this.onPaste(e));
+    this.wrap.addEventListener('copy', (e) => this.onCopy(e));
+    this.input.addEventListener('keydown', (e) => this.onEditKey(e, 'cell'));
+    this.input.addEventListener('input', () => {
+      this.bar.value = this.input.value;
+    });
+    this.bar.addEventListener('focus', () => {
+      if (!this.edit) void this.startEdit(this.bar.value, 'bar');
+    });
+    this.bar.addEventListener('input', () => {
+      this.input.value = this.bar.value;
+    });
+    this.bar.addEventListener('keydown', (e) => this.onEditKey(e, 'bar'));
+    this.saveBtn.addEventListener('click', () => void this.save(false));
+  }
+
+  private fileName() {
+    return this.session.fileName;
+  }
+
+  private useSheet(sh: Sheet) {
+    this.cancelEdit();
+    this.sheet = sh;
+    this.merges = sh.merges.map(parseRange).filter((m): m is Merge => !!m);
+    this.nRows = Math.max(sh.maxRow + 100, 200);
+    this.nCols = Math.max(sh.maxCol + 10, 26);
+    this.layoutCols();
+    this.sel = { row: 1, col: 1 };
+    this.wrap.scrollTo(0, 0);
+    this.renderTabs();
+    this.select(1, 1);
+  }
+
+  private layoutCols() {
+    this.colX = [0];
+    for (let c = 1; c <= this.nCols; c++) {
+      const w = this.sheet.colWidths.get(c);
+      this.colX[c] = this.colX[c - 1] + (w ? Math.round(w * 7 + 5) : DEFAULT_W);
+    }
+    this.spacer.style.width = HEAD_W + this.colX[this.nCols] + 'px';
+    this.spacer.style.height = HEAD_H + this.nRows * ROW_H + 'px';
+  }
+
+  private ensureSize(row: number, col: number) {
+    let grow = false;
+    if (row > this.nRows - 20) {
+      this.nRows = row + 100;
+      grow = true;
+    }
+    if (col > this.nCols - 3) {
+      this.nCols = col + 10;
+      grow = true;
+    }
+    if (grow) this.layoutCols();
+  }
+
+  /* ---------- 描画 ---------- */
+
+  private colAt(x: number) {
+    // x は列見出しを除いた位置
+    let lo = 1;
+    let hi = this.nCols;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (this.colX[mid - 1] <= x) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  }
+
+  private mergeAt(row: number, col: number): Merge | undefined {
+    return this.merges.find((m) => row >= m.r1 && row <= m.r2 && col >= m.c1 && col <= m.c2);
+  }
+
+  private peersHere(): PeerPresence[] {
+    const name = this.sheet.name.toLowerCase();
+    return this.session.others().filter((p) => p.sel?.sheet.toLowerCase() === name || p.editing?.sheet.toLowerCase() === name);
+  }
+
+  render() {
+    const top = this.wrap.scrollTop;
+    const left = this.wrap.scrollLeft;
+    const h = this.wrap.clientHeight || 600;
+    const w = this.wrap.clientWidth || 1000;
+    const r1 = Math.max(1, Math.floor(top / ROW_H) + 1);
+    const r2 = Math.min(this.nRows, r1 + Math.ceil(h / ROW_H) + 1);
+    const c1 = this.colAt(left);
+    const c2 = Math.min(this.nCols, this.colAt(left + w) + 1);
+    const engine = this.session.engine;
+    const sh = this.sheet;
+    const peers = this.peersHere();
+    const lockAt = new Map<string, PeerPresence>();
+    for (const p of peers) if (p.editing && p.editing.sheet.toLowerCase() === sh.name.toLowerCase()) lockAt.set(`${p.editing.row},${p.editing.col}`, p);
+
+    const parts: string[] = [];
+    const cellHtml = (row: number, col: number, m?: Merge) => {
+      const x = HEAD_W + this.colX[col - 1];
+      const y = HEAD_H + (row - 1) * ROW_H;
+      const wpx = (m ? this.colX[m.c2] : this.colX[col]) - this.colX[col - 1];
+      const hpx = (m ? m.r2 - m.r1 + 1 : 1) * ROW_H;
+      const cell = sh.get(row, col);
+      let text = '';
+      let cls = 'c';
+      let title = '';
+      if (cell) {
+        const ev = engine.value(sh, row, col);
+        text = displayText(ev.value, cell.fmt);
+        if (typeof ev.value === 'number') cls += ' num';
+        else if (typeof ev.value === 'boolean' || isError(ev.value)) cls += ' mid';
+        if (isError(ev.value)) cls += ' err';
+        if (ev.unsupported?.length) {
+          cls += ' unsup';
+          title = `未対応の関数（${ev.unsupported.join('、')}）のため、ファイルに保存されていた値を表示しています`;
+        }
+        if (ev.circular) {
+          cls += ' err';
+          title = '循環参照です';
+        }
+        if (ev.link) title = `${ev.link}（Ctrl+クリックで開く）`;
+      }
+      const lock = lockAt.get(`${row},${col}`);
+      let style = `left:${x}px;top:${y}px;width:${wpx}px;height:${hpx}px;`;
+      let attrs = '';
+      if (lock) {
+        cls += ' locked';
+        style += `--peer:${lock.color};`;
+        title = `${lock.name} さんが編集中`;
+        attrs = ` data-locked-by="${esc(lock.name)}"`;
+      }
+      if (m) cls += ' merged';
+      parts.push(
+        `<div class="${cls}" style="${style}" data-addr="${toAddr(row, col)}"${attrs}${title ? ` title="${esc(title)}"` : ''}>${esc(text)}</div>`,
+      );
+    };
+
+    const seenMerge = new Set<Merge>();
+    for (let r = r1; r <= r2; r++) {
+      for (let c = c1; c <= c2; c++) {
+        const m = this.mergeAt(r, c);
+        if (m) {
+          if (!seenMerge.has(m)) {
+            seenMerge.add(m);
+            cellHtml(m.r1, m.c1, m);
+          }
+          continue;
+        }
+        cellHtml(r, c);
+      }
+    }
+
+    // 他の人の選択枠と名前札
+    for (const p of peers) {
+      if (!p.sel || p.sel.sheet.toLowerCase() !== sh.name.toLowerCase()) continue;
+      const m = this.mergeAt(p.sel.row, p.sel.col);
+      const row = m?.r1 ?? p.sel.row;
+      const col = m?.c1 ?? p.sel.col;
+      const x = HEAD_W + this.colX[col - 1];
+      const y = HEAD_H + (row - 1) * ROW_H;
+      const wpx = (m ? this.colX[m.c2] : this.colX[col]) - this.colX[col - 1];
+      const hpx = (m ? m.r2 - m.r1 + 1 : 1) * ROW_H;
+      parts.push(
+        `<div class="peer-sel" data-peer="${esc(p.name)}" style="left:${x}px;top:${y}px;width:${wpx}px;height:${hpx}px;--peer:${p.color}"><span class="peer-tag">${esc(p.name)}${p.editing ? ' ✎' : ''}</span></div>`,
+      );
+    }
+
+    // 自分の選択枠
+    {
+      const m = this.mergeAt(this.sel.row, this.sel.col);
+      const row = m?.r1 ?? this.sel.row;
+      const col = m?.c1 ?? this.sel.col;
+      const x = HEAD_W + this.colX[col - 1];
+      const y = HEAD_H + (row - 1) * ROW_H;
+      const wpx = (m ? this.colX[m.c2] : this.colX[col]) - this.colX[col - 1];
+      const hpx = (m ? m.r2 - m.r1 + 1 : 1) * ROW_H;
+      parts.push(`<div class="my-sel" style="left:${x}px;top:${y}px;width:${wpx}px;height:${hpx}px"></div>`);
+      if (this.edit && !this.input.hidden) {
+        Object.assign(this.input.style, { left: x + 'px', top: y + 'px', width: Math.max(wpx, 120) + 'px', height: hpx + 'px' });
+      }
+    }
+
+    // 見出し（スクロールに合わせて端に貼り付ける）
+    for (let c = c1; c <= c2; c++) {
+      const x = HEAD_W + this.colX[c - 1];
+      const on = c === this.sel.col ? ' on' : '';
+      parts.push(`<div class="ch${on}" style="left:${x}px;top:${top}px;width:${this.colX[c] - this.colX[c - 1]}px">${colToName(c)}</div>`);
+    }
+    for (let r = r1; r <= r2; r++) {
+      const on = r === this.sel.row ? ' on' : '';
+      parts.push(`<div class="rh${on}" style="left:${left}px;top:${HEAD_H + (r - 1) * ROW_H}px">${r}</div>`);
+    }
+    parts.push(`<div class="corner" style="left:${left}px;top:${top}px"></div>`);
+    this.layer.innerHTML = parts.join('');
+  }
+
+  private renderTabs() {
+    this.tabs.innerHTML = '';
+    for (const sh of this.session.workbook.sheets) {
+      if (sh.hidden) continue;
+      const b = document.createElement('button');
+      b.textContent = sh.name;
+      b.className = sh === this.sheet ? 'tab on' : 'tab';
+      b.addEventListener('click', () => {
+        if (sh !== this.sheet) this.useSheet(sh);
+      });
+      this.tabs.append(b);
+    }
+  }
+
+  private renderPeople() {
+    const me = `<span class="person me" style="--peer:${this.session.color}" title="自分">${esc(this.session.name)}（自分）</span>`;
+    this.people.innerHTML =
+      me +
+      this.session
+        .others()
+        .map((p) => {
+          const where = p.sel ? `${p.sel.sheet}!${toAddr(p.sel.row, p.sel.col)}` : '';
+          return `<span class="person" style="--peer:${p.color}" title="${esc(where)}" data-test="peer">${esc(p.name)}</span>`;
+        })
+        .join('');
+  }
+
+  private refreshStatus() {
+    const s = this.session;
+    const msgs: string[] = [];
+    if (s.readOnlyReasons.length) {
+      msgs.push(`<b>読み取り専用</b>：このファイルは書き戻せません。<br>${s.readOnlyReasons.map(esc).join('<br>')}<br>（編集は他の人の画面には届きますが、.xlsx には保存されません）`);
+    }
+    if (s.externalChange) {
+      msgs.push(
+        `<b>注意</b>：${esc(this.fileName())} がこのツールの外（Excel など）で変更されています。そのまま保存すると、その変更は消えます。<button class="force" data-test="force-save">確かめたので上書きして保存</button>`,
+      );
+    }
+    this.banner.hidden = msgs.length === 0;
+    this.banner.innerHTML = msgs.join('<hr>');
+    this.banner.querySelector('.force')?.addEventListener('click', () => {
+      if (confirm(`外で変更された内容を消して、${this.fileName()} を上書きします。よろしいですか？（上書き前の控えは残ります）`)) void this.save(true);
+    });
+    this.saveBtn.disabled = this.saving || s.readOnlyReasons.length > 0;
+    this.status.textContent = this.saving ? '保存中…' : this.unsaved ? '未保存の変更あり' : '保存済み';
+    this.status.className = 'status' + (this.unsaved ? ' dirty' : '');
+  }
+
+  private async checkUnsaved() {
+    try {
+      this.unsaved = await this.session.hasUnsaved();
+    } catch {
+      // 読めないときは前の表示のまま
+    }
+    this.refreshStatus();
+  }
+
+  toast(msg: string, ms = 3000) {
+    this.toastEl.textContent = msg;
+    this.toastEl.hidden = false;
+    clearTimeout((this.toastEl as any)._t);
+    (this.toastEl as any)._t = setTimeout(() => (this.toastEl.hidden = true), ms);
+  }
+
+  /* ---------- 選択 ---------- */
+
+  private pos(row = this.sel.row, col = this.sel.col): CellPos {
+    return { sheet: this.sheet.name, row, col };
+  }
+
+  select(row: number, col: number) {
+    // Excel の上限（1048576 行・XFD 列）を超えない
+    row = Math.min(1048576, Math.max(1, row));
+    col = Math.min(16384, Math.max(1, col));
+    const m = this.mergeAt(row, col);
+    if (m) {
+      row = m.r1;
+      col = m.c1;
+    }
+    this.ensureSize(row, col);
+    this.sel = { row, col };
+    this.session.setSelection(this.pos());
+    this.scrollIntoView(row, col);
+    this.refreshBar();
+    this.render();
+  }
+
+  private refreshBar() {
+    this.addrBox.textContent = toAddr(this.sel.row, this.sel.col);
+    if (this.edit) return;
+    const cell = this.sheet.get(this.sel.row, this.sel.col);
+    this.bar.value = cellToInput(cell, (v, f) => formatNumber(v, f));
+    const f = cell?.f ? unsupportedIn(cell.f) : [];
+    this.bar.title = f.length ? `未対応の関数：${f.join('、')}` : '';
+  }
+
+  private scrollIntoView(row: number, col: number) {
+    const y = (row - 1) * ROW_H;
+    const x = this.colX[col - 1];
+    const w = this.wrap;
+    const vh = w.clientHeight - HEAD_H;
+    const vw = w.clientWidth - HEAD_W;
+    if (y < w.scrollTop) w.scrollTop = y;
+    else if (y + ROW_H > w.scrollTop + vh) w.scrollTop = y + ROW_H - vh;
+    if (x < w.scrollLeft) w.scrollLeft = x;
+    else if (this.colX[col] > w.scrollLeft + vw) w.scrollLeft = this.colX[col] - vw;
+  }
+
+  private hit(e: MouseEvent): { row: number; col: number } | null {
+    const rect = this.wrap.getBoundingClientRect();
+    const x = e.clientX - rect.left + this.wrap.scrollLeft - HEAD_W;
+    const y = e.clientY - rect.top + this.wrap.scrollTop - HEAD_H;
+    if (x < 0 || y < 0) return null;
+    // 見出しの上（貼り付いているので画面上の位置で判定）
+    if (e.clientX - rect.left < HEAD_W || e.clientY - rect.top < HEAD_H) return null;
+    return { row: Math.floor(y / ROW_H) + 1, col: this.colAt(x) };
+  }
+
+  private onMouseDown(e: MouseEvent) {
+    const p = this.hit(e);
+    if (!p) return;
+    const target = e.target as HTMLElement;
+    if ((e.ctrlKey || e.metaKey) && target.title.includes('Ctrl+クリック')) {
+      const link = target.title.replace(/（Ctrl\+クリックで開く）$/, '');
+      // javascript: などは開かない
+      const url = link.trim();
+      if (/^(https?|mailto):/i.test(url)) window.open(url, '_blank', 'noopener');
+      // file: は手元のファイルを開くので、行き先を見せて確かめてから
+      else if (/^file:/i.test(url)) {
+        if (confirm(`次のファイルを開きます。よろしいですか？\n${url}`)) window.open(url, '_blank', 'noopener');
+      } else this.toast('この形式のリンクは開けません');
+      return;
+    }
+    // 描画のたびにセルの要素を作り直すので dblclick は届かない。クリック回数で判定する
+    if (e.detail === 2 && this.edit?.via === 'cell' && this.edit.pos.row === p.row && this.edit.pos.col === p.col) return;
+    if (this.edit) void this.finishEdit(true);
+    this.select(p.row, p.col);
+    e.preventDefault();
+    this.wrap.focus();
+    if (e.detail === 2) void this.startEdit(undefined, 'cell');
+  }
+
+  /* ---------- 入力 ---------- */
+
+  private onGridKey(e: KeyboardEvent) {
+    if (this.edit) return;
+    const { row, col } = this.sel;
+    const span = this.mergeAt(row, col);
+    const down = span ? span.r2 + 1 : row + 1;
+    const right = span ? span.c2 + 1 : col + 1;
+    switch (e.key) {
+      case 'ArrowUp':
+        this.select(row - 1, col);
+        break;
+      case 'ArrowDown':
+      case 'Enter':
+        this.select(e.shiftKey && e.key === 'Enter' ? row - 1 : down, col);
+        break;
+      case 'ArrowLeft':
+        this.select(row, col - 1);
+        break;
+      case 'ArrowRight':
+        this.select(row, right);
+        break;
+      case 'Tab':
+        this.select(row, e.shiftKey ? col - 1 : right);
+        break;
+      case 'PageDown':
+        this.select(row + Math.floor(this.wrap.clientHeight / ROW_H) - 1, col);
+        break;
+      case 'PageUp':
+        this.select(row - Math.floor(this.wrap.clientHeight / ROW_H) + 1, col);
+        break;
+      case 'Home':
+        this.select(e.ctrlKey ? 1 : row, 1);
+        break;
+      case 'F2':
+        void this.startEdit(undefined, 'cell');
+        break;
+      case 'Delete':
+      case 'Backspace':
+        if (e.key === 'Backspace') {
+          void this.startEdit('', 'cell');
+          break;
+        }
+        void this.quickSet(this.pos(), '');
+        break;
+      default:
+        if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          void this.startEdit(e.key, 'cell');
+          break;
+        }
+        // 日本語入力の開始（keydown では文字が取れない）
+        if (e.key === 'Process' || e.isComposing) {
+          void this.startEdit('', 'cell');
+          return;
+        }
+        return;
+    }
+    e.preventDefault();
+  }
+
+  /** 編集を始める。ロックの確認（約1.5秒）を待たずに入力欄を出し、取れなければ閉じる */
+  async startEdit(initial: string | undefined, via: 'cell' | 'bar') {
+    if (this.edit) return;
+    const pos = this.pos();
+    const holder = this.session.lockedBy(pos);
+    if (holder) {
+      this.toast(`${holder.name} さんが編集中です`);
+      if (via === 'bar') this.bar.blur();
+      this.wrap.focus();
+      return;
+    }
+    const cell = this.sheet.get(pos.row, pos.col);
+    const text = initial ?? cellToInput(cell, (v, f) => formatNumber(v, f));
+    const confirmed = this.session.beginEdit(pos);
+    // beginEdit は最初の await までに自分の「編集中」を記録している
+    const since = this.session.editing?.since ?? 0;
+    this.edit = { pos, confirmed, since, via };
+    this.input.value = text;
+    this.bar.value = text;
+    this.input.classList.add('pending');
+    if (via === 'cell') {
+      this.input.hidden = false;
+      this.render();
+      this.input.focus();
+      const end = this.input.value.length;
+      this.input.setSelectionRange(end, end);
+    }
+    const ok = await confirmed;
+    if (this.edit?.confirmed !== confirmed) return;
+    if (!ok) {
+      const who = this.session.lockedBy(pos);
+      this.closeEditor();
+      this.toast(`${who?.name ?? '他の人'} さんが先に編集を始めたため、入力できません`);
+      return;
+    }
+    this.input.classList.remove('pending');
+  }
+
+  private onEditKey(e: KeyboardEvent, _via: 'cell' | 'bar') {
+    if (!this.edit || e.isComposing) return;
+    // 入力欄は表の中にあるので、表のキー操作（Enter で下へ移動など）へ届かないようにする
+    e.stopPropagation();
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      void this.finishEdit(true, e.shiftKey ? -1 : 1, 0);
+    } else if (e.key === 'Tab') {
+      e.preventDefault();
+      void this.finishEdit(true, 0, e.shiftKey ? -1 : 1);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      this.cancelEdit();
+    }
+  }
+
+  /** 確定する（ロックの確認が済むのを待ってから書く） */
+  async finishEdit(commit: boolean, dRow = 0, dCol = 0) {
+    const ed = this.edit;
+    if (!ed) return;
+    const value = (ed.via === 'bar' ? this.bar : this.input).value;
+    this.closeEditor();
+    if (dRow || dCol) this.select(ed.pos.row + dRow, ed.pos.col + dCol);
+    // 確認を待つ間に次のセルの編集を始めていたら、そちらの「編集中」は消さない
+    const endMine = (cancel = false) => {
+      if (this.session.editing?.since === ed.since) this.session.endEdit(cancel);
+    };
+    if (!commit) {
+      endMine(true);
+      return;
+    }
+    // 確認が済むまでの間に同じセルで Delete・貼り付けをしたら、この確定の後に書く（先の入力で後の操作を上書きしない）
+    const key = cellKey(ed.pos);
+    const done = (async () => {
+      const addr = toAddr(ed.pos.row, ed.pos.col);
+      const lost = (who?: string) => this.toast(`${who ?? '他の人'} さんが先に ${addr} を編集していたため、入力した「${value.slice(0, 30)}」は書き込みませんでした`);
+      const ok = await ed.confirmed;
+      if (!ok) {
+        lost(this.session.lockedBy(ed.pos)?.name);
+        return;
+      }
+      // 確認の後で、先に始めた人が見つかったときも書かない（後から始めた人は、相手の側で引き下がる）
+      const rival = this.session.earlierEditor(ed.pos, ed.since);
+      if (rival) {
+        endMine();
+        lost(rival.name);
+        return;
+      }
+      const before = cellToInput(this.session.workbook.sheet(ed.pos.sheet)?.get(ed.pos.row, ed.pos.col), (v, f) => formatNumber(v, f));
+      if (value === before) {
+        endMine();
+        return;
+      }
+      await this.session.commit(ed.pos, value, ed.since);
+      this.refreshBar();
+    })();
+    this.finishing.set(key, done);
+    try {
+      await done;
+    } finally {
+      if (this.finishing.get(key) === done) this.finishing.delete(key);
+    }
+  }
+
+  cancelEdit() {
+    const ed = this.edit;
+    if (!ed) return;
+    this.closeEditor();
+    if (this.session.editing?.since === ed.since) this.session.endEdit(true);
+    this.refreshBar();
+  }
+
+  private closeEditor() {
+    this.edit = null;
+    this.input.hidden = true;
+    this.input.classList.remove('pending');
+    if (document.activeElement === this.bar || document.activeElement === this.input) this.wrap.focus();
+    this.render();
+  }
+
+  /** ロックの確認を待たずに書く（Delete・貼り付け）。他の人が編集中のセルは飛ばす */
+  private async quickSet(pos: CellPos, value: string): Promise<boolean> {
+    await this.finishing.get(cellKey(pos))?.catch(() => {});
+    const holder = this.session.lockedBy(pos);
+    if (holder) {
+      this.toast(`${holder.name} さんが編集中のため、${toAddr(pos.row, pos.col)} は変更しませんでした`);
+      return false;
+    }
+    await this.session.commit(pos, value);
+    if (pos.row === this.sel.row && pos.col === this.sel.col) this.refreshBar();
+    return true;
+  }
+
+  private async onPaste(e: ClipboardEvent) {
+    if (this.edit) return;
+    const text = e.clipboardData?.getData('text/plain');
+    if (text == null) return;
+    e.preventDefault();
+    const rows = text.replace(/\r\n?/g, '\n').replace(/\n$/, '').split('\n').map((l) => l.split('\t'));
+    let skipped = 0;
+    for (const [i, cols] of rows.entries())
+      for (const [j, v] of cols.entries()) if (!(await this.quickSet(this.pos(this.sel.row + i, this.sel.col + j), v))) skipped++;
+    if (skipped) this.toast(`編集中のセル ${skipped} 個には貼り付けませんでした`);
+  }
+
+  private onCopy(e: ClipboardEvent) {
+    if (this.edit) return;
+    const cell = this.sheet.get(this.sel.row, this.sel.col);
+    const v = cell ? this.session.engine.value(this.sheet, this.sel.row, this.sel.col).value : null;
+    e.clipboardData?.setData('text/plain', displayText(v, cell?.fmt));
+    e.preventDefault();
+  }
+
+  /* ---------- 保存 ---------- */
+
+  async save(force: boolean) {
+    if (this.saving) return;
+    if (this.edit) await this.finishEdit(true);
+    this.saving = true;
+    this.refreshStatus();
+    try {
+      const r = await this.session.save(force);
+      if (r.ok) {
+        this.unsaved = false;
+        this.toast(`保存しました（控え：${r.backup}）`);
+      } else if (r.reason === 'nothing') {
+        this.unsaved = false;
+        this.toast('保存する変更はありません');
+      } else if (r.reason === 'busy') {
+        this.toast(`${r.detail ? r.detail + ' さんが' : '他の人が'}保存中です。少し待ってからもう一度押してください`);
+      } else {
+        this.toast(r.detail ?? '保存できませんでした', 6000);
+      }
+    } catch (e) {
+      this.toast(`保存できませんでした：${(e as Error).message ?? e}`, 6000);
+    } finally {
+      this.saving = false;
+      this.refreshStatus();
+    }
+  }
+}

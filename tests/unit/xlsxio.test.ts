@@ -1,0 +1,144 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import ExcelJS from 'exceljs';
+import { Engine } from '../../src/core/formula';
+import { dateToSerial } from '../../src/core/format';
+import { parseInput } from '../../src/core/model';
+import { applyCells, inspect, refreshResults, readXlsx, writeXlsx, zipEntryNames } from '../../src/core/xlsxio';
+
+const border = { style: 'thin' as const, color: { argb: 'FF000000' } };
+
+/** 罫線・色・結合・数式（共有数式・_xlfn.）・複数シート・日付を含むテスト用のブック */
+async function makeSample(): Promise<Uint8Array> {
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('売上');
+  ws.getColumn(1).width = 18;
+  ws.getCell('A1').value = '品名';
+  ws.getCell('B1').value = '数量';
+  ws.getCell('C1').value = '単価';
+  ws.getCell('D1').value = '金額';
+  ws.getRow(1).eachCell((c) => {
+    c.font = { bold: true };
+    c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFF00' } };
+    c.border = { top: border, left: border, bottom: border, right: border };
+  });
+  const items = [
+    ['りんご', 3, 120],
+    ['みかん', 10, 40],
+    ['ぶどう', 1, 500],
+  ] as const;
+  items.forEach(([n, q, p], i) => {
+    const r = i + 2;
+    ws.getCell(`A${r}`).value = n;
+    ws.getCell(`B${r}`).value = q;
+    ws.getCell(`C${r}`).value = p;
+  });
+  ws.getCell('D2').value = { formula: 'B2*C2', result: 360 };
+  ws.getCell('D3').value = { sharedFormula: 'D2', result: 400 } as any;
+  ws.getCell('D4').value = { sharedFormula: 'D2', result: 500 } as any;
+  ws.getCell('D2').value = { formula: 'B2*C2', result: 360, shareType: 'shared', ref: 'D2:D4' } as any;
+  ws.getCell('D5').value = { formula: 'SUM(D2:D4)', result: 1260 };
+  ws.getCell('D5').numFmt = '#,##0';
+  ws.getCell('A6').value = new Date(Date.UTC(2026, 11, 13));
+  ws.getCell('A6').numFmt = 'yyyy/m/d';
+  ws.getCell('B6').value = { formula: '_xlfn.XLOOKUP("みかん",A2:A4,B2:B4)', result: 10 };
+  ws.getCell('A8').value = '結合';
+  ws.mergeCells('A8:C9');
+  const ws2 = wb.addWorksheet('集計 表');
+  ws2.getCell('A1').value = { formula: "'売上'!D5*2", result: 2520 };
+  ws2.getCell('A2').value = { formula: 'A1&"円"', result: '2520円' };
+  return new Uint8Array((await wb.xlsx.writeBuffer()) as ArrayBuffer);
+}
+
+describe('xlsx の読み書き', () => {
+  it('ファイルの判定', async () => {
+    const bytes = await makeSample();
+    expect(zipEntryNames(bytes)).toContain('xl/workbook.xml');
+    expect(inspect('a.xlsx', bytes)).toEqual({ readOnlyReasons: [] });
+    expect(inspect('a.xlsm', bytes).readOnlyReasons.length).toBe(1);
+    expect(inspect('a.xls', new Uint8Array([0xd0, 0xcf, 0x11, 0xe0])).error).toMatch(/xls/);
+    expect(inspect('a.xlsx', new Uint8Array([0xd0, 0xcf, 0x11, 0xe0])).error).toMatch(/パスワード/);
+    expect(inspect('a.xlsx', new Uint8Array([1, 2, 3])).error).toBeTruthy();
+  });
+
+  it('読み込み：値・数式・日付・共有数式・結合・別シート', async () => {
+    const { wb } = await readXlsx('sample.xlsx', await makeSample());
+    const s = wb.sheet('売上')!;
+    expect(wb.sheets.map((x) => x.name)).toEqual(['売上', '集計 表']);
+    expect(s.get(2, 1)!.v).toBe('りんご');
+    expect(s.get(3, 4)!.f).toBe('B3*C3');
+    expect(s.get(4, 4)!.f).toBe('B4*C4');
+    expect(s.get(5, 4)).toMatchObject({ f: 'SUM(D2:D4)', v: 1260, fmt: '#,##0' });
+    expect(s.get(6, 1)).toMatchObject({ v: dateToSerial(2026, 12, 13), fmt: 'yyyy/m/d' });
+    expect(s.get(6, 2)!.f).toBe('_xlfn.XLOOKUP("みかん",A2:A4,B2:B4)');
+    expect(s.merges).toEqual(['A8:C9']);
+    expect(s.get(9, 2)).toBeUndefined();
+    expect(s.colWidths.get(1)).toBe(18);
+    const eng = new Engine(wb);
+    expect(eng.value(s, 6, 2).value).toBe(10);
+    expect(eng.value(wb.sheet('集計 表')!, 2, 1).value).toBe('2520円');
+  });
+
+  it('編集して書き戻すと、値・数式・書式が残る', async () => {
+    const loaded = await readXlsx('sample.xlsx', await makeSample());
+    const { wb } = loaded;
+    const s = wb.sheet('売上')!;
+    const eng = new Engine(wb);
+    const edits: [number, number, string][] = [
+      [2, 2, '5'], // 数量を変える
+      [3, 4, '=B3*C3+1'], // 共有数式だったセルを書き換える
+      [2, 4, '=B2*C2'], // 共有数式の元のセル
+      [7, 1, '2026/1/5'], // 日付を新しく入れる
+      [7, 2, '=SUBSTITUTE(A2,"りんご","林檎")&"×"&B2'],
+      [7, 3, '=TEXTJOIN("/",TRUE,A2:A4)'], // _xlfn. が要る関数
+      [4, 3, ''], // 消す
+    ];
+    for (const [r, c, raw] of edits) {
+      const p = parseInput(raw, 2026);
+      const old = s.get(r, c);
+      s.set(r, c, p.v === null && !p.f ? (old?.fmt ? { v: null, fmt: old.fmt } : undefined) : { v: p.v, f: p.f, fmt: old?.fmt ?? p.fmt });
+    }
+    eng.invalidate();
+    applyCells(
+      loaded,
+      edits.map(([row, col]) => ({ sheet: '売上', row, col })),
+      (ref) => eng.value(wb.sheet(ref.sheet)!, ref.row, ref.col).value,
+    );
+    refreshResults(loaded, (ref) => eng.value(wb.sheet(ref.sheet)!, ref.row, ref.col).value);
+    const out = await writeXlsx(loaded);
+    mkdirSync('tests/output', { recursive: true });
+    writeFileSync('tests/output/往復テスト.xlsx', out);
+
+    const back = new ExcelJS.Workbook();
+    await back.xlsx.load(out.slice().buffer as ArrayBuffer);
+    const ws = back.getWorksheet('売上')!;
+    expect(ws.getCell('B2').value).toBe(5);
+    expect(ws.getCell('D3').value).toEqual({ formula: 'B3*C3+1', result: 401 });
+    expect(ws.getCell('D2').value).toEqual({ formula: 'B2*C2', result: 600 });
+    expect((ws.getCell('D4').value as any).formula).toBe('B4*C4');
+    // C4 を消したので 1*0。ExcelJS は結果の 0 を省くので undefined になる（Excel は開くと計算し直す）
+    expect((ws.getCell('D4').value as any).result ?? 0).toBe(0);
+    expect(ws.getCell('D5').value).toMatchObject({ formula: 'SUM(D2:D4)', result: 1001 });
+    expect(ws.getCell('D5').numFmt).toBe('#,##0');
+    expect(ws.getCell('A7').numFmt).toBe('yyyy/m/d');
+    expect(ws.getCell('B7').value).toMatchObject({ result: '林檎×5' });
+    expect((ws.getCell('C7').value as any).formula).toBe('_xlfn.TEXTJOIN("/",TRUE,A2:A4)');
+    expect((ws.getCell('C7').value as any).result).toBe('りんご/みかん/ぶどう');
+    expect(ws.getCell('C4').value).toBeNull();
+    // 書式・結合・列幅・別シートが残る
+    expect(ws.getCell('A1').font?.bold).toBe(true);
+    expect((ws.getCell('B1').fill as any).fgColor.argb).toBe('FFFFFF00');
+    expect(ws.getCell('C1').border?.bottom?.style).toBe('thin');
+    expect((ws.model as any).merges).toEqual(['A8:C9']);
+    expect(ws.getColumn(1).width).toBe(18);
+    expect((back.getWorksheet('集計 表')!.getCell('A1').value as any).formula).toBe("'売上'!D5*2");
+    // Excel で開いたときに全部計算し直させる印（ExcelJS は読み戻さないので XML を見る）
+    const zip = await (await import('jszip')).default.loadAsync(out);
+    expect(await zip.file('xl/workbook.xml')!.async('string')).toMatch(/fullCalcOnLoad="1"/);
+
+    // ツールで読み直しても同じ
+    const again = await readXlsx('往復テスト.xlsx', out);
+    expect(again.wb.sheet('売上')!.get(7, 1)).toMatchObject({ v: dateToSerial(2026, 1, 5) });
+    expect(new Engine(again.wb).value(again.wb.sheet('売上')!, 7, 2).value).toBe('林檎×5');
+  });
+});

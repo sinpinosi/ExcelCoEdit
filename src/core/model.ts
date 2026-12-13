@@ -1,0 +1,224 @@
+/**
+ * ブック・シート・セルの持ち方と、入力文字列の解釈。
+ * 編集の記録（ops）には入力した文字列そのものを残し、当てるときにここで解釈する。
+ */
+import { dateToSerial } from './format';
+
+export interface ErrorValue {
+  error: string;
+}
+export type Value = number | string | boolean | ErrorValue | null;
+
+export interface Cell {
+  /** 値。数式のセルでは、ファイルに保存されていた計算結果（未対応の関数のときに表示する） */
+  v: Value;
+  /** 数式（先頭の = は付けない）。_xlfn. などの接頭辞はファイルのまま */
+  f?: string;
+  /** 表示形式（Excel の numFmt） */
+  fmt?: string;
+}
+
+export const isError = (v: unknown): v is ErrorValue =>
+  typeof v === 'object' && v !== null && typeof (v as ErrorValue).error === 'string';
+
+const ROW_SHIFT = 16384; // Excel の最大列数
+
+export class Sheet {
+  cells = new Map<number, Cell>();
+  merges: string[] = [];
+  colWidths = new Map<number, number>();
+  maxRow = 0;
+  maxCol = 0;
+  hidden = false;
+  constructor(public name: string) {}
+
+  static key(row: number, col: number) {
+    return row * ROW_SHIFT + col;
+  }
+  get(row: number, col: number): Cell | undefined {
+    return this.cells.get(Sheet.key(row, col));
+  }
+  set(row: number, col: number, cell: Cell | undefined) {
+    const k = Sheet.key(row, col);
+    if (!cell || (cell.v === null && !cell.f && !cell.fmt)) {
+      this.cells.delete(k);
+      return;
+    }
+    this.cells.set(k, cell);
+    if (row > this.maxRow) this.maxRow = row;
+    if (col > this.maxCol) this.maxCol = col;
+  }
+  *entries(): Generator<[number, number, Cell]> {
+    for (const [k, c] of this.cells) yield [Math.floor(k / ROW_SHIFT), k % ROW_SHIFT, c];
+  }
+}
+
+export class Workbook {
+  sheets: Sheet[] = [];
+  sheet(name: string): Sheet | undefined {
+    const lower = name.toLowerCase();
+    return this.sheets.find((s) => s.name.toLowerCase() === lower);
+  }
+}
+
+/* ---------- 入力の解釈 ---------- */
+
+export interface Parsed {
+  v: Value;
+  f?: string;
+  /** 入力から推定した表示形式（セルに既存の書式が無いときだけ使う） */
+  fmt?: string;
+}
+
+const NUM_RE = /^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)?(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+
+export function parseNumber(s: string): number | null {
+  const t = s.trim();
+  if (!t || !/\d/.test(t) || !NUM_RE.test(t)) return null;
+  const n = Number(t.replace(/,/g, ''));
+  return Number.isFinite(n) ? n : null;
+}
+
+function toHalfWidth(s: string) {
+  return s.replace(/[０-９．，－＋／：％]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+}
+
+function validDate(y: number, m: number, d: number) {
+  if (m < 1 || m > 12 || d < 1) return false;
+  return d <= new Date(Date.UTC(y, m, 0)).getUTCDate();
+}
+
+/** "2026/12/13"・"2026-12-13"・"2026年12月13日"・"12/13"（今年）を日付のシリアル値にする */
+export function parseDate(s: string, thisYear = new Date().getFullYear()): number | null {
+  const t = toHalfWidth(s.trim());
+  let m = /^(\d{4})[/-](\d{1,2})[/-](\d{1,2})$/.exec(t) ?? /^(\d{4})年(\d{1,2})月(\d{1,2})日$/.exec(t);
+  if (m) {
+    const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+    return validDate(y, mo, d) ? dateToSerial(y, mo, d) : null;
+  }
+  m = /^(\d{1,2})\/(\d{1,2})$/.exec(t) ?? /^(\d{1,2})月(\d{1,2})日$/.exec(t);
+  if (m) {
+    const [mo, d] = [Number(m[1]), Number(m[2])];
+    return validDate(thisYear, mo, d) ? dateToSerial(thisYear, mo, d) : null;
+  }
+  return null;
+}
+
+/** "9:30"・"9:30:15" を 1日 = 1 の小数にする */
+export function parseTime(s: string): number | null {
+  const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(toHalfWidth(s.trim()));
+  if (!m) return null;
+  const [h, mi, se] = [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)];
+  if (mi > 59 || se > 59) return null;
+  return (h * 3600 + mi * 60 + se) / 86400;
+}
+
+/** セルに打ち込んだ文字列を、Excel と同じように数式・数値・真偽値・日付・文字列に振り分ける */
+export function parseInput(raw: string, thisYear?: number): Parsed {
+  if (raw === '') return { v: null };
+  if (raw.startsWith('=') && raw.length > 1) return { v: null, f: raw.slice(1) };
+  if (raw.startsWith("'")) return { v: raw.slice(1) };
+  const t = raw.trim();
+  if (/^true$/i.test(t)) return { v: true };
+  if (/^false$/i.test(t)) return { v: false };
+  const half = toHalfWidth(t);
+  const n = parseNumber(half);
+  if (n !== null) return { v: n, fmt: /\d,\d{3}/.test(half) ? '#,##0' : undefined };
+  const pm = /^(.+)%$/.exec(half);
+  if (pm) {
+    const p = parseNumber(pm[1]);
+    if (p !== null) return { v: p / 100, fmt: pm[1].includes('.') ? '0.00%' : '0%' };
+  }
+  const ym = /^[¥￥]\s*(.+)$/.exec(t);
+  if (ym) {
+    const p = parseNumber(toHalfWidth(ym[1]));
+    if (p !== null) return { v: p, fmt: '"¥"#,##0' };
+  }
+  const d = parseDate(t, thisYear);
+  if (d !== null) return { v: d, fmt: /年/.test(t) ? 'yyyy"年"m"月"d"日"' : 'yyyy/m/d' };
+  const tm = parseTime(t);
+  if (tm !== null) return { v: tm, fmt: tm >= 1 ? '[h]:mm' : 'h:mm' };
+  return { v: raw };
+}
+
+/** 数式バー・入力欄に出す文字列（parseInput の逆） */
+export function cellToInput(cell: Cell | undefined, fmtDate?: (serial: number, fmt: string) => string): string {
+  if (!cell) return '';
+  if (cell.f) return '=' + stripXlfn(cell.f);
+  const v = cell.v;
+  if (v === null) return '';
+  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
+  if (isError(v)) return v.error;
+  if (typeof v === 'number') {
+    if (fmtDate && cell.fmt && /[ymd]/i.test(cell.fmt.replace(/"[^"]*"/g, '')) && !/^\[?h/i.test(cell.fmt))
+      return fmtDate(v, 'yyyy/m/d');
+    if (cell.fmt && /%/.test(cell.fmt)) return String(Number((v * 100).toPrecision(15))) + '%';
+    return String(Number(v.toPrecision(15)));
+  }
+  // 数値や日付に見える文字列は ' を付けて文字列のまま残す
+  const p = parseInput(v);
+  return typeof p.v === 'string' && !p.f ? v : "'" + v;
+}
+
+/** ファイルの数式に付く _xlfn. / _xlws. を外す */
+export function stripXlfn(f: string): string {
+  return f.replace(/_xlfn\._xlws\.|_xlfn\.|_xlws\./gi, '');
+}
+
+/** Excel 2010 より後に入った関数は、ファイルに書くとき _xlfn. を付けないと Excel が #NAME? にする */
+const XLFN = [
+  'IFS', 'SWITCH', 'XLOOKUP', 'XMATCH', 'TEXTJOIN', 'CONCAT', 'MAXIFS', 'MINIFS', 'IFNA', 'DAYS',
+  'FILTER', 'UNIQUE', 'SORT', 'SEQUENCE', 'STDEV.S', 'STDEV.P', 'RANK.EQ', 'RANK.AVG', 'ISOWEEKNUM',
+];
+export function addXlfn(f: string): string {
+  const stripped = stripXlfn(f);
+  return mapOutsideStrings(stripped, (part) =>
+    part.replace(/(^|[^A-Za-z0-9_.])([A-Za-z][A-Za-z0-9.]*)\s*\(/g, (m, pre: string, name: string) => {
+      const up = name.toUpperCase();
+      if (!XLFN.includes(up)) return m;
+      const prefix = up === 'FILTER' || up === 'SORT' ? '_xlfn._xlws.' : '_xlfn.';
+      return `${pre}${prefix}${up}(`;
+    }),
+  );
+}
+
+/** 数式の "..." と '...' の外側だけに置換をかける */
+export function mapOutsideStrings(f: string, fn: (part: string) => string): string {
+  let out = '';
+  let buf = '';
+  let i = 0;
+  while (i < f.length) {
+    const ch = f[i];
+    if (ch === '"' || ch === "'") {
+      out += fn(buf);
+      buf = '';
+      let j = i + 1;
+      while (j < f.length) {
+        if (f[j] === ch) {
+          if (f[j + 1] === ch) {
+            j += 2;
+            continue;
+          }
+          break;
+        }
+        j++;
+      }
+      out += f.slice(i, j + 1);
+      i = j + 1;
+      continue;
+    }
+    buf += ch;
+    i++;
+  }
+  return out + fn(buf);
+}
+
+/** 数式で使われている関数名（大文字・重複なし・_xlfn. なし） */
+export function functionNames(f: string): string[] {
+  const names = new Set<string>();
+  mapOutsideStrings(stripXlfn(f), (part) => {
+    for (const m of part.matchAll(/(?:^|[^A-Za-z0-9_.!$])([A-Za-z][A-Za-z0-9.]*)\s*\(/g)) names.add(m[1].toUpperCase());
+    return part;
+  });
+  return [...names];
+}

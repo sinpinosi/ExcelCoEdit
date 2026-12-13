@@ -1,0 +1,27 @@
+{
+  "name": "excel-coedit",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "ファイルサーバ上の Excel をブラウザで共同編集するツール（HTML 1ファイル）",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build && node -e \"require('fs').copyFileSync('dist/index.html','dist/coedit.html')\"",
+    "preview": "vite preview --port 4173 --strictPort",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "exceljs": "^4.4.0",
+    "fast-formula-parser": "^1.0.19"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.0",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2",
+    "vite-plugin-singlefile": "^2.3.4",
+    "vitest": "^5.1.2"
+  }
+}
