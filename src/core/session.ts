@@ -14,6 +14,7 @@ import { Engine } from './formula';
 import type { Dir, FileInfo } from './fs';
 import { toBytes, toText } from './fs';
 import { type Value, Sheet, Workbook, parseInput } from './model';
+import { contentHash } from './merge';
 import { type Loaded, applyCells, readXlsx, refreshResults, writeXlsx } from './xlsxio';
 
 export interface CellPos {
@@ -52,7 +53,19 @@ interface SaveState {
   offsets: Record<string, number>;
   savedBy: string;
   savedAt: number;
+  /** 書き戻した直後の .xlsx の中身の指紋（古い版の記録には無い） */
+  xlsxHash?: string;
+  /** base の .xlsx の中身の指紋（古い版の記録には無い） */
+  baseHash?: string;
 }
+
+/**
+ * 同じ .xlsx かを比べる。両方に指紋があれば中身で、どちらかが古い版の記録で指紋が無ければ更新時刻で比べる
+ * （更新時刻だけだと、ファイルサーバの時刻の粒度の中で書かれた変更や、更新時刻を保ったままの差し替えを見落とす）
+ */
+const same = (hashA: string | undefined, modA: number, hashB: string | undefined, modB: number) =>
+  hashA && hashB ? hashA === hashB : modA === modB;
+const sameXlsx = (s: SaveState, modified: number, hash: string) => same(s.xlsxHash, s.xlsxModified, hash, modified);
 
 export type SaveResult =
   /** backup: 作った控えの名前（自動保存で控えを作らなかったときは空） */
@@ -230,6 +243,8 @@ export class Session {
   private presenceDirty = true;
   /** 手元のブックがどの更新時刻の .xlsx から作られているか（自分や同じ基準の人が保存したら進める） */
   private baseModified = 0;
+  /** 手元のブックの元になった .xlsx の中身の指紋 */
+  private baseHash = '';
   /** 取り消した編集（開始時刻） */
   private abandoned = new Set<number>();
   /** 確認を待っている編集（開始時刻） */
@@ -296,7 +311,8 @@ export class Session {
       }
       if (after === null) {
         // まだ誰も保存していない：今の .xlsx を基準として残す（後で Excel で変更されたら分かるように）
-        const init = JSON.stringify({ xlsxModified: file.lastModified, base: file.lastModified, offsets: {}, savedBy: '', savedAt: 0 } satisfies SaveState);
+        const h = contentHash(file.bytes);
+        const init = JSON.stringify({ xlsxModified: file.lastModified, base: file.lastModified, offsets: {}, savedBy: '', savedAt: 0, xlsxHash: h, baseHash: h } satisfies SaveState);
         await this.work.write('state.json', toBytes(init));
         // 書く直前に他の人が最初の保存をしていたら、それを消してしまったので読み直す
         after = await readRaw();
@@ -313,7 +329,7 @@ export class Session {
         // 書き込み途中
       }
       // 読めない、または .xlsx と記録が合わない（保存の途中かもしれない）ときは少し待って読み直す
-      if ((!state || state.xlsxModified !== file.lastModified) && !last) {
+      if ((!state || !sameXlsx(state, file.lastModified, contentHash(file.bytes))) && !last) {
         await this.sleep(200);
         continue;
       }
@@ -326,10 +342,11 @@ export class Session {
     this.loaded = await readXlsx(this.fileName, file.bytes);
     this.engine = new Engine(this.loaded.wb);
     this.baseModified = file.lastModified;
+    this.baseHash = contentHash(file.bytes);
     this.stateRaw = raw;
     for (const [id, off] of Object.entries(state.offsets ?? {})) if (Number.isInteger(off) && off >= 0) this.readOffsets.set(id, off);
     // 最後に保存した後で Excel などで変更されている。残っている編集を当てて保存すると、その変更とぶつかる
-    if (state.xlsxModified !== file.lastModified) this.externalChange = true;
+    if (!sameXlsx(state, file.lastModified, this.baseHash)) this.externalChange = true;
     await this.writePresence(true);
     await this.pullOps();
     await this.pullPresence();
@@ -632,11 +649,13 @@ export class Session {
     try {
       const s = JSON.parse(raw) as SaveState;
       if (s.savedBy === this.id) return;
-      if (s.base === this.baseModified) {
+      if (same(s.baseHash, s.base, this.baseHash, this.baseModified)) {
         // 同じ .xlsx から作ったブックに同じ編集を当てたもの → 手元と同じ内容なので基準を進める
         this.baseModified = s.xlsxModified;
+        // 古い版の記録で指紋が無いときは、次の保存は更新時刻で比べる
+        this.baseHash = s.xlsxHash ?? '';
         this.externalChange = false;
-      } else if (s.xlsxModified === this.baseModified) {
+      } else if (sameXlsx(s, this.baseModified, this.baseHash)) {
         // 保存の途中に開いて、新しい .xlsx と古い記録を読んだ場合など：記録が手元に追いついた
         this.externalChange = false;
       } else {
@@ -667,7 +686,7 @@ export class Session {
       await this.pullState();
       const cur = await this.dir.read(this.fileName);
       if (!cur) return { ok: false, reason: 'conflict', detail: `${this.fileName} が見つかりません` };
-      if (!force && (this.externalChange || cur.lastModified !== this.baseModified)) {
+      if (!force && (this.externalChange || !same(this.baseHash, this.baseModified, contentHash(cur.bytes), cur.lastModified))) {
         this.externalChange = true;
         return { ok: false, reason: 'conflict', detail: `${this.fileName} がこのツールの外で変更されています` };
       }
@@ -678,9 +697,19 @@ export class Session {
 
       const backup = await this.backupIfDue(cur.bytes, auto && !force);
       const lm = await this.writeBook(this.touched.values());
+      const written = contentHash(this.lastWritten!);
       // 上書き（force）でも、書いた中身は手元のブック＝ baseModified から作ったもの
-      const state: SaveState = { xlsxModified: lm, base: this.baseModified, offsets, savedBy: this.id, savedAt: this.serverNow() };
+      const state: SaveState = {
+        xlsxModified: lm,
+        base: this.baseModified,
+        offsets,
+        savedBy: this.id,
+        savedAt: this.serverNow(),
+        xlsxHash: written,
+        baseHash: this.baseHash,
+      };
       this.baseModified = lm;
+      this.baseHash = written;
       this.externalChange = false;
       this.stateRaw = JSON.stringify(state);
       await this.work.write('state.json', toBytes(this.stateRaw));

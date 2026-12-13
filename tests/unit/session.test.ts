@@ -10,10 +10,11 @@ function world() {
   return { t, root };
 }
 
-async function sampleXlsx(): Promise<Uint8Array> {
+/** a1: Excel で A1 を書き換えた .xlsx を作るとき（中身が違わないと外の変更とみなされない） */
+async function sampleXlsx(a1 = 1): Promise<Uint8Array> {
   const wb = new ExcelJS.Workbook();
   const ws = wb.addWorksheet('S');
-  ws.getCell('A1').value = 1;
+  ws.getCell('A1').value = a1;
   ws.getCell('A2').value = 2;
   ws.getCell('B1').value = { formula: 'A1+A2', result: 3 };
   ws.getCell('C1').value = '見出し';
@@ -217,7 +218,7 @@ describe('共同編集のセッション', () => {
     const { t, root, sessions: [a] } = await setup(['a']);
     await a.commit(P(1, 1), '9');
     t.now += 1000;
-    await root.write('売上.xlsx', await sampleXlsx());
+    await root.write('売上.xlsx', await sampleXlsx(50));
     const r = await a.save();
     expect(r).toMatchObject({ ok: false, reason: 'conflict' });
     expect(a.externalChange).toBe(true);
@@ -228,7 +229,7 @@ describe('共同編集のセッション', () => {
     const { t, root, sessions: [a] } = await setup(['a']);
     await a.commit(P(1, 1), '9');
     t.now += 1000;
-    await root.write('売上.xlsx', await sampleXlsx()); // Excel で直接保存された
+    await root.write('売上.xlsx', await sampleXlsx(50)); // Excel で直接保存された
     const c = new Session({ dir: root, fileName: '売上.xlsx', id: 'c', name: 'C', now: () => t.now, sleep: async () => {} });
     await c.open();
     expect(c.externalChange).toBe(true);
@@ -239,6 +240,79 @@ describe('共同編集のセッション', () => {
     expect(c.externalChange).toBe(true);
     await c.commit(P(2, 1), '4');
     expect(await c.save()).toMatchObject({ ok: false, reason: 'conflict' });
+  });
+
+  it('Excel での変更が同じ更新時刻でも、中身で気づいて書き戻さない（後から開いた人も気づく）', async () => {
+    const { root, sessions: [a] } = await setup(['a']);
+    await a.commit(P(1, 1), '9');
+    // ファイルサーバの時刻の粒度の中で、Excel が別の中身を保存した（更新時刻は変わらない）
+    const old = root.files.get('売上.xlsx')!;
+    const wb = new ExcelJS.Workbook();
+    wb.addWorksheet('S').getCell('A1').value = 100;
+    const changed = new Uint8Array((await wb.xlsx.writeBuffer()) as ArrayBuffer);
+    root.files.set('売上.xlsx', { bytes: changed, lastModified: old.lastModified });
+    expect(await a.save()).toMatchObject({ ok: false, reason: 'conflict' });
+    expect(a.externalChange).toBe(true);
+    const c = new Session({ dir: root, fileName: '売上.xlsx', id: 'c', name: 'C', now: () => old.lastModified, sleep: async () => {} });
+    await c.open();
+    expect(c.externalChange).toBe(true);
+  });
+
+  it('更新時刻だけ変わって中身が同じなら、外の変更とみなさない', async () => {
+    const { t, root, sessions: [a] } = await setup(['a']);
+    await a.commit(P(1, 1), '9');
+    t.now += 1000;
+    const f = root.files.get('売上.xlsx')!;
+    await root.write('売上.xlsx', f.bytes); // コピーし直しなどで更新時刻だけ進んだ
+    expect((await a.save()).ok).toBe(true);
+  });
+
+  it('指紋の無い古い記録（state.json）でも開いて保存でき、保存後は指紋が残る', async () => {
+    const { t, root } = await setup([]);
+    const lm = root.files.get('売上.xlsx')!.lastModified;
+    const work = await root.getDir('売上.xlsx.coedit');
+    await work.write('state.json', toBytes(JSON.stringify({ xlsxModified: lm, base: lm, offsets: {}, savedBy: '', savedAt: 0 })));
+    const a = new Session({ dir: root, fileName: '売上.xlsx', id: 'a', name: 'A', now: () => t.now, sleep: async () => {} });
+    await a.open();
+    expect(a.externalChange).toBe(false);
+    await a.commit(P(1, 1), '9');
+    t.now += 1000;
+    expect((await a.save()).ok).toBe(true);
+    const st = JSON.parse(new TextDecoder().decode((await work.read('state.json'))!.bytes));
+    expect(st.xlsxHash).toMatch(/^\d+:[0-9a-f]{16}$/);
+    expect(st.baseHash).toMatch(/^\d+:[0-9a-f]{16}$/);
+  });
+
+  it('他の人の保存を取り込んだ後、同じ更新時刻のまま Excel で差し替えられたら書き戻さない', async () => {
+    const { root, sessions: [a, b] } = await setup(['a', 'b']);
+    await a.commit(P(1, 1), '5');
+    expect((await a.save()).ok).toBe(true);
+    await b.tick();
+    expect(b.externalChange).toBe(false);
+    const old = root.files.get('売上.xlsx')!;
+    const wb = new ExcelJS.Workbook();
+    wb.addWorksheet('S').getCell('A1').value = 100;
+    root.files.set('売上.xlsx', { bytes: new Uint8Array((await wb.xlsx.writeBuffer()) as ArrayBuffer), lastModified: old.lastModified });
+    await b.commit(P(2, 1), '6');
+    expect(await b.save()).toMatchObject({ ok: false, reason: 'conflict' });
+  });
+
+  it('古い版の人が指紋の無い記録で保存しても、それを取り込んで続けて保存できる', async () => {
+    const { t, root, sessions: [b] } = await setup(['b']);
+    const work = await root.getDir('売上.xlsx.coedit');
+    const base = root.files.get('売上.xlsx')!.lastModified;
+    // 古い版の人が、同じ元のブックに編集を当てて保存した
+    t.now += 1000;
+    const wb = new ExcelJS.Workbook();
+    wb.addWorksheet('S').getCell('A1').value = 7;
+    await root.write('売上.xlsx', new Uint8Array((await wb.xlsx.writeBuffer()) as ArrayBuffer));
+    const lm = root.files.get('売上.xlsx')!.lastModified;
+    await work.write('state.json', toBytes(JSON.stringify({ xlsxModified: lm, base, offsets: {}, savedBy: 'old', savedAt: lm })));
+    await b.tick();
+    expect(b.externalChange).toBe(false);
+    await b.commit(P(2, 1), '6');
+    t.now += 1000;
+    expect((await b.save()).ok).toBe(true);
   });
 
   it('同じ元から作った人の保存は取り込み、続けて保存できる', async () => {
@@ -474,7 +548,7 @@ describe('自動保存', () => {
     const { t, root, sessions: [a] } = await setup(['a']);
     await a.commit(P(1, 1), '5');
     t.now += 1_000;
-    await root.write('売上.xlsx', await sampleXlsx()); // Excel で直接保存された
+    await root.write('売上.xlsx', await sampleXlsx(50)); // Excel で直接保存された
     t.now += 60_000;
     // 最初の1回で外の変更に気づき、その後は利用者が上書きを選ぶまで試さない
     expect(await a.autoSave()).toMatchObject({ ok: false, reason: 'conflict' });
