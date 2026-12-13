@@ -39,8 +39,7 @@ const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&l
 
 export function renderCheck(root: HTMLElement) {
   root.innerHTML = `
-    <h2>対応状況チェック</h2>
-    <p>.xlsx を選ぶと、使われている関数がこのツールで計算できるかを一覧にします（ファイルは書き換えません）。</p>
+    <p>.xlsx を選ぶと、使っている関数に対応しているかを表示します（ファイルは変わりません）。</p>
     <input type="file" accept=".xlsx,.xlsm" data-test="check-file" />
     <div class="check-result" data-test="check-result"></div>`;
   const input = root.querySelector('input')!;

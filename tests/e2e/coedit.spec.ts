@@ -76,8 +76,8 @@ test.beforeEach(async ({ baseURL }) => {
   const ctx = await browser.newContext({ baseURL, viewport: { width: 1100, height: 650 }, locale: 'ja-JP' });
   a = await ctx.newPage();
   b = await ctx.newPage();
-  await a.goto('/');
-  await b.goto('/');
+  await a.goto('/coedit.html');
+  await b.goto('/coedit.html');
   folder = 'share-' + Math.random().toString(36).slice(2, 8);
   await setupFolder(a, folder, await makeXlsx());
   await join(a, folder, 'Aさん');

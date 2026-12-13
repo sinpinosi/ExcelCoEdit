@@ -5,8 +5,7 @@
   "type": "module",
   "description": "ファイルサーバ上の Excel をブラウザで共同編集するツール（HTML 1ファイル）",
   "scripts": {
-    "dev": "vite",
-    "build": "vite build && node -e \"require('fs').copyFileSync('dist/index.html','dist/coedit.html')\"",
+    "build": "vite build",
     "preview": "vite preview --port 4173 --strictPort",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

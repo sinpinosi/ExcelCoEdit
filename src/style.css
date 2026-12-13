@@ -48,38 +48,230 @@ button:disabled {
 }
 
 /* ---------- 開始画面 ---------- */
+/* 生成りの地・墨色の文字・細い線。色は抑え、角は丸めず、影は付けない */
+.start-page {
+  --kinari: #f4f2ed;
+  --sumi: #3c3a36;
+  --sumi-hover: #57534d;
+  --usuzumi: #8a857c;
+  --hairline: #dcd8cf;
+  --field: #c9c4b9;
+  --wash: #ebe8e1;
+  min-height: 100%;
+  padding: 72px 24px;
+  background: var(--kinari);
+  color: var(--sumi);
+}
 .start {
-  max-width: 720px;
-  margin: 32px auto;
-  padding: 0 16px;
-  line-height: 1.7;
+  max-width: 520px;
+  margin: 0 auto;
+  font-family: 'Hiragino Sans', 'Yu Gothic UI', 'Meiryo', system-ui, sans-serif;
+  font-size: 14px;
+  line-height: 1.8;
+  letter-spacing: 0.04em;
+  font-feature-settings: 'palt';
+}
+.start-head {
+  margin-bottom: 40px;
 }
 .start h1 {
+  margin: 0;
   font-size: 22px;
+  font-weight: 500;
+  letter-spacing: 0.12em;
+}
+.start .lead {
+  margin: 8px 0 0;
+  color: var(--usuzumi);
+  font-size: 13px;
+}
+.start .ico {
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+.start .step {
+  display: flex;
+  gap: 20px;
+  padding: 28px 0;
+  border-top: 1px solid var(--hairline);
+}
+.start .step:last-of-type {
+  border-bottom: 1px solid var(--hairline);
+}
+.start .step-no {
+  flex: none;
+  width: 24px;
+  padding-top: 1px;
+  color: var(--usuzumi);
+  font-size: 12px;
+  letter-spacing: 0.1em;
+  font-variant-numeric: tabular-nums;
+}
+.start .step-body {
+  flex: 1;
+  min-width: 0;
+}
+.start .step-title {
+  display: block;
+  font-size: 15px;
+  font-weight: 500;
+}
+.start .hint {
+  margin: 2px 0 14px;
+  color: var(--usuzumi);
+  font-size: 12.5px;
 }
 .start input.name {
   font: inherit;
-  padding: 4px 8px;
-  width: 240px;
+  width: 100%;
+  max-width: 260px;
+  padding: 9px 12px;
+  border: 1px solid var(--field);
+  border-radius: 0;
+  background: #fff;
+  color: var(--sumi);
+  outline: none;
+  transition: border-color 0.2s;
+}
+.start input.name::placeholder {
+  color: #b5b0a6;
+}
+.start input.name:focus {
+  border-color: var(--sumi);
 }
 .start input.need {
-  outline: 2px solid #b00020;
+  border-color: #9b3a2e;
 }
 .start .buttons {
-  margin: 12px 0;
   display: flex;
-  gap: 8px;
   flex-wrap: wrap;
+  gap: 10px;
 }
-.start .files ul {
+.start .buttons button[hidden] {
+  display: none;
+}
+.start .buttons button {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 20px;
+  border: 1px solid var(--field);
+  border-radius: 0;
+  background: transparent;
+  color: var(--sumi);
+  letter-spacing: 0.08em;
+  transition: background 0.2s, border-color 0.2s;
+}
+.start .buttons button:hover:not(:disabled) {
+  background: var(--wash);
+}
+.start .buttons button.primary {
+  border-color: var(--sumi);
+  background: var(--sumi);
+  color: #fff;
+}
+.start .buttons button.primary:hover:not(:disabled) {
+  border-color: var(--sumi-hover);
+  background: var(--sumi-hover);
+}
+.start .files:not(:empty) {
+  margin-top: 24px;
+}
+.start .folder-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 8px;
+  color: var(--usuzumi);
+  font-size: 12.5px;
+}
+.start .folder-name .count {
+  margin-left: auto;
+}
+.start .file-list {
   list-style: none;
+  margin: 0;
   padding: 0;
+  border-top: 1px solid var(--sumi);
 }
-.start .files li {
-  margin: 4px 0;
+.start .file-list li {
+  border-bottom: 1px solid var(--hairline);
+}
+.start .file-btn {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 14px 4px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--sumi);
+  text-align: left;
+  letter-spacing: inherit;
+  transition: background 0.2s;
+}
+.start .file-btn:hover:not(:disabled) {
+  background: var(--wash);
+}
+.start .file-btn .ico.sheet {
+  color: var(--usuzumi);
+}
+.start .file-btn .fname {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.start .file-btn .go {
+  padding-right: 8px;
+  color: var(--usuzumi);
+  font-size: 12px;
+  opacity: 0;
+  transition: opacity 0.2s;
+}
+.start .file-btn .go::after {
+  content: '  →';
+  white-space: pre;
+}
+.start .file-btn:hover .go,
+.start .file-btn:focus-visible .go {
+  opacity: 1;
+}
+.start .empty {
+  margin: 0;
+  padding: 20px;
+  border: 1px solid var(--hairline);
+  color: var(--usuzumi);
+  text-align: center;
+}
+.start .error {
+  color: #9b3a2e;
+}
+.start .box {
+  margin: 0 0 16px;
+  padding: 12px 16px;
+  border-left: 2px solid #9b3a2e;
+  background: #f3e9e5;
+}
+.start .note {
+  margin: 28px 0 0;
+  color: var(--usuzumi);
+  font-size: 12.5px;
+}
+.start .note b {
+  color: var(--sumi);
+  font-weight: 500;
 }
 .start details {
   margin-top: 20px;
+  font-size: 12.5px;
+}
+.start details summary {
+  color: var(--usuzumi);
+  cursor: pointer;
 }
 .check-table {
   border-collapse: collapse;

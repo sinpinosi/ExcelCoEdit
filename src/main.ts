@@ -34,32 +34,59 @@ async function listXlsx(h: FileSystemDirectoryHandle): Promise<string[]> {
   return names.sort((a, b) => a.localeCompare(b, 'ja'));
 }
 
+// 細い線のアイコン（色は currentColor）
+const ICON_FOLDER =
+  '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M3.5 6.5h5.5l2 2h9.5v10h-17z"/></svg>';
+const ICON_SHEET =
+  '<svg class="ico sheet" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="4.5" y="3.5" width="15" height="17"/><path d="M4.5 9h15M4.5 14.5h15M10 3.5v17"/></svg>';
+
 function showStart(message = '') {
   const supported = 'showDirectoryPicker' in window;
   app.innerHTML = `
-    <div class="start">
-      <h1>Excel 共同編集</h1>
-      ${message ? `<p class="error">${esc(message)}</p>` : ''}
-      ${supported ? '' : '<p class="error">このブラウザではフォルダを開けません。パソコン版の Chrome か Edge で開いてください。</p>'}
-      <label>あなたの名前（他の人の画面に表示されます）<br><input class="name" data-test="name" maxlength="20" value="${esc(loadName())}" /></label>
-      <div class="buttons">
-        <button class="pick" data-test="pick-folder" ${supported ? '' : 'disabled'}>フォルダを選ぶ</button>
-        <button class="reuse" data-test="reuse-folder" hidden></button>
+    <div class="start-page">
+      <div class="start">
+        <header class="start-head">
+          <h1>Excel 共同編集</h1>
+          <p class="lead">共有フォルダの .xlsx を、みんなで同時に編集できます。</p>
+        </header>
+        ${message ? `<p class="error box">${esc(message)}</p>` : ''}
+        ${supported ? '' : '<p class="error box">このブラウザではフォルダを開けません。パソコン版の Chrome か Edge で開いてください。</p>'}
+        <section class="step">
+          <div class="step-no">01</div>
+          <div class="step-body">
+            <label class="step-title" for="coedit-name">あなたの名前</label>
+            <p class="hint">ほかの人の画面に、あなたが選んでいるセルと一緒に表示されます</p>
+            <input id="coedit-name" class="name" data-test="name" maxlength="20" placeholder="例：山田" value="${esc(loadName())}" />
+          </div>
+        </section>
+        <section class="step">
+          <div class="step-no">02</div>
+          <div class="step-body">
+            <div class="step-title">ファイルを開く</div>
+            <p class="hint">.xlsx が入っているフォルダを選ぶと、ファイルの一覧が出ます</p>
+            <div class="buttons">
+              <button class="reuse primary" data-test="reuse-folder" hidden></button>
+              <button class="pick primary" data-test="pick-folder" ${supported ? '' : 'disabled'}>${ICON_FOLDER}フォルダを選ぶ</button>
+            </div>
+            <div class="files" data-test="files"></div>
+          </div>
+        </section>
+        <p class="note"><b>保存は自動です。</b><br>編集中のファイルを Excel で開いて保存しないでください（変更がぶつかります）。</p>
+        <details class="check-box"><summary>このツールで計算できるか調べる</summary><div class="check"></div></details>
       </div>
-      <div class="files" data-test="files"></div>
-      <details class="check-box"><summary>対応状況チェック（使われている関数を調べる）</summary><div class="check"></div></details>
-      <details class="rules"><summary>使うときの決まり</summary>
-        <ul>
-          <li>編集はこのツールからだけ行ってください。Excel で直接開いて保存すると、このツールの変更とぶつかります。</li>
-          <li>入力した内容はすぐ他の人に届きますが、.xlsx に書き込まれるのは「保存」を押したときと、自動保存のとき（手が止まって1分後。編集が続いていても5分ごと）です。</li>
-          <li>保存の前の .xlsx は、同じフォルダの「（ファイル名）.coedit/backup」に控えとして残ります（最大20個。「保存」を押したときは毎回、自動保存では30分に1個）。</li>
-        </ul>
-      </details>
     </div>`;
   renderCheck(app.querySelector<HTMLElement>('.check')!);
   const nameInput = app.querySelector<HTMLInputElement>('.name')!;
   const files = app.querySelector<HTMLElement>('.files')!;
   const reuse = app.querySelector<HTMLButtonElement>('.reuse')!;
+  const pick = app.querySelector<HTMLButtonElement>('.pick')!;
+  nameInput.addEventListener('input', () => nameInput.classList.remove('need'));
+
+  // 一覧を出したあとは「別のフォルダを選ぶ」だけを控えめに残す
+  const setPickSecondary = () => {
+    pick.classList.remove('primary');
+    pick.innerHTML = `${ICON_FOLDER}別のフォルダを選ぶ`;
+  };
 
   const getName = () => {
     const n = nameInput.value.trim();
@@ -74,12 +101,18 @@ function showStart(message = '') {
 
   const showFiles = async (h: FileSystemDirectoryHandle) => {
     const names = await listXlsx(h);
+    reuse.hidden = true;
+    setPickSecondary();
+    const head = `<div class="folder-name">${ICON_FOLDER}${esc(h.name)}<span class="count">${names.length} 件</span></div>`;
     if (!names.length) {
-      files.innerHTML = `<p>「${esc(h.name)}」に .xlsx がありません。</p>`;
+      files.innerHTML = `${head}<p class="empty">このフォルダに .xlsx がありません。</p>`;
       return;
     }
-    files.innerHTML = `<p>「${esc(h.name)}」の中のファイル：</p><ul>${names
-      .map((n) => `<li><button class="file-btn" data-file="${esc(n)}" data-test="file">${esc(n)}</button></li>`)
+    files.innerHTML = `${head}<ul class="file-list">${names
+      .map(
+        (n) =>
+          `<li><button class="file-btn" data-file="${esc(n)}" data-test="file">${ICON_SHEET}<span class="fname">${esc(n)}</span><span class="go">開く</span></button></li>`,
+      )
       .join('')}</ul>`;
     for (const b of files.querySelectorAll<HTMLButtonElement>('.file-btn')) {
       b.addEventListener('click', () => {
@@ -89,17 +122,17 @@ function showStart(message = '') {
     }
   };
 
-  app.querySelector('.pick')!.addEventListener('click', async () => {
+  pick.addEventListener('click', async () => {
     try {
       const h = (await (window as any).showDirectoryPicker({ mode: 'readwrite', id: 'coedit' })) as FileSystemDirectoryHandle;
       if (!(await ensurePermission(h, true))) {
-        files.innerHTML = '<p class="error">フォルダへの書き込みが許可されませんでした。</p>';
+        files.innerHTML = '<p class="error box">フォルダへの書き込みが許可されませんでした。</p>';
         return;
       }
       await saveFolder(h);
       await showFiles(h);
     } catch (e) {
-      if ((e as DOMException).name !== 'AbortError') files.innerHTML = `<p class="error">${esc(String((e as Error).message ?? e))}</p>`;
+      if ((e as DOMException).name !== 'AbortError') files.innerHTML = `<p class="error box">${esc(String((e as Error).message ?? e))}</p>`;
     }
   });
 
@@ -107,16 +140,17 @@ function showStart(message = '') {
   void loadFolder().then((h) => {
     if (!h) return;
     reuse.hidden = false;
-    reuse.textContent = `前回のフォルダ「${h.name}」を開く`;
+    reuse.innerHTML = `${ICON_FOLDER}前回の「${esc(h.name)}」を開く`;
+    setPickSecondary();
     reuse.addEventListener('click', async () => {
       try {
         if (!(await ensurePermission(h, true))) {
-          files.innerHTML = '<p class="error">フォルダへの書き込みが許可されませんでした。「フォルダを選ぶ」から選び直してください。</p>';
+          files.innerHTML = '<p class="error box">フォルダへの書き込みが許可されませんでした。「別のフォルダを選ぶ」から選び直してください。</p>';
           return;
         }
         await showFiles(h);
       } catch (e) {
-        files.innerHTML = `<p class="error">前回のフォルダを開けませんでした（${esc(String((e as Error).message ?? e))}）。「フォルダを選ぶ」から選び直してください。</p>`;
+        files.innerHTML = `<p class="error box">前回のフォルダを開けませんでした（${esc(String((e as Error).message ?? e))}）。「別のフォルダを選ぶ」から選び直してください。</p>`;
       }
     });
   });
