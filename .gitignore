@@ -5,3 +5,4 @@ test-results/
 playwright-report/
 tests/e2e/.tmp/
 tests/output/
+trial/
