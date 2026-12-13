@@ -202,3 +202,52 @@ for (const mode of ['save', 'realtime'] as const) {
     await expect(cell(page, 'C9')).toHaveText('');
   });
 }
+
+/* ---------- 元に戻す・やり直す（2方式とも） ---------- */
+
+for (const mode of ['save', 'realtime'] as const) {
+  test(`[${mode}] Ctrl+Z で入力・Delete・貼り付けを1操作ずつ戻し、Ctrl+Y でやり直す`, async ({ page }) => {
+    await open(page, mode);
+    await cell(page, 'C2').click();
+    await page.keyboard.type('10');
+    await page.keyboard.press('Enter');
+    await expect(cell(page, 'D2')).toHaveText('1200');
+    // 範囲の Delete
+    await cell(page, 'B2').click();
+    await cell(page, 'C3').click({ modifiers: ['Shift'] });
+    await page.keyboard.press('Delete');
+    await expect(cell(page, 'B3')).toHaveText('');
+    // 貼り付け
+    await cell(page, 'A6').click();
+    await pasteText(page, 'x\ty\r\n');
+    await expect(cell(page, 'B6')).toHaveText('y');
+
+    await page.keyboard.press('Control+z');
+    await expect(cell(page, 'A6')).toHaveText('');
+    await expect(cell(page, 'B6')).toHaveText('');
+    await page.keyboard.press('Control+z');
+    // Delete を戻すと、消した範囲が選ばれて値が戻る
+    await expect(cell(page, 'B2')).toHaveText('120');
+    await expect(cell(page, 'C3')).toHaveText('5');
+    await expect(page.locator('.rh.on')).toHaveText(['2', '3']);
+    await expect(cell(page, 'C2')).toHaveText('10');
+    await page.keyboard.press('Control+z');
+    await expect(cell(page, 'C2')).toHaveText('3');
+    await expect(cell(page, 'D2')).toHaveText('360');
+    await page.keyboard.press('Control+z');
+    await expect(page.locator('[data-test=toast]')).toHaveText('元に戻す操作はありません');
+
+    await page.keyboard.press('Control+y');
+    await expect(cell(page, 'C2')).toHaveText('10');
+    await page.keyboard.press('Control+Shift+z');
+    await expect(cell(page, 'B2')).toHaveText('');
+    // 新しい操作をすると、やり直しの記録は消える
+    await cell(page, 'E1').click();
+    await page.keyboard.type('memo');
+    await page.keyboard.press('Enter');
+    await expect(cell(page, 'E1')).toHaveText('memo');
+    await page.keyboard.press('Control+y');
+    await expect(page.locator('[data-test=toast]')).toHaveText('やり直す操作はありません');
+    await expect(cell(page, 'A6')).toHaveText('');
+  });
+}

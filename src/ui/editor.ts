@@ -19,6 +19,14 @@ const MAX_ROW = 1048576;
 const MAX_COL = 16384;
 /** 1つの値を範囲に貼るとき、これより多いセルには貼らない（列全体などを選んだまま貼ったとき） */
 const FILL_LIMIT = 10000;
+/** 元に戻せる操作の数 */
+const UNDO_LIMIT = 100;
+/** 1つのセルの変更（元に戻す・やり直すの記録）。before・after は書き戻せる入力の形 */
+interface Change {
+  pos: CellPos;
+  before: string;
+  after: string;
+}
 
 /** 表に置く要素1つ分（セル・見出し・選択枠）。key が同じなら同じ要素を使い回す */
 interface GridItem {
@@ -83,6 +91,14 @@ export class Editor {
   private edit: { pos: CellPos; confirmed: Promise<boolean>; since: number; via: 'cell' | 'bar' } | null = null;
   /** 確認を待って書き込む途中の確定（セルごと） */
   private finishing = new Map<string, Promise<void>>();
+  private undoStack: Change[][] = [];
+  private redoStack: Change[][] = [];
+  /** 書いている途中の Delete・貼り付け（元に戻す前に、記録が済むのを待つ） */
+  private writes = new Set<Promise<unknown>>();
+  /** 元に戻す・やり直すを1つずつ順に行う（続けて押しても順番が入れ替わらない） */
+  private undoChain: Promise<void> = Promise.resolve();
+  /** 新しい操作を記録するたびに増やす（元に戻している途中に新しい操作が入ったかを見る） */
+  private recordGen = 0;
   /** 確定したが、まだ書いていない入力（realtime で他の人と重なっていないかの確認を待つ間、先に表に出す） */
   private optimistic = new Map<string, { value: string; n: number }>();
   private unsaved = false;
@@ -855,6 +871,16 @@ export class Editor {
         if (!ctrl || e.altKey) return this.typeKey(e);
         this.selectBlock({ row: 1, col: 1 }, { row: MAX_ROW, col: MAX_COL });
         break;
+      case 'z':
+      case 'Z':
+        if (!ctrl || e.altKey) return this.typeKey(e);
+        this.undo(shift);
+        break;
+      case 'y':
+      case 'Y':
+        if (!ctrl || e.altKey) return this.typeKey(e);
+        this.undo(true);
+        break;
       case 'F2':
         void this.startEdit(undefined, 'cell');
         break;
@@ -981,7 +1007,9 @@ export class Editor {
         endMine();
         return;
       }
+      const was = this.snap(ed.pos);
       await this.session.commit(ed.pos, value, ed.since);
+      this.record([{ pos: ed.pos, before: was, after: this.snap(ed.pos) }]);
       this.refreshBar();
     })();
     this.finishing.set(key, done);
@@ -1016,24 +1044,117 @@ export class Editor {
 
   /** ロックの確認を待たずに書く（Delete・貼り付け）。他の人が編集中のセルは飛ばす */
   private async quickSet(pos: CellPos, value: string): Promise<boolean> {
+    await this.undoChain; // 元に戻している途中なら、終わってから書く（記録の前後がずれないように）
     await this.finishing.get(cellKey(pos))?.catch(() => {});
     const holder = this.session.lockedBy(pos);
     if (holder) {
       this.toast(`${holder.name} さんが編集中のため、${toAddr(pos.row, pos.col)} は変更しませんでした`);
       return false;
     }
-    await this.session.commit(pos, value);
+    const was = this.snap(pos);
+    await this.track(async () => {
+      await this.session.commit(pos, value);
+      this.record([{ pos, before: was, after: this.snap(pos) }]);
+    });
     if (pos.row === this.sel.row && pos.col === this.sel.col) this.refreshBar();
     return true;
   }
 
   /** まとめて書く（範囲の Delete・貼り付け）。他の人が編集中のセルは飛ばし、飛ばした数を返す */
   private async quickSetMany(items: { pos: CellPos; input: string }[]): Promise<number> {
+    await this.undoChain;
     await Promise.all(items.map((it) => this.finishing.get(cellKey(it.pos))?.catch(() => {})));
     const ok = items.filter((it) => !this.session.lockedBy(it.pos));
-    if (ok.length) await this.session.commitMany(ok);
+    if (ok.length) {
+      const was = ok.map((it) => this.snap(it.pos));
+      await this.track(async () => {
+        await this.session.commitMany(ok);
+        this.record(ok.map((it, i) => ({ pos: it.pos, before: was[i], after: this.snap(it.pos) })));
+      });
+    }
     this.refreshBar();
     return items.length - ok.length;
+  }
+
+  /* ---------- 元に戻す・やり直す（自分の操作だけ） ---------- */
+
+  /** セルの今の中身を、書き戻せる入力の形で取る（表示形式はセルに残るので、日付も数のままでよい） */
+  private snap(pos: CellPos): string {
+    return cellToInput(this.session.workbook.sheet(pos.sheet)?.get(pos.row, pos.col));
+  }
+
+  /** 自分の1回の操作を記録する。新しい操作をしたら、やり直しの記録は捨てる */
+  private record(changes: Change[]) {
+    const c = changes.filter((x) => x.before !== x.after);
+    if (!c.length) return;
+    this.recordGen++;
+    this.undoStack.push(c);
+    if (this.undoStack.length > UNDO_LIMIT) this.undoStack.shift();
+    this.redoStack = [];
+  }
+
+  /** 書いて記録するまでを、元に戻すが待てるように登録する */
+  private async track(fn: () => Promise<void>) {
+    const p = fn();
+    this.writes.add(p);
+    try {
+      return await p;
+    } finally {
+      this.writes.delete(p);
+    }
+  }
+
+  private undo(redo: boolean) {
+    if (this.edit) return;
+    this.undoChain = this.undoChain.then(() => this.undoNow(redo)).catch(() => {});
+  }
+
+  /** Ctrl+Z・Ctrl+Y。自分の後に他の人が書き換えたセルと、他の人が編集中のセルは戻さない */
+  private async undoNow(redo: boolean) {
+    // 確定の確認を待っている入力や書いている途中の操作があれば、それが記録されてから戻す（Enter 直後の Ctrl+Z でその入力を戻す）
+    await Promise.all([...this.finishing.values(), ...this.writes].map((d) => d.catch(() => {})));
+    const from = redo ? this.redoStack : this.undoStack;
+    const to = redo ? this.undoStack : this.redoStack;
+    const c = from.pop();
+    if (!c) {
+      this.toast(redo ? 'やり直す操作はありません' : '元に戻す操作はありません', 2000);
+      return;
+    }
+    const done: Change[] = [];
+    let changed = 0;
+    let locked = 0;
+    for (const x of c) {
+      if (this.snap(x.pos) !== (redo ? x.before : x.after)) changed++;
+      else if (this.session.lockedBy(x.pos)) locked++;
+      else done.push(x);
+    }
+    if (done.length) {
+      const gen = this.recordGen;
+      try {
+        await this.session.commitMany(done.map((x) => ({ pos: x.pos, input: redo ? x.after : x.before })));
+      } catch (e) {
+        from.push(c);
+        this.toast(`${redo ? 'やり直せ' : '元に戻せ'}ませんでした: ${e instanceof Error ? e.message : String(e)}`, 5000);
+        return;
+      }
+      // 戻している間に新しい操作をしていたら、やり直しの記録は残さない
+      if (redo || gen === this.recordGen) to.push(done);
+      // 戻したセルを選んで見せる（今のシートの分だけ。入力を始めていたら選択は動かさない）
+      const here = done.filter((x) => x.pos.sheet === this.sheet.name);
+      if (here.length && !this.edit) {
+        const r1 = Math.min(...here.map((x) => x.pos.row));
+        const c1 = Math.min(...here.map((x) => x.pos.col));
+        this.select(r1, c1);
+        if (here.length > 1) this.extendTo(Math.max(...here.map((x) => x.pos.row)), Math.max(...here.map((x) => x.pos.col)), false);
+      }
+    }
+    if (!this.edit) this.refreshBar();
+    this.render();
+    const msg: string[] = [];
+    if (changed) msg.push(`他の人が後から変更したセル ${changed} 個`);
+    if (locked) msg.push(`他の人が編集中のセル ${locked} 個`);
+    if (msg.length) this.toast(`${msg.join('と、')}は${redo ? 'やり直し' : '元に戻し'}ませんでした`, 5000);
+    else if (!done.length) this.toast(`${redo ? 'やり直せる' : '元に戻せる'}セルはありませんでした`, 3000);
   }
 
   /** 範囲の中身を消す（表示形式は残す。Excel の Delete と同じ） */

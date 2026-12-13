@@ -193,3 +193,21 @@ test('保存で控えができ、.xlsx が更新される', async () => {
   expect(x.merged).toBe(true);
   await a.screenshot({ path: `${SHOTS}/5_保存後.png` });
 });
+
+test('Ctrl+Z は自分の操作だけを戻し、後から B が書き換えたセルは戻さない', async () => {
+  await typeInto(a, 'C2', '10');
+  await expect(cell(b, 'C2')).toHaveText('10', { timeout: 4000 });
+  await typeInto(b, 'C2', '20');
+  await expect(cell(a, 'C2')).toHaveText('20', { timeout: 4000 });
+  await a.keyboard.press('Control+z');
+  await expect(a.locator('[data-test=toast]')).toContainText('他の人が後から変更したセル 1 個');
+  await expect(cell(a, 'C2')).toHaveText('20');
+  await expect(cell(b, 'C2')).toHaveText('20');
+
+  // 自分だけが触ったセルは戻り、B にも伝わる
+  await typeInto(a, 'C3', '7');
+  await expect(cell(b, 'C3')).toHaveText('7', { timeout: 4000 });
+  await a.keyboard.press('Control+z');
+  await expect(cell(a, 'C3')).toHaveText('5');
+  await expect(cell(b, 'C3')).toHaveText('5', { timeout: 4000 });
+});
