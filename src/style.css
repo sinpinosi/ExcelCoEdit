@@ -473,6 +473,85 @@ button:disabled {
   padding: 0;
   border: none;
 }
+/* フィルター：見出しの ▼ と値の一覧 */
+.flt-btn {
+  position: absolute;
+  z-index: 2;
+  width: 16px;
+  height: 16px;
+  line-height: 14px;
+  font-size: 9px;
+  text-align: center;
+  color: #555;
+  background: #f4f4f4;
+  border: 1px solid #b8b8b8;
+  border-radius: 2px;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.flt-btn:hover {
+  background: #e8eef7;
+}
+.flt-btn.on {
+  color: #1a5fb4;
+  border-color: #1a5fb4;
+}
+.flt-menu {
+  position: absolute;
+  z-index: 50;
+  width: 240px;
+  padding: 8px;
+  background: #fff;
+  border: 1px solid #c8c8c8;
+  border-radius: 4px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+  font-size: 12px;
+}
+.flt-menu[hidden] {
+  display: none;
+}
+.flt-menu .fh {
+  color: var(--sub);
+  margin-bottom: 4px;
+}
+.flt-menu label {
+  display: block;
+  padding: 2px 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.flt-menu label:hover {
+  background: #e8eef7;
+}
+.flt-menu .vals {
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid #ddd;
+  margin: 4px 0 8px;
+  padding: 2px;
+}
+.flt-menu .blank {
+  color: var(--sub);
+}
+.flt-menu .btns {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+}
+.flt-menu .btns button {
+  padding: 3px 10px;
+  cursor: pointer;
+}
+.flt-menu .btns .ok {
+  min-width: 56px;
+}
+.rh.flt {
+  color: #1a5fb4;
+}
 /* 書式のコピー中は、はけのカーソルにする */
 .grid-wrap.painting {
   cursor: copy;

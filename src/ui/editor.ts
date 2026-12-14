@@ -4,6 +4,7 @@
  */
 import { colToName, toAddr } from '../core/addr';
 import { type Rect, overlaps, parseRange, rangeText } from '../core/cellMerge';
+import { type FilterState, columnValues, currentRegion, extendBottom, hiddenRows } from '../core/filter';
 import { formatNumber } from '../core/format';
 import { displayText, unsupportedIn } from '../core/formula';
 import { type FillOut, copyCell, fillCopy, fillSeries } from '../core/fill';
@@ -79,8 +80,17 @@ interface MergeStep {
   off: string[];
   cells: Change[];
 }
+/** フィルターの変更1回分（自分の画面だけ）。null はフィルター無し */
+interface FilterStep {
+  fltSheet: string;
+  before: FilterState | null;
+  after: FilterState | null;
+}
 /** 元に戻す・やり直すの1回分 */
-type Step = Change[] | ColStep | RowStep | MergeStep;
+type Step = Change[] | ColStep | RowStep | MergeStep | FilterStep;
+/** フィルターの状態を写す（記録が後の変更で書き換わらないように） */
+const cloneFilter = (st: FilterState | null | undefined): FilterState | null =>
+  st ? { ...st, conds: new Map([...st.conds].map(([c, v]) => [c, new Set(v)])), hidden: new Set(st.hidden) } : null;
 /** 列の幅の境目をつかめる幅（境目から左右にこのピクセル） */
 const GRIP = 4;
 /** ドラッグで狭められる最小の列の幅（ピクセル） */
@@ -107,12 +117,13 @@ interface GridItem {
   text?: string;
   html?: string;
 }
-const NODE_ATTRS = ['data-addr', 'data-locked-by', 'data-peer', 'title'];
+const NODE_ATTRS = ['data-addr', 'data-locked-by', 'data-peer', 'data-col', 'title'];
 
 const cellKey = (p: CellPos) => `${p.sheet}!${p.row},${p.col}`;
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
 
 type Merge = Rect;
+const HIDDEN_FILL = '範囲にフィルターで隠れた行があるため、埋めませんでした（フィルターを解除してから行ってください）';
 const readMerges = (sh: Sheet) => sh.merges.map(parseRange).filter((m): m is Merge => !!m);
 
 export class Editor {
@@ -128,6 +139,8 @@ export class Editor {
   /** rowY[r] は r 行目の下端（見出しを除いた位置）。rowY[0] = 0 */
   private rowY: number[] = [];
   private merges: Merge[] = [];
+  /** フィルター（自分の画面だけ）。キーはシート名の小文字 */
+  private filters = new Map<string, FilterState>();
 
   private el: HTMLElement;
   private wrap!: HTMLElement;
@@ -172,13 +185,15 @@ export class Editor {
   /** 新しい操作を記録するたびに増やす（元に戻している途中に新しい操作が入ったかを見る） */
   private recordGen = 0;
   /** このツールでコピーした範囲（同じ文字列を貼るときは、数式をずらし表示形式も付けて貼る） */
-  private clip: { text: string; r1: number; c1: number; cells: (Cell | undefined)[][]; styles: (CellStyle | undefined)[][] } | null = null;
+  private clip: { text: string; r1: number; c1: number; cells: (Cell | undefined)[][]; styles: (CellStyle | undefined)[][]; rows?: number[] } | null = null;
   /** 書式のコピーで取った書式（sticky はダブルクリックで続けて貼るとき） */
   private painter: { cells: (CellStyle | undefined)[][]; sticky: boolean } | null = null;
   /** 色のボタンの本体を押したときに使う色（最後に選んだ色） */
   private lastColor: Record<ColorKind, string | null> = { color: '#ff0000', fill: '#ffff00' };
   private fmtBar!: HTMLElement;
   private palette!: HTMLElement;
+  /** フィルターの値の一覧 */
+  private fltMenu!: HTMLElement;
   /** ■をドラッグしている間の、埋める先の範囲（点線で見せる） */
   private fillPreview: Merge | null = null;
   /** 確定したが、まだ書いていない入力（realtime で他の人と重なっていないかの確認を待つ間、先に表に出す） */
@@ -199,6 +214,7 @@ export class Editor {
       // save 方式は手元の数だけで決まる（変更を元に戻したら未保存でなくなる）
       if (session instanceof MergeSession) this.unsaved = session.unsavedCount > 0;
       else this.unsaved = true;
+      this.growFilter();
       this.render();
       if (cells.some((c) => c.sheet.toLowerCase() === this.sheet.name.toLowerCase() && c.row === this.sel.row && c.col === this.sel.col))
         this.refreshBar();
@@ -260,8 +276,9 @@ export class Editor {
 
   /** 色の一覧の外を押したら閉じる */
   private onDocDown = (e: MouseEvent) => {
-    if (!this.palette || this.palette.hidden) return;
     const t = e.target as HTMLElement;
+    if (this.fltMenu && !this.fltMenu.hidden && !this.fltMenu.contains(t) && !t.classList?.contains('flt-btn')) this.fltMenu.hidden = true;
+    if (!this.palette || this.palette.hidden) return;
     if (this.palette.contains(t) || t.closest?.('.split .drop')) return;
     this.palette.hidden = true;
   };
@@ -287,6 +304,7 @@ export class Editor {
     this.merges = readMerges(sh);
     this.nRows = Math.max(sh.maxRow + 100, this.nRows);
     this.nCols = Math.max(sh.maxCol + 10, this.nCols);
+    this.growFilter();
     this.layoutCols();
     this.layoutRows();
     this.renderTabs();
@@ -339,9 +357,11 @@ export class Editor {
           <button class="tb" data-h="right" data-test="fmt-right" title="右揃え"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M6 6.5h8M2 10h12M6 13.5h8" stroke="currentColor" stroke-width="1.4"/></svg></button>
           <span class="sep"></span>
           <button class="tb merge" data-test="fmt-merge" title="セルの結合：選んだ範囲を1つのセルにする（結合したセルを選んで押すと解除）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="1.5" y="2.5" width="13" height="11" rx="1" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M3.5 8h9M3.5 8l2-2M3.5 8l2 2M12.5 8l-2-2M12.5 8l-2 2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></button>
+          <button class="tb filter" data-test="fmt-filter" title="フィルター (Ctrl+Shift+L)：見出しの ▼ で、表示する行を絞り込む（自分の画面だけ。ファイルと他の人の画面は変わらない）"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12l-4.5 5.5V13l-3 1.5v-6z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg></button>
           <button class="tb painter" data-test="fmt-painter" title="書式のコピー/貼り付け：押してから、書式を貼るセルを選ぶ（ダブルクリックすると続けて貼れる。Esc でやめる）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="2" y="1.5" width="10" height="4" rx="1" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M12 3.5h2v4H7.5v2" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="6.2" y="9.5" width="2.6" height="5" rx=".8" fill="currentColor"/></svg></button>
         </div>
         <div class="palette" data-test="palette" hidden></div>
+        <div class="flt-menu" data-test="flt-menu" hidden></div>
         <div class="banner" data-test="banner" hidden></div>
         <div class="formula-bar">
           <span class="addr" data-test="addr"></span>
@@ -373,6 +393,7 @@ export class Editor {
     this.saveBtn = q('.save');
     this.fmtBar = q('.fmtbar');
     this.palette = q('.palette');
+    this.fltMenu = q('.flt-menu');
     this.buildFmtBar();
 
     this.wrap.addEventListener('scroll', () => this.render());
@@ -430,6 +451,7 @@ export class Editor {
 
   private useSheet(sh: Sheet) {
     this.cancelEdit();
+    if (this.fltMenu) this.fltMenu.hidden = true;
     this.sheet = sh;
     this.merges = readMerges(sh);
     this.nRows = Math.max(sh.maxRow + 100, 200);
@@ -454,9 +476,11 @@ export class Editor {
   private layoutRows() {
     this.rowY = [0];
     const hs = this.sheet.rowHeights;
+    // フィルターで隠した行は高さ 0 にする
+    const hidden = this.flt()?.hidden;
     for (let r = 1; r <= this.nRows; r++) {
       const h = hs.get(r);
-      this.rowY[r] = this.rowY[r - 1] + (h ? ptToPx(h) : ROW_H);
+      this.rowY[r] = this.rowY[r - 1] + (hidden?.has(r) ? 0 : h ? ptToPx(h) : ROW_H);
     }
     this.spacer.style.height = HEAD_H + this.rowY[this.nRows] + 'px';
   }
@@ -577,9 +601,12 @@ export class Editor {
     };
 
     const seenMerge = new Set<Merge>();
+    const flt = this.flt();
     for (let r = r1; r <= r2; r++) {
+      const gone = !!flt?.hidden.has(r);
       for (let c = c1; c <= c2; c++) {
         const m = this.mergeAt(r, c);
+        if (gone && !m) continue;
         if (m) {
           if (!seenMerge.has(m)) {
             seenMerge.add(m);
@@ -696,8 +723,26 @@ export class Editor {
       const on = c >= g.c1 && c <= g.c2 ? ' on' : '';
       parts.push({ key: `h${c}`, cls: 'ch' + on, style: `left:${x}px;top:${top}px;width:${this.colX[c] - this.colX[c - 1]}px`, text: colToName(c) });
     }
+    // フィルターのボタン（見出しの行の右端）。絞り込んでいる列は印を変える
+    if (flt && flt.header >= r1 && flt.header <= r2) {
+      const y = HEAD_H + this.yOf(flt.header);
+      const rh = this.yOf(flt.header + 1) - this.yOf(flt.header);
+      for (let c = Math.max(c1, flt.c1); c <= Math.min(c2, flt.c2); c++) {
+        const on = flt.conds.has(c);
+        parts.push({
+          key: `f${c}`,
+          cls: 'flt-btn' + (on ? ' on' : ''),
+          style: `left:${HEAD_W + this.colX[c] - 17}px;top:${y + Math.max(0, rh - 16) / 2}px`,
+          attrs: { 'data-col': String(c), title: on ? `${colToName(c)} 列で絞り込んでいます` : `${colToName(c)} 列で絞り込む` },
+          text: on ? '▼•' : '▼',
+        });
+      }
+    }
     for (let r = r1; r <= r2; r++) {
-      const on = r >= g.r1 && r <= g.r2 ? ' on' : '';
+      if (flt?.hidden.has(r)) continue;
+      // 絞り込んでいる表の行の番号は色を変える（Excel と同じ）
+      const fr = flt && flt.conds.size && r > flt.header && r <= flt.r2 ? ' flt' : '';
+      const on = (r >= g.r1 && r <= g.r2 ? ' on' : '') + fr;
       parts.push({ key: `r${r}`, cls: 'rh' + on, style: `left:${left}px;top:${HEAD_H + this.yOf(r)}px;height:${this.yOf(r + 1) - this.yOf(r)}px`, text: String(r) });
     }
     parts.push({ key: 'corner', cls: 'corner', style: `left:${left}px;top:${top}px` });
@@ -886,11 +931,35 @@ export class Editor {
     return { sheet: this.sheet.name, row, col };
   }
 
+  /** フィルターで隠している行か */
+  private hid(r: number) {
+    return !!this.flt()?.hidden.has(r);
+  }
+
+  /** a..b 行に隠している行があるか */
+  private anyHidden(a: number, b: number) {
+    const h = this.flt()?.hidden;
+    if (!h?.size) return false;
+    for (const r of h) if (r >= a && r <= b) return true;
+    return false;
+  }
+
+  /** row が隠れていれば、from から動いた向きの先の見えている行（無ければ逆の向き） */
+  private visibleRow(row: number, from: number) {
+    if (!this.hid(row)) return row;
+    const d = row < from ? -1 : 1;
+    for (const dir of [d, -d]) {
+      for (let r = row + dir; r >= 1 && r <= MAX_ROW; r += dir) if (!this.hid(r)) return r;
+    }
+    return row;
+  }
+
   /** 1つのセルを選ぶ（範囲は解く） */
   select(row: number, col: number) {
     // Excel の上限（1048576 行・XFD 列）を超えない
     row = Math.min(MAX_ROW, Math.max(1, row));
     col = Math.min(MAX_COL, Math.max(1, col));
+    row = this.visibleRow(row, this.sel.row);
     const m = this.mergeAt(row, col);
     if (m) {
       row = m.r1;
@@ -917,6 +986,7 @@ export class Editor {
   private extendTo(row: number, col: number, scroll = true) {
     row = Math.min(MAX_ROW, Math.max(1, row));
     col = Math.min(MAX_COL, Math.max(1, col));
+    row = this.visibleRow(row, this.ext.row);
     this.ext = { row, col };
     if (scroll) {
       this.ensureSize(row, col);
@@ -983,6 +1053,7 @@ export class Editor {
         if (col > g.c2) [row, col] = [row + 1 > g.r2 ? g.r1 : row + 1, g.c1];
         else if (col < g.c1) [row, col] = [row - 1 < g.r1 ? g.r2 : row - 1, g.c2];
       }
+      if (this.hid(row)) continue;
       const m = this.mergeAt(row, col);
       if (!m || (m.r1 === row && m.c1 === col)) break;
     }
@@ -1224,7 +1295,9 @@ export class Editor {
     const k = this.rowAt(y);
     // 低い行でもつかめるよう、つかめる幅は行の高さの3分の1まで
     const grip = (r: number) => Math.min(GRIP, Math.max(1, (this.yOf(r + 1) - this.yOf(r)) / 3));
-    if (k > 1 && y - this.yOf(k) <= grip(k - 1)) return k - 1;
+    let up = k - 1;
+    while (up >= 1 && this.hid(up)) up--;
+    if (up >= 1 && y - this.yOf(k) <= grip(up)) return up;
     if (Math.abs(this.yOf(k + 1) - y) <= grip(k)) return k;
     return 0;
   }
@@ -1236,7 +1309,7 @@ export class Editor {
     // シート全体を選んだときは、表に出している行まで
     const r2 = Math.min(g.r2, Math.max(this.nRows, this.sheet.maxRow));
     const out: number[] = [];
-    for (let r = g.r1; r <= r2; r++) out.push(r);
+    for (let r = g.r1; r <= r2; r++) if (!this.hid(r)) out.push(r);
     return out;
   }
 
@@ -1338,6 +1411,13 @@ export class Editor {
 
   private onMouseDown(e: MouseEvent) {
     if (e.button !== 0) return;
+    const fb = e.target as HTMLElement;
+    if (fb.classList?.contains('flt-btn')) {
+      e.preventDefault();
+      if (this.edit) void this.finishEdit(true);
+      this.openFilterMenu(Number(fb.dataset.col), fb);
+      return;
+    }
     if (this.onHeadDown(e)) return;
     if ((e.target as HTMLElement).classList?.contains('fill-handle')) {
       e.preventDefault();
@@ -1543,9 +1623,15 @@ export class Editor {
         if (!ctrl || e.altKey || shift) return this.typeKey(e);
         void this.toggleStyle(({ b: 'bold', i: 'italic', u: 'underline', '5': 'strike' } as const)[e.key.toLowerCase() as 'b' | 'i' | 'u' | '5']);
         break;
+      case 'l':
+      case 'L':
+        if (!ctrl || !shift || e.altKey) return this.typeKey(e);
+        void this.toggleFilter();
+        break;
       case 'Escape':
-        if (!this.painter && this.palette.hidden) return;
+        if (!this.painter && this.palette.hidden && this.fltMenu.hidden) return;
         this.palette.hidden = true;
+        this.fltMenu.hidden = true;
         this.setPainter(null);
         break;
       case 'F2':
@@ -1807,6 +1893,7 @@ export class Editor {
       this.toast(redo ? 'やり直す操作はありません' : '元に戻す操作はありません', 2000);
       return;
     }
+    if ('fltSheet' in c) return this.undoFilter(c, redo, to);
     if ('merge' in c) return this.undoMerge(c, redo, from, to);
     if ('cols' in c) return this.undoCols(c, redo, from, to);
     if ('rows' in c) return this.undoRows(c, redo, from, to);
@@ -2008,6 +2095,22 @@ export class Editor {
     else if (!done.length) this.toast(`${redo ? 'やり直せる' : '元に戻せる'}列はありませんでした`, 3000);
   }
 
+  /** フィルターを元に戻す・やり直す。自分の画面だけの状態なので、そのまま前（やり直すなら後）の状態にする */
+  private undoFilter(step: FilterStep, redo: boolean, to: Step[]) {
+    const sh = this.session.workbook.sheets.find((x) => x.name.toLowerCase() === step.fltSheet);
+    if (!sh) {
+      this.toast(`シートが無くなったため、フィルターを${redo ? 'やり直し' : '元に戻し'}ませんでした`, 4000);
+      return;
+    }
+    const tgt = cloneFilter(redo ? step.after : step.before);
+    if (tgt) this.filters.set(step.fltSheet, tgt);
+    else this.filters.delete(step.fltSheet);
+    to.push(step);
+    this.fltMenu.hidden = true;
+    if (sh !== this.sheet) this.useSheet(sh);
+    this.applyFilter(false);
+  }
+
   /** 行の高さを元に戻す・やり直す。自分の後に他の人が高さを変えた行は戻さない */
   private async undoRows(step: RowStep, redo: boolean, from: Step[], to: Step[]) {
     const done: RowStep['rows'] = [];
@@ -2042,7 +2145,7 @@ export class Editor {
     const g = this.range();
     const items: CellInput[] = [];
     for (const [r, c, cell] of this.sheet.entries()) {
-      if (r < g.r1 || r > g.r2 || c < g.c1 || c > g.c2 || (cell.v === null && !cell.f)) continue;
+      if (r < g.r1 || r > g.r2 || c < g.c1 || c > g.c2 || (cell.v === null && !cell.f) || this.hid(r)) continue;
       items.push({ pos: this.pos(r, c), input: '' });
     }
     const skipped = await this.quickSetMany(items);
@@ -2063,7 +2166,7 @@ export class Editor {
     // i, j はコピーした範囲の中の位置。書式もコピー元に合わせる
     const put = (r: number, c: number, plain: string, i: number, j: number) => {
       if (!clip) return items.push({ pos: this.pos(r, c), input: plain });
-      const o = copyCell(clip.cells[i]?.[j], r - (clip.r1 + i), c - (clip.c1 + j));
+      const o = copyCell(clip.cells[i]?.[j], r - (clip.rows?.[i] ?? clip.r1 + i), c - (clip.c1 + j));
       const style = diffStyle(this.sheet.style(r, c), clip.styles[i]?.[j]);
       items.push({ pos: this.pos(r, c), input: o.input, fmt: o.fmt ?? 'General', ...(style ? { style } : {}) });
     };
@@ -2088,6 +2191,10 @@ export class Editor {
         }
       ext = { row: Math.min(MAX_ROW, g.r1 + rows.length - 1), col: Math.min(MAX_COL, g.c1 + w - 1) };
     }
+    if (this.anyHidden(g.r1, ext.row)) {
+      this.toast('貼り付ける範囲にフィルターで隠れた行があるため、貼り付けませんでした（フィルターを解除してから貼り付けてください）', 6000);
+      return;
+    }
     const skipped = await this.quickSetMany(items);
     // 貼った範囲を選んだ状態にする（列まるごとに貼っても表示は動かさない）
     this.anchor = { row: g.r1, col: g.c1 };
@@ -2106,7 +2213,10 @@ export class Editor {
     const rows: string[][] = [];
     const cells: (Cell | undefined)[][] = [];
     const styles: (CellStyle | undefined)[][] = [];
+    const srcRows: number[] = [];
     for (let r = g.r1; r <= r2; r++) {
+      if (this.hid(r)) continue;
+      srcRows.push(r);
       const line: string[] = [];
       const cline: (Cell | undefined)[] = [];
       const sline: (CellStyle | undefined)[] = [];
@@ -2124,7 +2234,7 @@ export class Editor {
     const one = rows.length === 1 && rows[0].length === 1 && !/[\t\n\r"]/.test(rows[0][0]);
     const text = one ? rows[0][0] : toTsv(rows);
     e.clipboardData?.setData('text/plain', text);
-    this.clip = { text, r1: g.r1, c1: g.c1, cells, styles };
+    this.clip = { text, r1: g.r1, c1: g.c1, cells, styles, rows: srcRows };
     e.preventDefault();
   }
 
@@ -2202,6 +2312,10 @@ export class Editor {
       this.toast(`範囲が広すぎるため埋めませんでした（${FILL_LIMIT.toLocaleString()} セルまで）`, 5000);
       return;
     }
+    if (this.anyHidden(Math.min(g.r1, t.r1), Math.max(g.r2, t.r2))) {
+      this.toast(HIDDEN_FILL, 6000);
+      return;
+    }
     // 入力した直後の値は realtime 方式だと確定待ちでまだシートに無い。確定してから元を読む
     await this.settled();
     const vertical = dir === 'down' || dir === 'up';
@@ -2265,6 +2379,10 @@ export class Editor {
     const c2 = g.c2 === MAX_COL ? Math.max(g.c1, last.col) : g.c2;
     const src = down ? (g.r1 === r2 ? g.r1 - 1 : g.r1) : g.c1 === c2 ? g.c1 - 1 : g.c1;
     if (src < 1) return;
+    if (this.anyHidden(down ? src : g.r1, r2)) {
+      this.toast(HIDDEN_FILL, 6000);
+      return;
+    }
     const count = (down ? r2 : c2) - src;
     if (count * ((down ? c2 - g.c1 : r2 - g.r1) + 1) > FILL_LIMIT) {
       this.toast(`範囲が広すぎるため埋めませんでした（${FILL_LIMIT.toLocaleString()} セルまで）`, 5000);
@@ -2311,6 +2429,7 @@ export class Editor {
       sp.querySelector('.drop')!.addEventListener('click', (e) => this.openPalette(kind, e.currentTarget as HTMLElement));
     }
     bar.querySelector('.merge')!.addEventListener('click', () => void this.toggleMerge());
+    bar.querySelector('.filter')!.addEventListener('click', () => void this.toggleFilter());
     const painter = bar.querySelector<HTMLButtonElement>('.painter')!;
     painter.addEventListener('click', (e) => {
       // 2回目のクリック（ダブルクリック）なら続けて貼る形にする
@@ -2356,6 +2475,151 @@ export class Editor {
     this.fmtBar.querySelector('.painter')!.classList.toggle('on', !!this.painter);
     const g = this.range();
     this.fmtBar.querySelector('.merge')!.classList.toggle('on', this.merges.some((m) => overlaps(m, g)));
+    this.fmtBar.querySelector('.filter')!.classList.toggle('on', !!this.flt());
+  }
+
+  /* ---------- フィルター（自分の画面だけ） ---------- */
+
+  private flt() {
+    return this.filters.get(this.sheet.name.toLowerCase());
+  }
+
+  /** (r, c) に値か数式があるか */
+  private filled = (r: number, c: number) => {
+    const cell = this.sheet.get(r, c);
+    return !!cell && (cell.v !== null || !!cell.f);
+  };
+
+  /** (r, c) の画面に出している文字 */
+  private shownText = (r: number, c: number) => {
+    const cell = this.sheet.get(r, c);
+    return cell ? displayText(this.session.engine.value(this.sheet, r, c).value, cell.fmt) : '';
+  };
+
+  /** 表の下に書き足した行まで、フィルターの範囲を伸ばす（隠す行はもう一度絞り込むまでそのまま。Excel と同じ） */
+  private growFilter() {
+    const st = this.flt();
+    if (st) st.r2 = extendBottom(this.filled, st, this.sheet.maxRow);
+  }
+
+  /** 条件から隠す行を決め直して、表を描き直す */
+  private applyFilter(recompute = true) {
+    const st = this.flt();
+    if (st && recompute) {
+      this.growFilter();
+      st.hidden = hiddenRows(st, this.shownText);
+    }
+    this.layoutRows();
+    // 選んでいるセルが隠れたら、表の見出しへ移す
+    if (st && this.hid(this.sel.row)) this.select(st.header, this.sel.col);
+    else this.render();
+    this.refreshTools();
+  }
+
+  /** フィルターを変えて、元に戻せるように記録する（next が null なら外す） */
+  private setFilter(next: FilterState | null) {
+    const key = this.sheet.name.toLowerCase();
+    const before = cloneFilter(this.filters.get(key));
+    if (next) this.filters.set(key, next);
+    else this.filters.delete(key);
+    this.applyFilter();
+    this.recordStep({ fltSheet: key, before, after: cloneFilter(this.filters.get(key)) });
+  }
+
+  /** フィルターをかける・外す。範囲は、複数のセルを選んでいればその範囲、そうでなければ周りの続いた表 */
+  private async toggleFilter() {
+    if (this.edit) await this.finishEdit(true);
+    this.fltMenu.hidden = true;
+    const key = this.sheet.name.toLowerCase();
+    if (this.filters.has(key)) {
+      this.setFilter(null);
+      return;
+    }
+    await this.settled();
+    const g = this.isMulti() ? this.usedRange() : currentRegion(this.filled, this.sel.row, this.sel.col, this.sheet.maxRow, this.sheet.maxCol);
+    if (!g) {
+      this.toast('フィルターをかける表の中のセルを選んでから押してください', 4000);
+      return;
+    }
+    this.setFilter({ header: g.r1, c1: g.c1, c2: g.c2, r2: g.r2, conds: new Map(), hidden: new Set() });
+  }
+
+  /** 列 col の値の一覧を出す（もう一度押したら閉じる） */
+  private openFilterMenu(col: number, btn: HTMLElement) {
+    const m = this.fltMenu;
+    const st = this.flt();
+    if (!st) return;
+    if (!m.hidden && m.dataset.col === String(col)) {
+      m.hidden = true;
+      return;
+    }
+    this.palette.hidden = true;
+    const values = columnValues(st, this.shownText, col);
+    const allow = st.conds.get(col);
+    const on = (v: string) => !allow || allow.has(v);
+    m.dataset.col = String(col);
+    m.innerHTML = `
+      <div class="fh">${esc(colToName(col))} 列の値</div>
+      <label class="all"><input type="checkbox" data-test="flt-all" /> (すべて選択)</label>
+      <div class="vals">${values
+        .map((v, i) => `<label><input type="checkbox" data-i="${i}" ${on(v) ? 'checked' : ''} /> ${v === '' ? '<span class="blank">(空白セル)</span>' : esc(v)}</label>`)
+        .join('')}</div>
+      <div class="btns">
+        <button class="clear" data-test="flt-clear" ${allow ? '' : 'disabled'}>この列の絞り込みをやめる</button>
+        <button class="ok" data-test="flt-ok">OK</button>
+      </div>`;
+    const all = m.querySelector<HTMLInputElement>('.all input')!;
+    const boxes = [...m.querySelectorAll<HTMLInputElement>('.vals input')];
+    const ok = m.querySelector<HTMLButtonElement>('.ok')!;
+    const sync = () => {
+      const n = boxes.filter((b) => b.checked).length;
+      all.checked = n === boxes.length;
+      all.indeterminate = n > 0 && n < boxes.length;
+      ok.disabled = n === 0;
+    };
+    sync();
+    all.addEventListener('change', () => {
+      for (const b of boxes) b.checked = all.checked;
+      sync();
+    });
+    for (const b of boxes) b.addEventListener('change', sync);
+    const close = () => {
+      m.hidden = true;
+      this.wrap.focus();
+    };
+    ok.addEventListener('click', () => {
+      const picked = boxes.filter((b) => b.checked).map((b) => values[Number(b.dataset.i)]);
+      const next = cloneFilter(st)!;
+      if (picked.length === values.length) next.conds.delete(col);
+      else {
+        // 一覧に出ていない値（ほかの列の条件で隠れていた行の値）は、これまでの条件のままにする
+        const keep = allow ? [...allow].filter((v) => !values.includes(v)) : [];
+        next.conds.set(col, new Set([...keep, ...picked]));
+      }
+      close();
+      this.setFilter(next);
+    });
+    m.querySelector('.clear')!.addEventListener('click', () => {
+      const next = cloneFilter(st)!;
+      next.conds.delete(col);
+      close();
+      this.setFilter(next);
+    });
+    m.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        close();
+      } else if (e.key === 'Enter' && !ok.disabled) {
+        e.preventDefault();
+        ok.click();
+      }
+    });
+    const r = btn.getBoundingClientRect();
+    const host = (m.parentElement ?? this.el).getBoundingClientRect();
+    m.hidden = false;
+    m.style.left = `${Math.max(4, Math.min(r.right - host.left - m.offsetWidth, host.width - m.offsetWidth - 4))}px`;
+    m.style.top = `${r.bottom - host.top + 2}px`;
+    ok.focus();
   }
 
   /** 色のボタンの下の帯を、最後に選んだ色にする */
@@ -2392,7 +2656,7 @@ export class Editor {
     const items: CellInput[] = [];
     for (let r = g.r1; r <= g.r2; r++)
       for (let c = g.c1; c <= g.c2; c++) {
-        if (this.inMergeTail(r, c)) continue;
+        if (this.inMergeTail(r, c) || this.hid(r)) continue;
         const cur = this.sheet.style(r, c);
         if (!sameStyle(cur, patchStyle(cur, patch, def))) items.push({ pos: this.pos(r, c), style: patch });
       }
@@ -2494,7 +2758,7 @@ export class Editor {
     const items: CellInput[] = [];
     for (let r = g.r1; r <= r2; r++)
       for (let c = g.c1; c <= c2; c++) {
-        if (this.inMergeTail(r, c)) continue;
+        if (this.inMergeTail(r, c) || this.hid(r)) continue;
         const style = diffStyle(this.sheet.style(r, c), pt.cells[(r - g.r1) % h][(c - g.c1) % w]);
         if (style) items.push({ pos: this.pos(r, c), style });
       }

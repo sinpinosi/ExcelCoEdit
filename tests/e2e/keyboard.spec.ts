@@ -708,3 +708,66 @@ for (const mode of ['save', 'realtime'] as const) {
     expect(r.vals).toEqual(['りんご', null, null, null]);
   });
 }
+
+for (const mode of ['save', 'realtime'] as const) {
+  test(`[${mode}] フィルターで値を選んで行を隠し、自分の画面だけ変わる。解除で戻る`, async ({ page }) => {
+    const folder = await open(page, mode);
+    const btn = page.locator('[data-test=fmt-filter]');
+    const rh = (n: number) => page.locator('.rh', { hasText: new RegExp(`^${n}$`) });
+
+    // 表の中のセルで Ctrl+Shift+L を押すと、見出しの行に ▼ が出る
+    await cell(page, 'B3').click();
+    await page.keyboard.press('Control+Shift+L');
+    await expect(page.locator('.flt-btn')).toHaveCount(4);
+    await expect(btn).toHaveClass(/\bon\b/);
+
+    // A 列の一覧から「みかん」を外して OK
+    await page.locator('.flt-btn[data-col="1"]').click();
+    const menu = page.locator('[data-test=flt-menu]');
+    await expect(menu).toBeVisible();
+    await expect(menu.locator('.vals label')).toHaveText(['みかん', 'りんご', '合計'].sort((a, b) => a.localeCompare(b, 'ja')));
+    await menu.locator('.vals label', { hasText: 'みかん' }).locator('input').uncheck();
+    await menu.locator('[data-test=flt-ok]').click();
+    await expect(menu).toBeHidden();
+    await expect(cell(page, 'A3')).toHaveCount(0);
+    await expect(rh(3)).toHaveCount(0);
+    await expect(rh(2)).toHaveClass(/\bflt\b/);
+    await expect(page.locator('.flt-btn[data-col="1"]')).toHaveClass(/\bon\b/);
+
+    // 矢印キーは隠した行を飛ばす
+    await cell(page, 'A2').click();
+    await page.keyboard.press('ArrowDown');
+    await expect(addr(page)).toHaveText('A4');
+
+    // ほかの人の画面と .xlsx には影響しない
+    if (mode === 'realtime') {
+      const b = await page.context().newPage();
+      await b.goto('/coedit.html');
+      await join(b, folder, mode, 'Bさん');
+      await expect(cell(b, 'A3')).toHaveText('みかん');
+      await expect(b.locator('.flt-btn')).toHaveCount(0);
+      await b.close();
+    }
+    await expect(page.locator('[data-test=status]')).not.toHaveText(/未保存/);
+
+    // もう一度押すと解除して、隠した行が戻る
+    await btn.click();
+    await expect(page.locator('.flt-btn')).toHaveCount(0);
+    await expect(cell(page, 'A3')).toHaveText('みかん');
+    await expect(rh(2)).not.toHaveClass(/\bflt\b/);
+
+    // Ctrl+Z で解除の前（絞り込んだ状態）、もう一度で絞り込みの前、さらにフィルターの前へ戻る。Ctrl+Y で進む
+    await page.keyboard.press('Control+z');
+    await expect(cell(page, 'A3')).toHaveCount(0);
+    await expect(page.locator('.flt-btn[data-col="1"]')).toHaveClass(/\bon\b/);
+    await page.keyboard.press('Control+z');
+    await expect(cell(page, 'A3')).toHaveText('みかん');
+    await expect(page.locator('.flt-btn')).toHaveCount(4);
+    await page.keyboard.press('Control+z');
+    await expect(page.locator('.flt-btn')).toHaveCount(0);
+    await page.keyboard.press('Control+y');
+    await page.keyboard.press('Control+y');
+    await expect(cell(page, 'A3')).toHaveCount(0);
+    await expect(page.locator('[data-test=status]')).not.toHaveText(/未保存/);
+  });
+}
