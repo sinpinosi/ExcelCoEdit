@@ -13,7 +13,7 @@ import { Engine } from './formula';
 import { formatNumber } from './format';
 import { type Change, type Choice, type Choices, cellKey, changedCells, contentHash, keepMineCell, mergeStyle, planMerge } from './merge';
 import { cellToInput } from './model';
-import { type CellInput, type CellPos, type SaveResult, Session, type SessionOptions, applyInput, validPos } from './session';
+import { type CellInput, type CellPos, type ColWidth, MAX_COL_WIDTH, type SaveResult, Session, type SessionOptions, applyInput, validPos } from './session';
 import { type CellStyle, type StylePatch, patchStyle, sameStyle } from './style';
 import { BrokenXlsxError, readXlsx } from './xlsxio';
 
@@ -39,6 +39,8 @@ const show = (s: string | null, cell: Parameters<typeof cellToInput>[0]) =>
 /** 選んでもまた別の人に先を越されたときに、聞き直す回数の上限 */
 const MAX_ROUNDS = 5;
 
+const colEditKey = (sheet: string, col: number) => `${sheet.toLowerCase()}\u0000${col}`;
+
 export class MergeSession extends Session {
   override readonly mode = 'save' as const;
 
@@ -48,6 +50,8 @@ export class MergeSession extends Session {
   private goodBytes: Uint8Array = new Uint8Array();
   /** 自分が変えたセルと、最初に触る前の入力・表示形式・書式 */
   private edits = new Map<string, { pos: CellPos; base: string; baseFmt?: string; baseStyle?: CellStyle }>();
+  /** 自分が幅を変えた列と、最初に変える前の幅（undefined は標準の幅） */
+  private colEdits = new Map<string, { sheet: string; col: number; base: number | undefined }>();
   private workReady = false;
   /** 実行中の保存（保存の途中や、ぶつかったセルを選んでいる間は次の保存を待たせる） */
   private running: Promise<SaveResult> | null = null;
@@ -130,16 +134,41 @@ export class MergeSession extends Session {
     return p;
   }
 
+  /** 列の幅を手元のブックに当てて、変更の一覧を更新する（保存のときに書く） */
+  override async setColWidths(items: ColWidth[]) {
+    let hit = false;
+    for (const it of items) {
+      if (!validPos({ sheet: it.sheet, row: 1, col: it.col })) continue;
+      if (it.width !== undefined && !(it.width > 0 && it.width <= MAX_COL_WIDTH)) continue;
+      const sh = this.loaded.wb.sheet(it.sheet);
+      if (!sh) continue;
+      const k = colEditKey(sh.name, it.col);
+      const base = this.colEdits.has(k) ? this.colEdits.get(k)!.base : sh.colWidths.get(it.col);
+      if (sh.colWidths.get(it.col) !== it.width) hit = true;
+      if (it.width === undefined) sh.colWidths.delete(it.col);
+      else sh.colWidths.set(it.col, it.width);
+      // 元の幅に戻したら、変更なしとして扱う
+      if (it.width === base) this.colEdits.delete(k);
+      else this.colEdits.set(k, { sheet: sh.name, col: it.col, base });
+    }
+    if (hit) this.onCols();
+  }
+
+  /** まだ書いていない変更（セルと列）の数 */
+  private get unsavedTotal() {
+    return this.edits.size + this.colEdits.size;
+  }
+
   override async hasUnsaved(): Promise<boolean> {
-    return this.edits.size > 0;
+    return this.unsavedTotal > 0;
   }
   get unsavedCount() {
-    return this.edits.size;
+    return this.unsavedTotal;
   }
 
   override async autoSave(): Promise<SaveResult | null> {
     // ぶつかったセルは利用者が選ぶまで書けないので、毎回ロックを取って失敗しないようにする
-    if (this.running || this.readOnlyReasons.length || this.needsMerge || this.blockedReason || !this.edits.size) return null;
+    if (this.running || this.readOnlyReasons.length || this.needsMerge || this.blockedReason || !this.unsavedTotal) return null;
     const r = await this.save(false, true);
     this.onAutoSaved(r);
     return r;
@@ -166,6 +195,9 @@ export class MergeSession extends Session {
   }
   private styleAt(p: CellPos) {
     return this.loaded.wb.sheet(p.sheet)?.style(p.row, p.col);
+  }
+  private widthAt(c: { sheet: string; col: number }) {
+    return this.loaded.wb.sheet(c.sheet)?.colWidths.get(c.col);
   }
 
   /** 新しい .xlsx と手元の変更を比べる */
@@ -226,6 +258,19 @@ export class MergeSession extends Session {
         this.edits.set(c.key, { pos, base: c.theirs, baseFmt: c.theirsFmt, baseStyle: c.theirsStyle });
       } else this.edits.delete(c.key);
     }
+    // 幅を変えた列は、自分の幅を新しい .xlsx に当て直す（同じ列を相手も変えていたら、後から保存する自分の幅にする）。
+    // 相手の幅を基準にし、相手と同じ幅になっていたら書くものは無い
+    for (const [k, e] of [...this.colEdits]) {
+      const ns = next.wb.sheet(e.sheet);
+      this.colEdits.delete(k);
+      if (!ns) continue;
+      const mine = old.sheet(e.sheet)?.colWidths.get(e.col);
+      const theirs = ns.colWidths.get(e.col);
+      if (mine === theirs) continue;
+      if (mine === undefined) ns.colWidths.delete(e.col);
+      else ns.colWidths.set(e.col, mine);
+      this.colEdits.set(colEditKey(ns.name, e.col), { sheet: ns.name, col: e.col, base: theirs });
+    }
     this.loaded = next;
     this.engine = new Engine(next.wb);
     this.fileHash = contentHash(file.bytes);
@@ -259,13 +304,13 @@ export class MergeSession extends Session {
     let pulled = 0;
     let lost = 0;
     for (let round = 0; round < MAX_ROUNDS; round++) {
-      if (!this.edits.size) {
+      if (!this.unsavedTotal) {
         // 書くものが無い：.xlsx が変わっていれば読み直して画面に出す（ロックは要らない）
         const f = await this.dir.read(this.fileName);
         if (f && this.fileChanged(f)) {
           const next = await readOrNull(this.fileName, f.bytes);
           // 読んでいる間に入力されたら、読み直すと消えてしまうので、書く流れに回す
-          if (this.edits.size) continue;
+          if (this.unsavedTotal) continue;
           // 壊れていて読めない：画面はそのまま（開き直すと控えから戻せる）
           if (!next) return { ok: false, reason: 'readonly', detail: `${this.fileName} が壊れていて読めません。開き直すと控えから戻せます`, pulled };
           pulled += this.rebase(next, f, [], []);
@@ -306,7 +351,7 @@ export class MergeSession extends Session {
               lost += plan.dropMine.filter((c) => c.theirs === null).length;
               pulled += this.rebase(next, cur, plan.keepMine, plan.dropMine, plan.styleOnly);
               // 相手と同じ値だったなどで、書くものが無くなった
-              if (!this.edits.size) {
+              if (!this.unsavedTotal) {
                 this.needsMerge = false;
                 return { ok: false, reason: 'nothing', pulled, lost };
               }
@@ -317,9 +362,13 @@ export class MergeSession extends Session {
           const backup = await this.backupIfDue(cur.bytes, auto);
           // 書いている間に入力されたセルを未保存のまま残すため、書く内容を控えておく
           const snap = [...this.edits].map(([k, e]) => ({ k, pos: e.pos, input: this.inputAt(e.pos), fmt: this.fmtAt(e.pos), style: this.styleAt(e.pos) }));
+          const snapCols = [...this.colEdits].map(([k, e]) => ({ k, sheet: e.sheet, col: e.col, width: this.widthAt(e) }));
           const written = new Map(this.loaded.written);
           try {
-            await this.writeBook(snap.map((x) => x.pos));
+            await this.writeBook(
+              snap.map((x) => x.pos),
+              snapCols,
+            );
             this.fileHash = contentHash(this.lastWritten!);
             this.goodBytes = this.lastWritten!;
           } catch (e) {
@@ -333,6 +382,10 @@ export class MergeSession extends Session {
             // 書いた値のままなら保存済み。変わっていたら、書いた値を基準にして未保存に残す
             if (this.inputAt(x.pos) === x.input && this.fmtAt(x.pos) === x.fmt && sameStyle(this.styleAt(x.pos), x.style)) this.edits.delete(x.k);
             else this.edits.set(x.k, { pos: x.pos, base: x.input, baseFmt: x.fmt, baseStyle: x.style });
+          }
+          for (const x of snapCols) {
+            if (this.widthAt(x) === x.width) this.colEdits.delete(x.k);
+            else this.colEdits.set(x.k, { sheet: x.sheet, col: x.col, base: x.width });
           }
           this.needsMerge = false;
           return { ok: true, backup, pulled, lost };

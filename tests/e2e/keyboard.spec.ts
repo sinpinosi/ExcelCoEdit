@@ -3,19 +3,25 @@
  * （入力欄を隠すとフォーカスが body に移り、次の Enter・矢印キーがページのスクロールになっていた）
  */
 import { type Page, expect, test } from '@playwright/test';
-import { FILE, cell, makeXlsx, setupFolder } from './helpers';
+import { FILE, cell, checkXlsx, makeXlsx, readXlsxB64, setupFolder } from './helpers';
 
 async function open(page: Page, mode: 'save' | 'realtime' = 'save') {
   await page.goto('/coedit.html');
   const folder = 'key-' + Math.random().toString(36).slice(2, 8);
   await setupFolder(page, folder, await makeXlsx());
+  await join(page, folder, mode, 'Aさん');
+  return folder;
+}
+
+/** 置いてあるフォルダのファイルを開く（2人目は goto の後にこれだけ呼ぶ） */
+async function join(page: Page, folder: string, mode: 'save' | 'realtime', name: string) {
   await page.evaluate(
-    async ({ folder, file, mode }) => {
+    async ({ folder, file, mode, name }) => {
       const root = await navigator.storage.getDirectory();
       const dir = await root.getDirectoryHandle(folder);
-      await (window as any).coeditTest.openFolder(dir, file, 'Aさん', { mode });
+      await (window as any).coeditTest.openFolder(dir, file, name, { mode });
     },
-    { folder, file: FILE, mode },
+    { folder, file: FILE, mode, name },
   );
   await expect(page.locator('[data-test=grid]')).toBeVisible();
 }
@@ -463,5 +469,89 @@ for (const mode of ['save', 'realtime'] as const) {
     await page.locator('[data-test=fmt-painter]').click();
     await page.keyboard.press('Escape');
     await expect(page.locator('[data-test=fmt-painter]')).not.toHaveClass(/\bon\b/);
+  });
+}
+
+/* ---------- 列の幅（見出しの境目のドラッグ・ダブルクリック。2方式とも） ---------- */
+
+for (const mode of ['save', 'realtime'] as const) {
+  test(`[${mode}] 見出しの境目で列の幅を変え、ダブルクリックで中身に合わせ、Ctrl+Z で戻し、保存に入る`, async ({ page }) => {
+    const folder = await open(page, mode);
+    // 売上シートの幅：A=14（103px）・B=10（75px）・C=10（75px）・D=12（89px）・E は標準（72px）
+    const head = (c: string) => page.locator('.grid-layer .ch', { hasText: new RegExp(`^${c}$`) });
+    const width = (c: string) => head(c).evaluate((el) => Math.round(el.getBoundingClientRect().width));
+    const border = async (c: string) => {
+      const b = (await head(c).boundingBox())!;
+      return { x: b.x + b.width - 1, y: b.y + b.height / 2 };
+    };
+    const drag = async (c: string, dx: number) => {
+      const p = await border(c);
+      await page.mouse.move(p.x, p.y);
+      await page.mouse.down();
+      await page.mouse.move(p.x + dx / 2, p.y, { steps: 3 });
+      await expect(page.locator('.col-guide')).toBeVisible();
+      await page.mouse.move(p.x + dx, p.y, { steps: 3 });
+      await page.mouse.up();
+      await expect(page.locator('.col-guide')).toHaveCount(0);
+    };
+    expect(await width('A')).toBe(103);
+
+    // ドラッグで広げる。選択は変わらない
+    await cell(page, 'B2').click();
+    await drag('A', 40);
+    await expect.poll(() => width('A')).toBe(143);
+    await expect(addr(page)).toHaveText('B2');
+    // Ctrl+Z で戻し、Ctrl+Y でやり直す
+    await page.keyboard.press('Control+z');
+    await expect.poll(() => width('A')).toBe(103);
+    await page.keyboard.press('Control+y');
+    await expect.poll(() => width('A')).toBe(143);
+
+    // B・C 列をまるごと選んで C の境目を動かすと、両方の幅が変わる
+    await head('B').click();
+    await head('C').click({ modifiers: ['Shift'] });
+    await drag('C', 20);
+    await expect.poll(() => width('B')).toBe(95);
+    await expect.poll(() => width('C')).toBe(95);
+
+    // 中身の無い列はダブルクリックで標準の幅に戻る
+    await cell(page, 'H2').click();
+    await drag('E', 30);
+    await expect.poll(() => width('E')).toBe(102);
+    let p = await border('E');
+    await page.mouse.dblclick(p.x, p.y);
+    await expect.poll(() => width('E')).toBe(72);
+    // 中身のある列は、いちばん長い中身に合わせて狭まる（D 列は「金額」・360・400・760）
+    p = await border('D');
+    await page.mouse.dblclick(p.x, p.y);
+    await expect.poll(() => width('D')).toBeLessThan(60);
+    expect(await width('D')).toBeGreaterThan(25);
+    // 中身は欠けずに見えている
+    for (const a of ['D1', 'D2', 'D4']) {
+      const over = await cell(page, a).evaluate((el) => el.scrollWidth - el.clientWidth);
+      expect(over).toBeLessThanOrEqual(0);
+    }
+
+    if (mode === 'realtime') {
+      // 相手の画面にも届く
+      const b = await page.context().newPage();
+      await b.goto('/coedit.html');
+      await join(b, folder, mode, 'Bさん');
+      const wb = (c: string) => b.locator('.grid-layer .ch', { hasText: new RegExp(`^${c}$`) }).evaluate((el) => Math.round(el.getBoundingClientRect().width));
+      await expect.poll(() => wb('A'), { timeout: 8000 }).toBe(143);
+      await expect.poll(() => wb('C')).toBe(95);
+      await b.close();
+    } else {
+      await expect(page.locator('[data-test=status]')).toHaveText(/未保存の変更 \d+ 個/);
+    }
+
+    // 保存すると .xlsx の列の幅になる
+    await page.keyboard.press('Control+s');
+    await expect(page.locator('[data-test=toast]')).toContainText('保存しました', { timeout: 10000 });
+    const r = checkXlsx(await readXlsxB64(page, folder));
+    expect(r.widths[0]).toBeCloseTo(138 / 7, 1);
+    expect(r.widths[1]).toBeCloseTo(90 / 7, 1);
+    expect(r.widths[2]).toBeCloseTo(90 / 7, 1);
+    expect(r.widths[3]).toBeLessThan(8);
   });
 }

@@ -149,7 +149,8 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
         if (out.v !== null || out.f || out.fmt) sh.set(r, c, out);
       });
     });
-    for (let c = 1; c <= Math.max(ws.columnCount, sh.maxCol); c++) {
+    // 値の無い列にも幅があることがある（ws.columns は幅などを決めた列まで）
+    for (let c = 1; c <= Math.max(ws.columnCount, sh.maxCol, ws.columns?.length ?? 0); c++) {
       const w = ws.getColumn(c).width;
       if (w) sh.colWidths.set(c, w);
     }
@@ -297,6 +298,16 @@ export function applyCells(loaded: Loaded, refs: Iterable<CellRef>, result: (ref
     }
     // numFmt の setter は共有の style を書き換えて、同じ書式の他のセルにも移るので、丸ごと差し替える
     if (cell.fmt && xc.numFmt !== cell.fmt) xc.style = { ...xc.style, numFmt: cell.fmt };
+  }
+}
+
+/** 幅を変えた列を ExcelJS のブックに当てる（標準の幅に戻した列は幅の指定を外す） */
+export function applyCols(loaded: Loaded, cols: Iterable<{ sheet: string; col: number }>) {
+  for (const c of cols) {
+    const sh = loaded.wb.sheet(c.sheet);
+    const ws = loaded.book.getWorksheet(sh?.name ?? c.sheet);
+    if (!sh || !ws) continue;
+    ws.getColumn(c.col).width = sh.colWidths.get(c.col);
   }
 }
 

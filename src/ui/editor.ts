@@ -8,7 +8,7 @@ import { displayText, unsupportedIn } from '../core/formula';
 import { type FillOut, copyCell, fillCopy, fillSeries } from '../core/fill';
 import { type Cell, type Sheet, cellToInput, isError, parseInput } from '../core/model';
 import { MergeSession } from '../core/mergeSession';
-import { type CellInput, type CellPos, type PeerPresence, type SaveResult, Session } from '../core/session';
+import { type CellInput, type CellPos, type PeerPresence, type SaveResult, MAX_COL_WIDTH, Session } from '../core/session';
 import { type FormulaRef, type PointedRef, REF_COLORS, findRefs, pointSpan, refColors } from '../core/refs';
 import { parseTsv, toTsv } from '../core/tsv';
 import { type CellStyle, type StylePatch, STYLE_KEYS, diffStyle, patchStyle, resolveColor, sameStyle, styleCss } from '../core/style';
@@ -63,6 +63,19 @@ interface Change {
   before: Snap;
   after: Snap;
 }
+/** 列の幅の変更1回分（元に戻す・やり直すの記録）。幅が undefined は標準の幅 */
+interface ColStep {
+  cols: { sheet: string; col: number; before: number | undefined; after: number | undefined }[];
+}
+/** 元に戻す・やり直すの1回分 */
+type Step = Change[] | ColStep;
+/** 列の幅の境目をつかめる幅（境目から左右にこのピクセル） */
+const GRIP = 4;
+/** ドラッグで狭められる最小の列の幅（ピクセル） */
+const MIN_COL_PX = 12;
+/** 画面のピクセルを Excel の列の幅（文字数の単位、1/256 刻み）にする。layoutCols の逆 */
+const pxToWidth = (px: number) => Math.round(((px - 5) / 7) * 256) / 256;
+const MAX_COL_PX = Math.round(MAX_COL_WIDTH * 7 + 5);
 /** ■で埋める向き */
 type FillDir = 'down' | 'up' | 'right' | 'left';
 
@@ -141,8 +154,8 @@ export class Editor {
   private pointFrom: { row: number; col: number } | null = null;
   /** 確認を待って書き込む途中の確定（セルごと） */
   private finishing = new Map<string, Promise<void>>();
-  private undoStack: Change[][] = [];
-  private redoStack: Change[][] = [];
+  private undoStack: Step[] = [];
+  private redoStack: Step[] = [];
   /** 書いている途中の Delete・貼り付け（元に戻す前に、記録が済むのを待つ） */
   private writes = new Set<Promise<unknown>>();
   /** 元に戻す・やり直すを1つずつ順に行う（続けて押しても順番が入れ替わらない） */
@@ -185,6 +198,13 @@ export class Editor {
     session.onPresence = () => {
       this.render();
       this.renderPeople();
+    };
+    session.onCols = () => {
+      if (session instanceof MergeSession) this.unsaved = session.unsavedCount > 0;
+      else this.unsaved = true;
+      this.layoutCols();
+      this.render();
+      this.refreshStatus();
     };
     if (session instanceof MergeSession) {
       session.resolveConflicts = (c) => chooseConflicts(c);
@@ -328,6 +348,12 @@ export class Editor {
     this.wrap.addEventListener('scroll', () => this.render());
     window.addEventListener('resize', () => this.render());
     this.layer.addEventListener('mousedown', (e) => this.onMouseDown(e));
+    // 列見出しの境目の上では、幅を変えられる形のカーソルにする
+    this.layer.addEventListener('mousemove', (e) => {
+      if (e.buttons) return;
+      const cur = this.colBorderAt(e) ? 'col-resize' : '';
+      if (this.layer.style.cursor !== cur) this.layer.style.cursor = cur;
+    });
     this.wrap.addEventListener('keydown', (e) => this.onGridKey(e));
     this.wrap.addEventListener('paste', (e) => void this.onPaste(e));
     this.wrap.addEventListener('copy', (e) => this.onCopy(e));
@@ -956,6 +982,13 @@ export class Editor {
     e.preventDefault();
     this.wrap.focus();
     if (this.edit) void this.finishEdit(true);
+    // 列見出しの境目：ドラッグで幅を変え、ダブルクリックで中身に合わせる（選択は変えない）
+    const border = this.colBorderAt(e);
+    if (border) {
+      if (e.detail === 2) void this.autoFitCols(border);
+      else this.startResize(border, e);
+      return true;
+    }
     if (onRow && onCol) {
       this.selectBlock({ row: 1, col: 1 }, { row: MAX_ROW, col: MAX_COL });
       return true;
@@ -991,6 +1024,128 @@ export class Editor {
     };
     window.addEventListener('mousemove', move);
     window.addEventListener('mouseup', up);
+  }
+
+  /* ---------- 列の幅 ---------- */
+
+  /** 列見出しの境目の上なら、その境目の左の列の番号（境目でなければ 0） */
+  private colBorderAt(e: MouseEvent): number {
+    const rect = this.wrap.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    if (sy < 0 || sy >= HEAD_H || sx < HEAD_W) return 0;
+    const x = sx + this.wrap.scrollLeft - HEAD_W;
+    const k = this.colAt(x);
+    if (k > 1 && x - this.colX[k - 1] <= GRIP) return k - 1;
+    if (Math.abs(this.colX[k] - x) <= GRIP) return k;
+    return 0;
+  }
+
+  /** 幅を変える列：列をまるごと選んでいて、その中の境目なら選んだ列すべて。それ以外はその列だけ */
+  private colTargets(col: number): number[] {
+    const g = this.range();
+    if (g.r1 !== 1 || g.r2 !== MAX_ROW || col < g.c1 || col > g.c2) return [col];
+    // シート全体を選んだときは、表に出している列まで（16384 列すべてには書かない）
+    const c2 = Math.min(g.c2, Math.max(this.nCols, this.sheet.maxCol));
+    const out: number[] = [];
+    for (let c = g.c1; c <= c2; c++) out.push(c);
+    return out;
+  }
+
+  /** 境目のドラッグ。動かしている間は線を出し、離したら幅を決める */
+  private startResize(col: number, e: MouseEvent) {
+    const x0 = e.clientX;
+    const w0 = this.colX[col] - this.colX[col - 1];
+    let px = w0;
+    const guide = document.createElement('div');
+    guide.className = 'col-guide';
+    const tip = document.createElement('div');
+    tip.className = 'col-tip';
+    this.wrap.append(guide, tip);
+    document.body.classList.add('col-resizing');
+    const place = () => {
+      const left = HEAD_W + this.colX[col - 1] + px;
+      guide.style.cssText = `left:${left}px;top:${this.wrap.scrollTop}px;height:${this.wrap.clientHeight}px`;
+      tip.style.cssText = `left:${left + 6}px;top:${this.wrap.scrollTop + HEAD_H + 4}px`;
+      tip.textContent = `幅: ${Math.round(pxToWidth(px) * 100) / 100}（${px} ピクセル）`;
+    };
+    place();
+    let ended = false;
+    const move = (ev: MouseEvent) => {
+      if (!(ev.buttons & 1)) return up();
+      px = Math.max(MIN_COL_PX, Math.min(MAX_COL_PX, Math.round(w0 + ev.clientX - x0)));
+      place();
+    };
+    const up = () => {
+      if (ended) return;
+      ended = true;
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+      guide.remove();
+      tip.remove();
+      document.body.classList.remove('col-resizing');
+      if (px === w0) return;
+      const width = pxToWidth(px);
+      void this.setCols(this.colTargets(col).map((c) => ({ col: c, width })));
+    };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+  }
+
+  /** 境目のダブルクリック。列の中身がちょうど入る幅にする（中身が無い列は標準の幅に戻す） */
+  private async autoFitCols(col: number) {
+    const cols = this.colTargets(col);
+    const sh = this.sheet;
+    const engine = this.session.engine;
+    const def = this.session.workbook.defaultFont;
+    // 測る文字を列ごとに集める（2列以上にまたがる結合セルは測らない。Excel と同じ）
+    const box = document.createElement('div');
+    box.style.cssText = 'left:0;top:0;visibility:hidden;pointer-events:none';
+    const items: { col: number; el: HTMLElement }[] = [];
+    for (let r = 1; r <= sh.maxRow; r++) {
+      for (const c of cols) {
+        const cell = sh.get(r, c);
+        if (!cell) continue;
+        const m = this.mergeAt(r, c);
+        if (m && m.c1 !== m.c2) continue;
+        const text = displayText(engine.value(sh, r, c).value, cell.fmt);
+        if (!text) continue;
+        const el = document.createElement('div');
+        el.className = 'c';
+        el.style.cssText = 'display:block;width:max-content;white-space:nowrap;' + styleCss(sh.style(r, c), false, def);
+        el.textContent = text;
+        box.appendChild(el);
+        items.push({ col: c, el });
+      }
+    }
+    const widest = new Map<number, number>();
+    if (items.length) {
+      this.layer.appendChild(box);
+      // まとめて置いてから測る（1つずつ測ると、そのたびに配置を計算し直して遅い）
+      for (const it of items) widest.set(it.col, Math.max(widest.get(it.col) ?? 0, Math.ceil(it.el.getBoundingClientRect().width)));
+      box.remove();
+    }
+    await this.setCols(
+      cols.map((c) => {
+        const w = widest.get(c);
+        return { col: c, width: w ? pxToWidth(Math.max(MIN_COL_PX, Math.min(MAX_COL_PX, w + 1))) : undefined };
+      }),
+    );
+  }
+
+  /** 今のシートの列の幅を変えて、元に戻せるよう記録する */
+  private async setCols(items: { col: number; width: number | undefined }[]) {
+    const sh = this.sheet;
+    const cols = items.map((it) => ({ sheet: sh.name, col: it.col, before: sh.colWidths.get(it.col), after: it.width })).filter((x) => x.before !== x.after);
+    if (!cols.length) return;
+    try {
+      await this.track(async () => {
+        await this.session.setColWidths(cols.map((x) => ({ sheet: x.sheet, col: x.col, width: x.after })));
+        this.recordStep({ cols });
+      });
+    } catch (e) {
+      this.toast(`列の幅を変えられませんでした: ${e instanceof Error ? e.message : String(e)}`, 5000);
+    }
   }
 
   private onMouseDown(e: MouseEvent) {
@@ -1421,9 +1576,12 @@ export class Editor {
   /** 自分の1回の操作を記録する。新しい操作をしたら、やり直しの記録は捨てる */
   private record(changes: Change[]) {
     const c = changes.filter((x) => snapKey(x.before) !== snapKey(x.after));
-    if (!c.length) return;
+    if (c.length) this.recordStep(c);
+  }
+
+  private recordStep(s: Step) {
     this.recordGen++;
-    this.undoStack.push(c);
+    this.undoStack.push(s);
     if (this.undoStack.length > UNDO_LIMIT) this.undoStack.shift();
     this.redoStack = [];
   }
@@ -1460,6 +1618,7 @@ export class Editor {
       this.toast(redo ? 'やり直す操作はありません' : '元に戻す操作はありません', 2000);
       return;
     }
+    if (!Array.isArray(c)) return this.undoCols(c, redo, from, to);
     const done: Change[] = [];
     const writes: CellInput[] = [];
     let changed = 0;
@@ -1526,6 +1685,31 @@ export class Editor {
     if (locked) msg.push(`他の人が編集中のセル ${locked} 個`);
     if (msg.length) this.toast(`${msg.join('と、')}は${redo ? 'やり直し' : '元に戻し'}ませんでした`, 5000);
     else if (!done.length) this.toast(`${redo ? 'やり直せる' : '元に戻せる'}セルはありませんでした`, 3000);
+  }
+
+  /** 列の幅を元に戻す・やり直す。自分の後に他の人が幅を変えた列は戻さない */
+  private async undoCols(step: ColStep, redo: boolean, from: Step[], to: Step[]) {
+    const done: ColStep['cols'] = [];
+    let changed = 0;
+    for (const x of step.cols) {
+      const exp = redo ? x.before : x.after;
+      const cur = this.session.workbook.sheet(x.sheet)?.colWidths.get(x.col);
+      if (cur === exp) done.push(x);
+      else changed++;
+    }
+    if (done.length) {
+      const gen = this.recordGen;
+      try {
+        await this.session.setColWidths(done.map((x) => ({ sheet: x.sheet, col: x.col, width: redo ? x.after : x.before })));
+      } catch (e) {
+        from.push(step);
+        this.toast(`${redo ? 'やり直せ' : '元に戻せ'}ませんでした: ${e instanceof Error ? e.message : String(e)}`, 5000);
+        return;
+      }
+      if (redo || gen === this.recordGen) to.push({ cols: done });
+    }
+    if (changed) this.toast(`他の人が後から幅を変えた列（${changed} 列）は${redo ? 'やり直し' : '元に戻し'}ませんでした`, 5000);
+    else if (!done.length) this.toast(`${redo ? 'やり直せる' : '元に戻せる'}列はありませんでした`, 3000);
   }
 
   /** 範囲の中身を消す（表示形式は残す。Excel の Delete と同じ） */

@@ -4,7 +4,7 @@ import ExcelJS from 'exceljs';
 import { Engine } from '../../src/core/formula';
 import { dateToSerial } from '../../src/core/format';
 import { parseInput } from '../../src/core/model';
-import { applyCells, inspect, refreshResults, readXlsx, writeXlsx, zipEntryNames } from '../../src/core/xlsxio';
+import { applyCells, applyCols, inspect, refreshResults, readXlsx, writeXlsx, zipEntryNames } from '../../src/core/xlsxio';
 
 const border = { style: 'thin' as const, color: { argb: 'FF000000' } };
 
@@ -140,6 +140,25 @@ describe('xlsx の読み書き', () => {
     const again = await readXlsx('往復テスト.xlsx', out);
     expect(again.wb.sheet('売上')!.get(7, 1)).toMatchObject({ v: dateToSerial(2026, 1, 5) });
     expect(new Engine(again.wb).value(again.wb.sheet('売上')!, 7, 2).value).toBe('林檎×5');
+  });
+
+  it('列の幅を変えて書き戻すと、幅が残り、標準に戻した列は幅の指定が外れる', async () => {
+    const loaded = await readXlsx('sample.xlsx', await makeSample());
+    const s = loaded.wb.sheet('売上')!;
+    s.colWidths.delete(1); // 18 → 標準
+    s.colWidths.set(3, 25.5);
+    applyCols(loaded, [
+      { sheet: '売上', col: 1 },
+      { sheet: '売上', col: 3 },
+    ]);
+    const again = await readXlsx('往復.xlsx', await writeXlsx(loaded));
+    const t = again.wb.sheet('売上')!;
+    expect(t.colWidths.get(1)).toBeUndefined();
+    expect(t.colWidths.get(3)).toBe(25.5);
+    // 2回目の保存でも変わらない（標準に戻した列が残らない）
+    const third = await readXlsx('往復.xlsx', await writeXlsx(again));
+    expect(third.wb.sheet('売上')!.colWidths.get(1)).toBeUndefined();
+    expect(third.wb.sheet('売上')!.get(1, 1)).toMatchObject({ v: '品名' });
   });
 });
 

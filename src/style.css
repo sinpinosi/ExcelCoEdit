@@ -647,6 +647,30 @@ button:disabled {
   height: 22px;
   line-height: 21px;
 }
+/* 列の幅のドラッグ中の線と幅の表示 */
+.col-guide {
+  position: absolute;
+  width: 0;
+  border-left: 1px dashed var(--accent);
+  z-index: 6;
+  pointer-events: none;
+}
+.col-tip {
+  position: absolute;
+  z-index: 6;
+  pointer-events: none;
+  padding: 2px 6px;
+  font-size: 12px;
+  white-space: nowrap;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15);
+}
+body.col-resizing,
+body.col-resizing * {
+  cursor: col-resize !important;
+}
 .ch.on,
 .rh.on {
   background: var(--head-on);

@@ -622,3 +622,78 @@ describe('書式の保存（save 方式）', () => {
     expect(await a.hasUnsaved()).toBe(false);
   });
 });
+
+describe('列の幅（save 方式）', () => {
+  const fileWidth = async (root: MemDir, col: number) => {
+    const f = await root.read('売上.xlsx');
+    return (await readXlsx('売上.xlsx', f!.bytes)).wb.sheet('S')!.colWidths.get(col);
+  };
+  const width = (s: Session, col: number) => s.workbook.sheet('S')!.colWidths.get(col);
+
+  it('幅だけ変えても未保存になり、保存すると書く。元の幅に戻したら未保存でなくなる', async () => {
+    const { root, sessions: [a] } = await setupSave(1);
+    await a.setColWidths([{ sheet: 'S', col: 1, width: 20 }]);
+    expect(a.unsavedCount).toBe(1);
+    await a.setColWidths([{ sheet: 'S', col: 1, width: undefined }]);
+    expect(await a.hasUnsaved()).toBe(false);
+    await a.setColWidths([{ sheet: 'S', col: 2, width: 14 }]);
+    expect(await a.save()).toMatchObject({ ok: true });
+    expect(await fileWidth(root, 2)).toBe(14);
+    expect(await a.hasUnsaved()).toBe(false);
+  });
+
+  it('別の列の幅は両方残り、同じ列は後から保存した人の幅になる。セルの変更とも合わせる', async () => {
+    const { root, sessions: [a, b], later } = await setupSave();
+    await a.setColWidths([
+      { sheet: 'S', col: 1, width: 20 },
+      { sheet: 'S', col: 2, width: 25 },
+    ]);
+    expect(await a.save()).toMatchObject({ ok: true });
+    later();
+    b.resolveConflicts = async () => {
+      throw new Error('聞かないはず');
+    };
+    await b.setColWidths([
+      { sheet: 'S', col: 2, width: 30 },
+      { sheet: 'S', col: 3, width: 12 },
+    ]);
+    await b.commit(P(2, 1), '20');
+    expect(await b.save()).toMatchObject({ ok: true });
+    expect(await fileWidth(root, 1)).toBe(20);
+    expect(await fileWidth(root, 2)).toBe(30);
+    expect(await fileWidth(root, 3)).toBe(12);
+    expect(await fileVal(root, 'A2')).toBe(20);
+    expect(width(b, 1)).toBe(20);
+    expect(await b.hasUnsaved()).toBe(false);
+  });
+
+  it('相手と同じ幅にしていたら書くものは無く、相手の変更を読み直すだけ', async () => {
+    const { sessions: [a, b], later } = await setupSave();
+    await a.setColWidths([{ sheet: 'S', col: 1, width: 20 }]);
+    expect(await a.save()).toMatchObject({ ok: true });
+    later();
+    await b.setColWidths([{ sheet: 'S', col: 1, width: 20 }]);
+    expect(await b.save()).toMatchObject({ ok: false, reason: 'nothing' });
+    expect(await b.hasUnsaved()).toBe(false);
+  });
+
+  it('書いている間に変えた幅は、未保存のまま残る', async () => {
+    const { root, sessions: [a] } = await setupSave(1);
+    await a.setColWidths([{ sheet: 'S', col: 1, width: 20 }]);
+    const orig = root.write.bind(root);
+    let once = false;
+    root.write = async (name, bytes) => {
+      if (name === '売上.xlsx' && !once) {
+        once = true;
+        await a.setColWidths([{ sheet: 'S', col: 1, width: 40 }]);
+      }
+      return orig(name, bytes);
+    };
+    expect(await a.save()).toMatchObject({ ok: true });
+    expect(await fileWidth(root, 1)).toBe(20);
+    expect(await a.hasUnsaved()).toBe(true);
+    root.write = orig;
+    expect(await a.save()).toMatchObject({ ok: true });
+    expect(await fileWidth(root, 1)).toBe(40);
+  });
+});

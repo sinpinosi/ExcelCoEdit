@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import ExcelJS from 'exceljs';
 import { MemDir, toBytes } from '../../src/core/fs';
 import { Session } from '../../src/core/session';
+import { readXlsx } from '../../src/core/xlsxio';
 
 /** みんなで共有する「ファイルサーバの時計」 */
 function world() {
@@ -638,5 +639,62 @@ describe('書式の共同編集（realtime 方式）', () => {
     expect(style(b, 5, 1)).toBeUndefined();
     expect(val(b, 6, 1)).toBe(3);
     expect(style(b, 6, 1)).toBeUndefined();
+  });
+});
+
+describe('列の幅（realtime 方式）', () => {
+  const width = (s: Session, col: number) => s.workbook.sheet('S')!.colWidths.get(col);
+
+  it('幅の変更が相手に届き、同じ列は後から変えた人の幅になる。保存すると .xlsx に残る', async () => {
+    const { root, t, sessions: [a, b] } = await setup(['a', 'b']);
+    let cols = 0;
+    b.onCols = () => cols++;
+    await a.setColWidths([
+      { sheet: 'S', col: 1, width: 20 },
+      { sheet: 'S', col: 2, width: 15 },
+    ]);
+    expect(width(a, 1)).toBe(20);
+    await b.tick();
+    expect(width(b, 1)).toBe(20);
+    expect(width(b, 2)).toBe(15);
+    expect(cols).toBe(1);
+    t.now += 1000;
+    await b.setColWidths([{ sheet: 'S', col: 1, width: 30 }]);
+    await a.tick();
+    expect(width(a, 1)).toBe(30);
+    // 標準の幅に戻す
+    await a.setColWidths([{ sheet: 'S', col: 2, width: undefined }]);
+    await b.tick();
+    expect(width(b, 2)).toBeUndefined();
+    expect(await a.hasUnsaved()).toBe(true);
+    expect((await a.save()).ok).toBe(true);
+    const f = (await root.read('売上.xlsx'))!;
+    const sh = (await readXlsx('売上.xlsx', f.bytes)).wb.sheet('S')!;
+    expect(sh.colWidths.get(1)).toBe(30);
+    expect(sh.colWidths.get(2)).toBeUndefined();
+    // 保存後に開いた人は、保存済みの幅の記録を二重に当てない
+    const c = new Session({ dir: root, fileName: '売上.xlsx', id: 'c', name: 'C', sleep: async () => {} });
+    await c.open();
+    expect(width(c, 1)).toBe(30);
+    expect(await c.hasUnsaved()).toBe(false);
+  });
+
+  it('範囲外の幅・無いシートは書かない。列幅の記録は、セルの記録として読まれない', async () => {
+    const { root, sessions: [a, b] } = await setup(['a', 'b']);
+    await a.setColWidths([
+      { sheet: 'S', col: 1, width: 0 },
+      { sheet: 'S', col: 1, width: 300 },
+      { sheet: 'S', col: 0, width: 10 },
+    ]);
+    expect(width(a, 1)).toBeUndefined();
+    await a.setColWidths([{ sheet: 'S', col: 3, width: 12 }]);
+    await b.tick();
+    expect(width(b, 3)).toBe(12);
+    // 記録の行に row が無い（古い版の validPos で捨てられる）
+    const ops = await (await (await root.getDir('売上.xlsx.coedit')).getDir('ops')).read('a.jsonl');
+    const lines = new TextDecoder().decode(ops!.bytes).trim().split('\n').map((l) => JSON.parse(l));
+    expect(lines).toEqual([expect.objectContaining({ sheet: 'S', col: 3, width: 12 })]);
+    expect(lines[0].row).toBeUndefined();
+    expect(val(b, 1, 3)).toBe('見出し');
   });
 });

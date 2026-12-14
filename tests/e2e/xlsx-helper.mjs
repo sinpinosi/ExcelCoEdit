@@ -30,6 +30,7 @@ if (cmd === 'make') {
       D4: ws.getCell('D4').value,
       bold: !!ws.getRow(1).font?.bold,
       merged: wb.getWorksheet('メモ').getCell('A2').isMerged,
+      widths: [1, 2, 3, 4, 5, 6].map((c) => ws.getColumn(c).width ?? null),
     }),
   );
 }
