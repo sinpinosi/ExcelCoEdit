@@ -549,6 +549,102 @@ button:disabled {
 .flt-menu .btns .ok {
   min-width: 56px;
 }
+.flt-menu label[hidden] {
+  display: none;
+}
+/* メニューの項目（並べ替え・色・条件） */
+.flt-menu .mi {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 6px;
+  border: none;
+  background: none;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+  border-radius: 3px;
+}
+.flt-menu .mi:hover:not(:disabled) {
+  background: #e8eef7;
+}
+.flt-menu .mi:disabled {
+  color: #aaa;
+  cursor: default;
+}
+.flt-menu .mi.on {
+  background: #dce8f8;
+  font-weight: 600;
+}
+.flt-menu .mi.sub span {
+  margin-left: auto;
+  color: var(--sub);
+}
+.flt-menu hr {
+  border: none;
+  border-top: 1px solid #e2e2e2;
+  margin: 4px 0;
+}
+.flt-menu .sh {
+  margin: 6px 0 2px;
+  color: var(--sub);
+  font-size: 11px;
+}
+.flt-menu .chip {
+  display: inline-block;
+  width: 16px;
+  height: 14px;
+  border: 1px solid #bbb;
+  flex: none;
+  text-align: center;
+  line-height: 13px;
+  font-weight: 700;
+}
+.flt-menu .chip.font {
+  border-color: transparent;
+}
+.flt-menu .search {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 6px 0 2px;
+  padding: 3px 6px;
+}
+.flt-menu .rule {
+  display: flex;
+  gap: 4px;
+  margin: 4px 0;
+}
+.flt-menu .rule select {
+  flex: 1 1 55%;
+  min-width: 0;
+}
+.flt-menu .rule input {
+  flex: 1 1 45%;
+  min-width: 0;
+}
+.flt-menu .join {
+  display: flex;
+  gap: 12px;
+}
+.flt-menu .join label {
+  display: inline-block;
+}
+.flt-menu .hint {
+  color: var(--sub);
+  font-size: 11px;
+  margin: 4px 0 8px;
+  white-space: normal;
+}
+.flt-menu .top {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  margin-bottom: 4px;
+}
+.flt-menu .top input {
+  width: 48px;
+}
 .rh.flt {
   color: #1a5fb4;
 }

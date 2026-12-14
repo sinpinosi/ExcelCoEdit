@@ -223,3 +223,18 @@ test('Ctrl+Z は自分の操作だけを戻し、後から B が書き換えた�
   await expect(cell(b, 'F2')).toHaveText('', { timeout: 4000 });
   await expect(cell(b, 'F2')).toHaveCSS('font-weight', '700');
 });
+
+test('B が表の中のセルを編集中なら、A の並べ替えは止まる', async () => {
+  await cell(b, 'A3').dblclick();
+  await expect(b.locator('[data-test=cell-input]')).not.toHaveClass(/pending/, { timeout: 4000 });
+  await expect(cell(a, 'A3')).toHaveAttribute('data-locked-by', 'Bさん', { timeout: 3000 });
+
+  await cell(a, 'A2').click();
+  await a.keyboard.press('Control+Shift+L');
+  await a.locator('.flt-btn[data-col="1"]').click();
+  await a.locator('[data-test=flt-menu] [data-test=sort-asc]').click();
+  await expect(a.locator('[data-test=toast]').last()).toContainText('ほかの人が編集中のため、並べ替えませんでした');
+  await expect(cell(a, 'A2')).toHaveText('りんご');
+  await expect(cell(a, 'A3')).toHaveText('みかん');
+  await expect(cell(b, 'A2')).toHaveText('りんご');
+});

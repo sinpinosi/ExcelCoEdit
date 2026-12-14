@@ -4,7 +4,22 @@
  */
 import { colToName, toAddr } from '../core/addr';
 import { type Rect, overlaps, parseRange, rangeText } from '../core/cellMerge';
-import { type FilterState, columnValues, currentRegion, extendBottom, hiddenRows } from '../core/filter';
+import {
+  type ColCond,
+  type ColorTarget,
+  type FilterState,
+  type Look,
+  type RuleOp,
+  type SortKey,
+  cloneCond,
+  columnColors,
+  columnValues,
+  currentRegion,
+  extendBottom,
+  hiddenRows,
+  isNumberColumn,
+  sortOrder,
+} from '../core/filter';
 import { formatNumber } from '../core/format';
 import { displayText, unsupportedIn } from '../core/formula';
 import { type FillOut, copyCell, fillCopy, fillSeries } from '../core/fill';
@@ -90,7 +105,7 @@ interface FilterStep {
 type Step = Change[] | ColStep | RowStep | MergeStep | FilterStep;
 /** フィルターの状態を写す（記録が後の変更で書き換わらないように） */
 const cloneFilter = (st: FilterState | null | undefined): FilterState | null =>
-  st ? { ...st, conds: new Map([...st.conds].map(([c, v]) => [c, new Set(v)])), hidden: new Set(st.hidden) } : null;
+  st ? { ...st, conds: new Map([...st.conds].map(([c, v]) => [c, cloneCond(v)])), hidden: new Set(st.hidden) } : null;
 /** 列の幅の境目をつかめる幅（境目から左右にこのピクセル） */
 const GRIP = 4;
 /** ドラッグで狭められる最小の列の幅（ピクセル） */
@@ -2507,7 +2522,7 @@ export class Editor {
     const st = this.flt();
     if (st && recompute) {
       this.growFilter();
-      st.hidden = hiddenRows(st, this.shownText);
+      st.hidden = hiddenRows(st, this.look);
     }
     this.layoutRows();
     // 選んでいるセルが隠れたら、表の見出しへ移す
@@ -2544,7 +2559,71 @@ export class Editor {
     this.setFilter({ header: g.r1, c1: g.c1, c2: g.c2, r2: g.r2, conds: new Map(), hidden: new Set() });
   }
 
-  /** 列 col の値の一覧を出す（もう一度押したら閉じる） */
+  /** 色・数でのフィルター・並べ替えに使う、セルの見え方 */
+  private get look(): Look {
+    return {
+      text: this.shownText,
+      num: (r, c) => {
+        const v = this.session.engine.value(this.sheet, r, c).value;
+        return typeof v === 'number' ? v : null;
+      },
+      style: (r, c) => this.sheet.style(r, c),
+    };
+  }
+
+  /**
+   * 表のデータ行を、列 col で並べ替える（見えている行だけ。隠れている行は動かさない。Excel と同じ）。
+   * セルの中身と書式を書き換えるので、保存と共同編集に流れ、Ctrl+Z で戻せる
+   */
+  private async sortBy(col: number, key: SortKey) {
+    this.fltMenu.hidden = true;
+    this.wrap.focus();
+    if (this.edit) await this.finishEdit(true);
+    await this.settled();
+    const st = this.flt();
+    if (!st) return;
+    this.growFilter();
+    const area = { r1: st.header + 1, c1: st.c1, r2: st.r2, c2: st.c2 };
+    if (area.r2 < area.r1) return;
+    if (this.merges.some((m) => overlaps(m, area))) {
+      this.toast('並べ替える範囲に結合したセルがあるため、並べ替えませんでした（結合を解除してから並べ替えてください）', 6000);
+      return;
+    }
+    const rows: number[] = [];
+    for (let r = area.r1; r <= area.r2; r++) if (!this.hid(r)) rows.push(r);
+    const order = sortOrder(rows, this.look, col, key);
+    const items: CellInput[] = [];
+    rows.forEach((t, i) => {
+      const s = order[i];
+      if (s === t) return;
+      for (let c = area.c1; c <= area.c2; c++) {
+        const o = copyCell(this.sheet.get(s, c), t - s, 0);
+        const now = copyCell(this.sheet.get(t, c), 0, 0);
+        const style = diffStyle(this.sheet.style(t, c), this.sheet.style(s, c));
+        // 中身も書式も変わらないセルは書かない（共同編集の衝突を減らす）
+        if (o.input === now.input && (o.fmt ?? 'General') === (now.fmt ?? 'General') && !style) continue;
+        items.push({ pos: this.pos(t, c), input: o.input, fmt: o.fmt ?? 'General', ...(style ? { style } : {}) });
+      }
+    });
+    if (!items.length) {
+      this.toast('すでにこの順に並んでいます');
+      return;
+    }
+    if (items.length > FILL_LIMIT) {
+      this.toast(`表が大きすぎるため並べ替えませんでした（${FILL_LIMIT.toLocaleString()} セルまで）`, 5000);
+      return;
+    }
+    const busy = items.find((it) => this.session.lockedBy(it.pos));
+    if (busy) {
+      this.toast(`並べ替える範囲の ${toAddr(busy.pos.row, busy.pos.col)} を、ほかの人が編集中のため、並べ替えませんでした`, 6000);
+      return;
+    }
+    const skipped = await this.quickSetMany(items);
+    if (skipped) this.toast(`編集中のセル ${skipped} 個は並べ替えられませんでした`, 5000);
+    this.render();
+  }
+
+  /** 列 col のメニュー（並べ替え・色フィルター・テキスト／数値フィルター・値の一覧）を出す。もう一度押したら閉じる */
   private openFilterMenu(col: number, btn: HTMLElement) {
     const m = this.fltMenu;
     const st = this.flt();
@@ -2554,72 +2633,224 @@ export class Editor {
       return;
     }
     this.palette.hidden = true;
-    const values = columnValues(st, this.shownText, col);
-    const allow = st.conds.get(col);
-    const on = (v: string) => !allow || allow.has(v);
     m.dataset.col = String(col);
-    m.innerHTML = `
-      <div class="fh">${esc(colToName(col))} 列の値</div>
-      <label class="all"><input type="checkbox" data-test="flt-all" /> (すべて選択)</label>
-      <div class="vals">${values
-        .map((v, i) => `<label><input type="checkbox" data-i="${i}" ${on(v) ? 'checked' : ''} /> ${v === '' ? '<span class="blank">(空白セル)</span>' : esc(v)}</label>`)
-        .join('')}</div>
-      <div class="btns">
-        <button class="clear" data-test="flt-clear" ${allow ? '' : 'disabled'}>この列の絞り込みをやめる</button>
-        <button class="ok" data-test="flt-ok">OK</button>
-      </div>`;
-    const all = m.querySelector<HTMLInputElement>('.all input')!;
-    const boxes = [...m.querySelectorAll<HTMLInputElement>('.vals input')];
-    const ok = m.querySelector<HTMLButtonElement>('.ok')!;
-    const sync = () => {
-      const n = boxes.filter((b) => b.checked).length;
-      all.checked = n === boxes.length;
-      all.indeterminate = n > 0 && n < boxes.length;
-      ok.disabled = n === 0;
-    };
-    sync();
-    all.addEventListener('change', () => {
-      for (const b of boxes) b.checked = all.checked;
-      sync();
-    });
-    for (const b of boxes) b.addEventListener('change', sync);
+    const look = this.look;
+    const cond = st.conds.get(col);
+    const name = colToName(col);
+    const numeric = isNumberColumn(st, look, col);
+    const fills = columnColors(st, look, col, 'fill');
+    const fonts = columnColors(st, look, col, 'color');
+    const hasColor = (list: (string | null)[]) => list.some((c) => c !== null);
+    const anyColor = hasColor(fills) || hasColor(fonts);
     const close = () => {
       m.hidden = true;
       this.wrap.focus();
     };
-    ok.addEventListener('click', () => {
-      const picked = boxes.filter((b) => b.checked).map((b) => values[Number(b.dataset.i)]);
-      const next = cloneFilter(st)!;
-      if (picked.length === values.length) next.conds.delete(col);
-      else {
-        // 一覧に出ていない値（ほかの列の条件で隠れていた行の値）は、これまでの条件のままにする
-        const keep = allow ? [...allow].filter((v) => !values.includes(v)) : [];
-        next.conds.set(col, new Set([...keep, ...picked]));
-      }
+    /** 条件を変えて閉じる（null ならこの列の条件を外す） */
+    const apply = (next: ColCond | null) => {
+      const s2 = cloneFilter(st)!;
+      if (next) s2.conds.set(col, next);
+      else s2.conds.delete(col);
       close();
-      this.setFilter(next);
-    });
-    m.querySelector('.clear')!.addEventListener('click', () => {
-      const next = cloneFilter(st)!;
-      next.conds.delete(col);
-      close();
-      this.setFilter(next);
-    });
-    m.addEventListener('keydown', (e) => {
+      this.setFilter(s2);
+    };
+    const place = () => {
+      const r = btn.getBoundingClientRect();
+      const host = (m.parentElement ?? this.el).getBoundingClientRect();
+      m.hidden = false;
+      m.style.left = `${Math.max(4, Math.min(r.right - host.left - m.offsetWidth, host.width - m.offsetWidth - 4))}px`;
+      m.style.top = `${r.bottom - host.top + 2}px`;
+    };
+    m.onkeydown = (e) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         close();
-      } else if (e.key === 'Enter' && !ok.disabled) {
-        e.preventDefault();
-        ok.click();
+      } else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) {
+        const ok = m.querySelector<HTMLButtonElement>('.btns .ok');
+        if (ok && !ok.disabled) {
+          e.preventDefault();
+          ok.click();
+        }
       }
-    });
-    const r = btn.getBoundingClientRect();
-    const host = (m.parentElement ?? this.el).getBoundingClientRect();
-    m.hidden = false;
-    m.style.left = `${Math.max(4, Math.min(r.right - host.left - m.offsetWidth, host.width - m.offsetWidth - 4))}px`;
-    m.style.top = `${r.bottom - host.top + 2}px`;
-    ok.focus();
+    };
+
+    /** 色の一覧（並べ替え・フィルターで共通）。pick に選んだ色を渡す */
+    const colorPanel = (title: string, pick: (target: ColorTarget, color: string | null) => void, test: string) => {
+      const sw = (target: ColorTarget, list: (string | null)[]) =>
+        list
+          .map((c, i) => {
+            const on = cond?.kind === 'color' && test === 'flt' && cond.target === target && cond.color === c ? ' on' : '';
+            const label = c ?? (target === 'fill' ? '塗りつぶしなし' : '自動');
+            const chip = target === 'fill' ? `<span class="chip" style="background:${c ?? 'transparent'}"></span>` : `<span class="chip font" style="color:${c ?? '#000'}">A</span>`;
+            return `<button class="mi${on}" data-test="${test}-${target}-${i}" data-t="${target}" data-i="${i}">${chip}${esc(label)}</button>`;
+          })
+          .join('');
+      m.innerHTML = `
+        <div class="fh">${esc(name)} 列：${title}</div>
+        ${hasColor(fills) ? `<div class="sh">セルの色で</div>${sw('fill', fills)}` : ''}
+        ${hasColor(fonts) ? `<div class="sh">フォントの色で</div>${sw('color', fonts)}` : ''}
+        <div class="btns"><button class="back">戻る</button></div>`;
+      for (const b of m.querySelectorAll<HTMLButtonElement>('button[data-t]')) {
+        b.addEventListener('click', () => {
+          const t = b.dataset.t as ColorTarget;
+          pick(t, (t === 'fill' ? fills : fonts)[Number(b.dataset.i)]);
+        });
+      }
+      m.querySelector('.back')!.addEventListener('click', main);
+      m.querySelector<HTMLButtonElement>('button[data-t]')?.focus();
+    };
+
+    /** テキスト・数値フィルター（2つの条件）。数の列ではトップテン・平均も出す */
+    const customPanel = () => {
+      const textOps: [RuleOp, string][] = [
+        ['eq', '指定の値に等しい'],
+        ['ne', '指定の値に等しくない'],
+        ['begins', '指定の値で始まる'],
+        ['nbegins', '指定の値で始まらない'],
+        ['ends', '指定の値で終わる'],
+        ['nends', '指定の値で終わらない'],
+        ['has', '指定の値を含む'],
+        ['nhas', '指定の値を含まない'],
+      ];
+      const numOps: [RuleOp, string][] = [
+        ['gt', 'より大きい'],
+        ['ge', '以上'],
+        ['lt', 'より小さい'],
+        ['le', '以下'],
+      ];
+      const ops = numeric ? [...textOps.slice(0, 2), ...numOps, ...textOps.slice(2)] : [...textOps, ...numOps];
+      const cur = cond?.kind === 'custom' ? cond : null;
+      const opts = (sel: RuleOp | '', none: boolean) =>
+        (none ? `<option value="">（なし）</option>` : '') + ops.map(([v, l]) => `<option value="${v}" ${v === sel ? 'selected' : ''}>${l}</option>`).join('');
+      const top = cond?.kind === 'top' ? cond : null;
+      m.innerHTML = `
+        <div class="fh">${esc(name)} 列：${numeric ? '数値' : 'テキスト'}フィルター</div>
+        <div class="rule"><select class="op1" data-test="flt-op1">${opts(cur?.a.op ?? (numeric ? 'gt' : 'has'), false)}</select><input class="v1" data-test="flt-v1" value="${esc(cur?.a.v ?? '')}" /></div>
+        <div class="join"><label><input type="radio" name="flt-join" value="and" ${cur?.or ? '' : 'checked'} /> かつ</label><label><input type="radio" name="flt-join" value="or" data-test="flt-or" ${cur?.or ? 'checked' : ''} /> または</label></div>
+        <div class="rule"><select class="op2" data-test="flt-op2">${opts(cur?.b?.op ?? '', true)}</select><input class="v2" data-test="flt-v2" value="${esc(cur?.b?.v ?? '')}" /></div>
+        <div class="hint">? は任意の1文字、* は任意の文字列（「等しい」「等しくない」で使えます）</div>
+        ${
+          numeric
+            ? `<div class="sh">そのほか</div>
+        <div class="top"><select class="tb" data-test="flt-top-dir"><option value="top">上位</option><option value="bottom" ${top?.bottom ? 'selected' : ''}>下位</option></select><input class="tn" type="number" min="1" max="500" value="${top?.n ?? 10}" data-test="flt-top-n" /><select class="tu"><option value="items">項目</option><option value="percent" ${top?.percent ? 'selected' : ''}>パーセント</option></select><button class="tok" data-test="flt-top">トップテン</button></div>
+        <button class="mi${cond?.kind === 'avg' && !cond.below ? ' on' : ''}" data-test="flt-above">平均より上</button>
+        <button class="mi${cond?.kind === 'avg' && cond.below ? ' on' : ''}" data-test="flt-below">平均より下</button>`
+            : ''
+        }
+        <div class="btns"><button class="back">戻る</button><button class="ok" data-test="flt-custom-ok">OK</button></div>`;
+      const q = <T extends HTMLElement>(s: string) => m.querySelector<T>(s)!;
+      const v1 = q<HTMLInputElement>('.v1');
+      const ok = q<HTMLButtonElement>('.ok');
+      const sync = () => (ok.disabled = v1.value.trim() === '' && !/^n?(eq|ne)$/.test(q<HTMLSelectElement>('.op1').value));
+      v1.addEventListener('input', sync);
+      q('.op1').addEventListener('change', sync);
+      sync();
+      ok.addEventListener('click', () => {
+        const op2 = q<HTMLSelectElement>('.op2').value as RuleOp | '';
+        apply({
+          kind: 'custom',
+          a: { op: q<HTMLSelectElement>('.op1').value as RuleOp, v: v1.value.trim() },
+          ...(op2 ? { b: { op: op2, v: q<HTMLInputElement>('.v2').value.trim() } } : {}),
+          ...(op2 && q<HTMLInputElement>('input[value="or"]').checked ? { or: true } : {}),
+        });
+      });
+      if (numeric) {
+        q('.tok').addEventListener('click', () => {
+          const n = Math.round(Number(q<HTMLInputElement>('.tn').value));
+          const percent = q<HTMLSelectElement>('.tu').value === 'percent';
+          if (!(n >= 1 && n <= (percent ? 100 : 500))) {
+            this.toast(percent ? '1 から 100 までの数を入れてください' : '1 から 500 までの数を入れてください', 4000);
+            return;
+          }
+          apply({ kind: 'top', n, ...(q<HTMLSelectElement>('.tb').value === 'bottom' ? { bottom: true } : {}), ...(percent ? { percent: true } : {}) });
+        });
+        q('[data-test="flt-above"]').addEventListener('click', () => apply({ kind: 'avg' }));
+        q('[data-test="flt-below"]').addEventListener('click', () => apply({ kind: 'avg', below: true }));
+      }
+      q('.back').addEventListener('click', main);
+      v1.focus();
+    };
+
+    /** 最初の画面：並べ替え・色・条件・検索欄・値の一覧 */
+    const main = () => {
+      const values = columnValues(st, look, col);
+      const allow = cond?.kind === 'values' ? cond.allow : null;
+      const on = (v: string) => !allow || allow.has(v);
+      const kindName = cond ? { values: '', color: '色フィルター', custom: numeric ? '数値フィルター' : 'テキストフィルター', top: 'トップテン', avg: '平均' }[cond.kind] : '';
+      m.innerHTML = `
+        <div class="fh">${esc(name)} 列${kindName ? `（${kindName}で絞り込み中）` : ''}</div>
+        <button class="mi" data-test="sort-asc">${numeric ? '小さい順' : '昇順'}で並べ替え</button>
+        <button class="mi" data-test="sort-desc">${numeric ? '大きい順' : '降順'}で並べ替え</button>
+        <button class="mi sub" data-test="sort-color" ${anyColor ? '' : 'disabled'}>色で並べ替え<span>▸</span></button>
+        <hr />
+        <button class="mi" data-test="flt-clear" ${cond ? '' : 'disabled'}>「${esc(name)}」の絞り込みをやめる</button>
+        <button class="mi sub" data-test="flt-color" ${anyColor ? '' : 'disabled'}>色フィルター<span>▸</span></button>
+        <button class="mi sub" data-test="flt-custom">${numeric ? '数値' : 'テキスト'}フィルター<span>▸</span></button>
+        <input class="search" type="search" placeholder="検索" data-test="flt-search" />
+        <label class="all"><input type="checkbox" data-test="flt-all" /> (すべて選択)</label>
+        <div class="vals">${values
+          .map((v, i) => `<label><input type="checkbox" data-i="${i}" ${on(v) ? 'checked' : ''} /> ${v === '' ? '<span class="blank">(空白セル)</span>' : esc(v)}</label>`)
+          .join('')}</div>
+        <div class="btns"><button class="cancel">キャンセル</button><button class="ok" data-test="flt-ok">OK</button></div>`;
+      const all = m.querySelector<HTMLInputElement>('.all input')!;
+      const boxes = [...m.querySelectorAll<HTMLInputElement>('.vals input')];
+      const search = m.querySelector<HTMLInputElement>('.search')!;
+      const ok = m.querySelector<HTMLButtonElement>('.ok')!;
+      let touched = false;
+      const shown = () => boxes.filter((b) => !b.parentElement!.hidden);
+      const sync = () => {
+        const list = shown();
+        const n = list.filter((b) => b.checked).length;
+        all.checked = list.length > 0 && n === list.length;
+        all.indeterminate = n > 0 && n < list.length;
+        ok.disabled = n === 0;
+      };
+      sync();
+      // 検索：合う値だけを出して全部に印を付ける（OK で、出ている値のうち印の付いたものだけ残す。Excel と同じ）
+      search.addEventListener('input', () => {
+        const w = search.value.trim().toLowerCase();
+        for (const b of boxes) {
+          const v = values[Number(b.dataset.i)];
+          b.parentElement!.hidden = !!w && !v.toLowerCase().includes(w);
+          if (w) b.checked = !b.parentElement!.hidden;
+          else b.checked = on(v);
+        }
+        touched = !!w;
+        sync();
+      });
+      all.addEventListener('change', () => {
+        for (const b of shown()) b.checked = all.checked;
+        touched = true;
+        sync();
+      });
+      for (const b of boxes)
+        b.addEventListener('change', () => {
+          touched = true;
+          sync();
+        });
+      ok.addEventListener('click', () => {
+        // 色・条件で絞り込んでいる列で、一覧に触らずに OK したときは、そのままにする
+        if (cond && cond.kind !== 'values' && !touched) return close();
+        const list = search.value.trim() ? shown() : boxes;
+        const picked = list.filter((b) => b.checked).map((b) => values[Number(b.dataset.i)]);
+        if (!search.value.trim() && picked.length === values.length) return apply(null);
+        // 一覧に出ていない値（ほかの列の条件で隠れていた行の値）は、これまでの条件のままにする
+        const keep = allow && !search.value.trim() ? [...allow].filter((v) => !values.includes(v)) : [];
+        apply({ kind: 'values', allow: new Set([...keep, ...picked]) });
+      });
+      m.querySelector('.cancel')!.addEventListener('click', close);
+      m.querySelector('[data-test="flt-clear"]')!.addEventListener('click', () => apply(null));
+      m.querySelector('[data-test="sort-asc"]')!.addEventListener('click', () => void this.sortBy(col, {}));
+      m.querySelector('[data-test="sort-desc"]')!.addEventListener('click', () => void this.sortBy(col, { desc: true }));
+      m.querySelector('[data-test="sort-color"]')!.addEventListener('click', () => colorPanel('色で並べ替え（選んだ色を上に）', (target, color) => void this.sortBy(col, { target, color }), 'sort'));
+      m.querySelector('[data-test="flt-color"]')!.addEventListener('click', () => colorPanel('色フィルター', (target, color) => apply({ kind: 'color', target, color }), 'flt'));
+      m.querySelector('[data-test="flt-custom"]')!.addEventListener('click', customPanel);
+      ok.focus();
+    };
+
+    main();
+    place();
+    m.querySelector<HTMLButtonElement>('.btns .ok')?.focus();
   }
 
   /** 色のボタンの下の帯を、最後に選んだ色にする */

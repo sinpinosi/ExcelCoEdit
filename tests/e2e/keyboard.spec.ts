@@ -771,3 +771,121 @@ for (const mode of ['save', 'realtime'] as const) {
     await expect(page.locator('[data-test=status]')).not.toHaveText(/未保存/);
   });
 }
+
+/** A 列の値の、降順の並び（画面の並べ替えと同じ比べ方） */
+const DESC = ['りんご', 'みかん', '合計'].sort((a, b) => b.localeCompare(a, 'ja', { numeric: true, sensitivity: 'base' }));
+const PRICE: Record<string, number | null> = { りんご: 120, みかん: 80, 合計: null };
+
+for (const mode of ['save', 'realtime'] as const) {
+  test(`[${mode}] 並べ替えは .xlsx に残り、Ctrl+Z で元の順に戻る。色で並べ替えもできる`, async ({ page }) => {
+    const folder = await open(page, mode);
+    const menu = page.locator('[data-test=flt-menu]');
+    await cell(page, 'A2').click();
+    await page.keyboard.press('Control+Shift+L');
+    await page.locator('.flt-btn[data-col="1"]').click();
+    await menu.locator('[data-test=sort-desc]').click();
+    await expect(menu).toBeHidden();
+    for (let i = 0; i < 3; i++) {
+      await expect(cell(page, `A${i + 2}`)).toHaveText(DESC[i]);
+      await expect(cell(page, `B${i + 2}`)).toHaveText(PRICE[DESC[i]] === null ? '' : String(PRICE[DESC[i]]));
+    }
+    await page.keyboard.press('Control+s');
+    await expect(page.locator('[data-test=toast]').last()).toContainText('保存しました', { timeout: 10000 });
+    await expect
+      .poll(async () => checkXlsx(await readXlsxB64(page, folder)).vals)
+      .toEqual([DESC[0], PRICE[DESC[0]], DESC[1], PRICE[DESC[1]]]);
+
+    // Ctrl+Z で元の順へ
+    await page.keyboard.press('Control+z');
+    await expect(cell(page, 'A2')).toHaveText('りんご');
+    await expect(cell(page, 'A3')).toHaveText('みかん');
+    await expect(cell(page, 'A4')).toHaveText('合計');
+    await expect(cell(page, 'B2')).toHaveText('120');
+
+    // A3 を赤く塗って「色で並べ替え」→ みかんが一番上
+    await cell(page, 'A3').click();
+    await page.locator('[data-test=fmt-fill-menu]').click();
+    await page.locator('[data-test=palette] button[data-c="#ff0000"]').click();
+    await page.locator('.flt-btn[data-col="1"]').click();
+    await menu.locator('[data-test=sort-color]').click();
+    await menu.locator('[data-test=sort-fill-0]').click();
+    await expect(cell(page, 'A2')).toHaveText('みかん');
+    await expect(cell(page, 'A2')).toHaveAttribute('style', /--fill:#ff0000/);
+    await expect(cell(page, 'A3')).toHaveText('りんご');
+    await expect(cell(page, 'A3')).not.toHaveAttribute('style', /--fill/);
+    await expect(cell(page, 'B2')).toHaveText('80');
+  });
+
+  test(`[${mode}] テキスト・数値フィルター、検索欄、色フィルターで行を隠す`, async ({ page }) => {
+    await open(page, mode);
+    const menu = page.locator('[data-test=flt-menu]');
+    const fbtn = (c: number) => page.locator(`.flt-btn[data-col="${c}"]`);
+    await cell(page, 'A2').click();
+    await page.keyboard.press('Control+Shift+L');
+
+    // テキストフィルター：「ん」を含む → 合計の行が隠れる
+    await fbtn(1).click();
+    await menu.locator('[data-test=flt-custom]').click();
+    await menu.locator('[data-test=flt-op1]').selectOption('has');
+    await menu.locator('[data-test=flt-v1]').fill('ん');
+    await menu.locator('[data-test=flt-custom-ok]').click();
+    await expect(menu).toBeHidden();
+    await expect(cell(page, 'A4')).toHaveCount(0);
+    await expect(cell(page, 'A2')).toHaveText('りんご');
+    await expect(cell(page, 'A3')).toHaveText('みかん');
+    await expect(fbtn(1)).toHaveClass(/\bon\b/);
+
+    // 検索欄：「りん」で一覧を絞って OK → りんごだけ残る
+    await fbtn(1).click();
+    await expect(menu.locator('.fh')).toContainText('テキストフィルターで絞り込み中');
+    await menu.locator('[data-test=flt-search]').fill('りん');
+    await expect(menu.locator('.vals label:visible')).toHaveText(['りんご']);
+    await menu.locator('[data-test=flt-ok]').click();
+    await expect(cell(page, 'A3')).toHaveCount(0);
+    await expect(cell(page, 'A4')).toHaveCount(0);
+    await expect(cell(page, 'A2')).toHaveText('りんご');
+
+    // 絞り込みをやめる → 全部戻る
+    await fbtn(1).click();
+    await menu.locator('[data-test=flt-clear]').click();
+    await expect(cell(page, 'A3')).toHaveText('みかん');
+    await expect(cell(page, 'A4')).toHaveText('合計');
+    await expect(fbtn(1)).not.toHaveClass(/\bon\b/);
+
+    // 数値フィルター（単価の列）：100 より大きい → りんごだけ。空白は入らない
+    await fbtn(2).click();
+    await expect(menu.locator('[data-test=sort-asc]')).toHaveText('小さい順で並べ替え');
+    await menu.locator('[data-test=flt-custom]').click();
+    await menu.locator('[data-test=flt-op1]').selectOption('gt');
+    await menu.locator('[data-test=flt-v1]').fill('100');
+    await page.keyboard.press('Enter');
+    await expect(cell(page, 'A3')).toHaveCount(0);
+    await expect(cell(page, 'A4')).toHaveCount(0);
+    await expect(cell(page, 'A2')).toHaveText('りんご');
+    await fbtn(2).click();
+    await menu.locator('[data-test=flt-clear]').click();
+    await expect(cell(page, 'A3')).toHaveText('みかん');
+
+    // 色フィルター：塗りの無い列では押せない。A3 を赤く塗ると選べて、赤の行だけ残る
+    await fbtn(1).click();
+    await expect(menu.locator('[data-test=flt-color]')).toBeDisabled();
+    await page.keyboard.press('Escape');
+    await expect(menu).toBeHidden();
+    await cell(page, 'A3').click();
+    await expect(addr(page)).toHaveText('A3');
+    await page.locator('[data-test=fmt-fill-menu]').click();
+    await page.locator('[data-test=palette] button[data-c="#ff0000"]').click();
+    await fbtn(1).click();
+    await menu.locator('[data-test=flt-color]').click();
+    await expect(menu.locator('[data-test^=flt-fill-]')).toHaveCount(2);
+    await menu.locator('[data-test=flt-fill-0]').click();
+    await expect(cell(page, 'A2')).toHaveCount(0);
+    await expect(cell(page, 'A4')).toHaveCount(0);
+    await expect(cell(page, 'A3')).toHaveText('みかん');
+
+    // Ctrl+Z で色フィルターの前へ
+    await page.keyboard.press('Control+z');
+    await expect(cell(page, 'A2')).toHaveText('りんご');
+    await expect(cell(page, 'A3')).toHaveAttribute('style', /--fill:#ff0000/);
+  });
+}
