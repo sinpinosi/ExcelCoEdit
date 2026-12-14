@@ -4,7 +4,7 @@ import ExcelJS from 'exceljs';
 import { Engine } from '../../src/core/formula';
 import { dateToSerial } from '../../src/core/format';
 import { parseInput } from '../../src/core/model';
-import { applyCells, applyCols, inspect, refreshResults, readXlsx, writeXlsx, zipEntryNames } from '../../src/core/xlsxio';
+import { applyCells, applyCols, applyRows, inspect, refreshResults, readXlsx, writeXlsx, zipEntryNames } from '../../src/core/xlsxio';
 
 const border = { style: 'thin' as const, color: { argb: 'FF000000' } };
 
@@ -159,6 +159,37 @@ describe('xlsx の読み書き', () => {
     const third = await readXlsx('往復.xlsx', await writeXlsx(again));
     expect(third.wb.sheet('売上')!.colWidths.get(1)).toBeUndefined();
     expect(third.wb.sheet('売上')!.get(1, 1)).toMatchObject({ v: '品名' });
+  });
+
+  it('行の高さを読み、変えて書き戻すと残り、標準に戻した行は高さの指定が外れる', async () => {
+    const book = new ExcelJS.Workbook();
+    const ws = book.addWorksheet('S');
+    ws.properties.defaultRowHeight = 15;
+    ws.getCell('A1').value = 'a';
+    ws.getRow(2).height = 30;
+    ws.getRow(3).height = 15; // 標準と同じ高さは指定なしとして読む
+    ws.getRow(4).height = 600; // 上限で頭打ち
+    ws.getCell('A5').value = 'b';
+    const loaded = await readXlsx('h.xlsx', new Uint8Array(await book.xlsx.writeBuffer()));
+    const s = loaded.wb.sheet('S')!;
+    expect(s.rowHeights.get(2)).toBe(30);
+    expect(s.rowHeights.has(3)).toBe(false);
+    expect(s.rowHeights.get(4)).toBe(409);
+    expect(s.rowHeights.has(1)).toBe(false);
+    s.rowHeights.delete(2);
+    s.rowHeights.set(5, 40.5);
+    applyRows(loaded, [
+      { sheet: 'S', row: 2 },
+      { sheet: 'S', row: 5 },
+    ]);
+    const again = await readXlsx('h.xlsx', await writeXlsx(loaded));
+    const t = again.wb.sheet('S')!;
+    expect(t.rowHeights.get(2)).toBeUndefined();
+    expect(t.rowHeights.get(5)).toBe(40.5);
+    expect(t.get(5, 1)).toMatchObject({ v: 'b' });
+    const third = await readXlsx('h.xlsx', await writeXlsx(again));
+    expect(third.wb.sheet('S')!.rowHeights.get(2)).toBeUndefined();
+    expect(third.wb.sheet('S')!.rowHeights.get(5)).toBe(40.5);
   });
 });
 

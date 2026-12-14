@@ -16,7 +16,7 @@ import { toBytes, toText } from './fs';
 import { type Value, Sheet, Workbook, parseInput } from './model';
 import { contentHash } from './merge';
 import { type StylePatch, cleanPatch } from './style';
-import { type Loaded, applyCells, applyCols, readXlsx, refreshResults, writeXlsx } from './xlsxio';
+import { type Loaded, applyCells, applyCols, applyRows, readXlsx, refreshResults, writeXlsx } from './xlsxio';
 
 export interface CellPos {
   sheet: string;
@@ -57,6 +57,27 @@ export interface ColWidth {
 
 /** Excel で設定できる列の幅の上限 */
 export const MAX_COL_WIDTH = 255;
+
+/** 行の高さを変える記録（col を持たないので、行の高さを知らない古い版は読み飛ばす） */
+export interface RowOp {
+  sheet: string;
+  row: number;
+  ts: number;
+  user: string;
+  seq: number;
+  /** 高さ（ポイント）。null は標準の高さに戻す */
+  height: number | null;
+}
+
+/** 行の高さを変えるときの1行分。height が undefined なら標準の高さに戻す */
+export interface RowHeight {
+  sheet: string;
+  row: number;
+  height: number | undefined;
+}
+
+/** Excel で設定できる行の高さの上限（ポイント） */
+export const MAX_ROW_HEIGHT = 409;
 
 /** まとめて書くときの1セル分。input が無ければ値はそのまま */
 export interface CellInput {
@@ -152,6 +173,8 @@ export const samePos = (a: CellPos | null | undefined, b: CellPos | null | undef
 const posKey = (p: CellPos) => `${p.sheet.toLowerCase()}\u0000${p.row}\u0000${p.col}`;
 /** 列の幅の記録のキー（セルのキーと重ならないよう、行の代わりに c を入れる） */
 const colKey = (p: { sheet: string; col: number }) => `${p.sheet.toLowerCase()}\u0000c\u0000${p.col}`;
+/** 行の高さの記録のキー */
+const rowKey = (p: { sheet: string; row: number }) => `${p.sheet.toLowerCase()}\u0000r\u0000${p.row}`;
 
 /** 後勝ちの順番（時刻 → 参加ID → 連番） */
 function later(a: Pick<Op, 'ts' | 'user' | 'seq'>, b: Pick<Op, 'ts' | 'user' | 'seq'>): boolean {
@@ -220,6 +243,21 @@ function validColOp(o: any, now: number): o is ColOp {
     typeof o.user === 'string' &&
     isInt(o.seq, 0, Number.MAX_SAFE_INTEGER) &&
     (o.width === null || (typeof o.width === 'number' && o.width > 0 && o.width <= MAX_COL_WIDTH))
+  );
+}
+function validRowOp(o: any, now: number): o is RowOp {
+  return (
+    !!o &&
+    typeof o === 'object' &&
+    o.col === undefined &&
+    typeof o.sheet === 'string' &&
+    isInt(o.row, 1, MAX_ROW) &&
+    Number.isFinite(o.ts) &&
+    o.ts > 0 &&
+    o.ts <= now + DAY &&
+    typeof o.user === 'string' &&
+    isInt(o.seq, 0, Number.MAX_SAFE_INTEGER) &&
+    (o.height === null || (typeof o.height === 'number' && o.height > 0 && o.height <= MAX_ROW_HEIGHT))
   );
 }
 function cleanPresence(p: any, id: string): Presence | null {
@@ -350,6 +388,8 @@ export class Session {
   onPresence: () => void = () => {};
   /** 列の幅が変わった（画面は列の位置を取り直す） */
   onCols: () => void = () => {};
+  /** 行の高さが変わった（画面は行の位置を取り直す） */
+  onRows: () => void = () => {};
 
   /** 'save' 方式（MergeSession）は他の人の位置・鍵を扱わない */
   readonly mode: 'realtime' | 'save' = 'realtime';
@@ -377,6 +417,8 @@ export class Session {
   private touched = new Map<string, CellPos>();
   /** 開いてから幅が変わった列（書き戻しの対象） */
   private touchedCols = new Map<string, { sheet: string; col: number }>();
+  /** 開いてから高さが変わった行（書き戻しの対象） */
+  private touchedRows = new Map<string, { sheet: string; row: number }>();
   private peers = new Map<string, PeerPresence>();
   private me: Presence;
   private lastPresenceWrite = 0;
@@ -611,6 +653,39 @@ export class Session {
     if (hit) this.onCols();
   }
 
+  /** 行の高さの記録を当てる（行ごとに後勝ち）。当てたら true */
+  private applyRowOp(op: RowOp): boolean {
+    const sh = this.loaded.wb.sheet(op.sheet);
+    if (!sh) return false;
+    const k = rowKey(op);
+    const cur = this.stamps.get(k);
+    if (cur && !later(op, cur)) return false;
+    this.stamps.set(k, { ts: op.ts, user: op.user, seq: op.seq });
+    if (op.height === null) sh.rowHeights.delete(op.row);
+    else sh.rowHeights.set(op.row, op.height);
+    this.touchedRows.set(k, { sheet: sh.name, row: op.row });
+    return true;
+  }
+
+  /** 行の高さを変える（行見出しの境目のドラッグ・ダブルクリック、元に戻す） */
+  async setRowHeights(items: RowHeight[]) {
+    const ok = items.filter((it) => typeof it.sheet === 'string' && isInt(it.row, 1, MAX_ROW) && (it.height === undefined || (it.height > 0 && it.height <= MAX_ROW_HEIGHT)));
+    if (!ok.length) return;
+    let hit = false;
+    await this.serial(async () => {
+      const now = this.serverNow();
+      let text = '';
+      for (const it of ok) {
+        const cur = this.stamps.get(rowKey(it));
+        const op: RowOp = { sheet: it.sheet, row: it.row, ts: Math.max(now, cur ? cur.ts + 1 : 0), user: this.id, seq: ++this.seq, height: it.height ?? null };
+        if (this.applyRowOp(op)) hit = true;
+        text += JSON.stringify(op) + '\n';
+      }
+      await this.appendOps(text);
+    });
+    if (hit) this.onRows();
+  }
+
   /** 自分の記録ファイルに行を足す */
   private async appendOps(text: string) {
     const name = this.id + '.jsonl';
@@ -699,6 +774,7 @@ export class Session {
   private async pullOpsNow() {
     const changed: CellPos[] = [];
     let cols = false;
+    let rows = false;
     const nowS = this.serverNow();
     for (const ent of await this.opsDir.list()) {
       if (ent.kind !== 'file' || !ent.name.endsWith('.jsonl')) continue;
@@ -730,6 +806,11 @@ export class Session {
             if (this.applyColOp(op)) cols = true;
             continue;
           }
+          if (validRowOp(op, nowS)) {
+            if (op.user === this.id && op.seq > this.seq) this.seq = op.seq;
+            if (this.applyRowOp(op)) rows = true;
+            continue;
+          }
           if (!validOp(op, nowS)) continue;
           if (op.user === this.id && op.seq > this.seq) this.seq = op.seq;
           this.applyOp(op, changed);
@@ -743,6 +824,7 @@ export class Session {
       this.onCells(changed);
     }
     if (cols) this.onCols();
+    if (rows) this.onRows();
   }
 
   /** 書き戻されていない編集があるか */
@@ -945,7 +1027,7 @@ export class Session {
       const offsets = Object.fromEntries([...this.readOffsets].map(([id, off]) => [id, off - (this.partial.get(id)?.length ?? 0)]));
 
       const backup = await this.backupIfDue(cur.bytes, auto && !force);
-      const lm = await this.writeBook(this.touched.values(), this.touchedCols.values());
+      const lm = await this.writeBook(this.touched.values(), this.touchedCols.values(), this.touchedRows.values());
       const written = contentHash(this.lastWritten!);
       // 上書き（force）でも、書いた中身は手元のブック＝ baseModified から作ったもの
       const state: SaveState = {
@@ -1017,13 +1099,18 @@ export class Session {
   protected lastWritten: Uint8Array | null = null;
 
   /** 変更したセルを .xlsx に書き戻し、書いた後の更新時刻を返す */
-  protected async writeBook(cells: Iterable<CellPos>, cols: Iterable<{ sheet: string; col: number }> = []): Promise<number> {
+  protected async writeBook(
+    cells: Iterable<CellPos>,
+    cols: Iterable<{ sheet: string; col: number }> = [],
+    rows: Iterable<{ sheet: string; row: number }> = [],
+  ): Promise<number> {
     const value = (p: CellPos): Value => {
       const sh = this.loaded.wb.sheet(p.sheet);
       return sh ? this.engine.value(sh, p.row, p.col).value : null;
     };
     applyCells(this.loaded, cells, value);
     applyCols(this.loaded, cols);
+    applyRows(this.loaded, rows);
     refreshResults(this.loaded, value);
     const bytes = await writeXlsx(this.loaded);
     await this.dir.write(this.fileName, bytes);

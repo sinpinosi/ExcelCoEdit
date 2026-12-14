@@ -232,6 +232,10 @@ export function styleCss(s: CellStyle | undefined, merged: boolean, base: Defaul
     const vflex = { top: 'flex-start', middle: 'center', bottom: 'flex-end' } as const;
     if (s.h) css += `justify-content:${flex[s.h]};text-align:${s.h};`;
     if (s.v) css += `align-items:${vflex[s.v]};`;
-  } else if (s.h) css += `text-align:${s.h};`;
+  } else {
+    if (s.h) css += `text-align:${s.h};`;
+    // 結合していないセルは縦に並べる flex（既定は下寄せ）
+    if (s.v) css += `justify-content:${{ top: 'flex-start', middle: 'center', bottom: 'flex-end' }[s.v]};`;
+  }
   return css;
 }

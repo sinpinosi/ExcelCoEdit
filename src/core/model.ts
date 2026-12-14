@@ -29,6 +29,8 @@ export class Sheet {
   cells = new Map<number, Cell>();
   merges: string[] = [];
   colWidths = new Map<number, number>();
+  /** 行の高さ（ポイント）。指定の無い行は入れない */
+  rowHeights = new Map<number, number>();
   /** セルの書式（値の編集では変わらない。ツールバーで変える） */
   styles = new Map<number, CellStyle>();
   maxRow = 0;

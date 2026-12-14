@@ -555,3 +555,86 @@ for (const mode of ['save', 'realtime'] as const) {
     expect(r.widths[3]).toBeLessThan(8);
   });
 }
+
+/* ---------- 行の高さ（見出しの境目のドラッグ・ダブルクリック。2方式とも） ---------- */
+
+for (const mode of ['save', 'realtime'] as const) {
+  test(`[${mode}] 行見出しの境目で行の高さを変え、ダブルクリックで中身に合わせ、Ctrl+Z で戻し、保存に入る`, async ({ page }) => {
+    const folder = await open(page, mode);
+    // 標準の高さは 22px
+    const head = (r: number) => page.locator('.grid-layer .rh', { hasText: new RegExp(`^${r}$`) });
+    const height = (r: number) => head(r).evaluate((el) => Math.round(el.getBoundingClientRect().height));
+    const border = async (r: number) => {
+      const b = (await head(r).boundingBox())!;
+      return { x: b.x + b.width / 2, y: b.y + b.height - 1 };
+    };
+    const drag = async (r: number, dy: number) => {
+      const p = await border(r);
+      await page.mouse.move(p.x, p.y);
+      await page.mouse.down();
+      await page.mouse.move(p.x, p.y + dy / 2, { steps: 3 });
+      await expect(page.locator('.row-guide')).toBeVisible();
+      await page.mouse.move(p.x, p.y + dy, { steps: 3 });
+      await page.mouse.up();
+      await expect(page.locator('.row-guide')).toHaveCount(0);
+    };
+    expect(await height(2)).toBe(22);
+
+    // ドラッグで高くする。選択は変わらず、セルも同じ高さになる
+    await cell(page, 'B2').click();
+    await drag(2, 20);
+    await expect.poll(() => height(2)).toBe(42);
+    await expect(addr(page)).toHaveText('B2');
+    expect(await cell(page, 'A2').evaluate((el) => Math.round(el.getBoundingClientRect().height))).toBeGreaterThanOrEqual(41);
+    // 下の行のセルも一緒にずれる
+    const y3 = await cell(page, 'A3').evaluate((el) => Math.round(el.getBoundingClientRect().top));
+    const h3 = await head(3).evaluate((el) => Math.round(el.getBoundingClientRect().top));
+    expect(Math.abs(y3 - h3)).toBeLessThanOrEqual(1);
+    // Ctrl+Z で戻し、Ctrl+Y でやり直す
+    await page.keyboard.press('Control+z');
+    await expect.poll(() => height(2)).toBe(22);
+    await page.keyboard.press('Control+y');
+    await expect.poll(() => height(2)).toBe(42);
+
+    // 3・4 行をまるごと選んで 4 の境目を動かすと、両方の高さが変わる
+    await head(3).click();
+    await head(4).click({ modifiers: ['Shift'] });
+    await drag(4, 10);
+    await expect.poll(() => height(3)).toBe(32);
+    await expect.poll(() => height(4)).toBe(32);
+
+    // 中身の無い行・標準の高さで入る行は、ダブルクリックで標準の高さに戻る
+    await cell(page, 'H2').click();
+    await drag(6, 30);
+    await expect.poll(() => height(6)).toBe(52);
+    let p = await border(6);
+    await page.mouse.dblclick(p.x, p.y);
+    await expect.poll(() => height(6)).toBe(22);
+
+    if (mode === 'realtime') {
+      // 相手の画面にも届く
+      const b = await page.context().newPage();
+      await b.goto('/coedit.html');
+      await join(b, folder, mode, 'Bさん');
+      const hb = (r: number) => b.locator('.grid-layer .rh', { hasText: new RegExp(`^${r}$`) }).evaluate((el) => Math.round(el.getBoundingClientRect().height));
+      await expect.poll(() => hb(2), { timeout: 8000 }).toBe(42);
+      await expect.poll(() => hb(4)).toBe(32);
+      await b.close();
+    } else {
+      await expect(page.locator('[data-test=status]')).toHaveText(/未保存の変更 \d+ 個/);
+    }
+
+    // 保存すると .xlsx の行の高さになる（pt = px × 0.75）
+    await page.keyboard.press('Control+s');
+    await expect(page.locator('[data-test=toast]')).toContainText('保存しました', { timeout: 10000 });
+    const r = checkXlsx(await readXlsxB64(page, folder));
+    expect(r.heights[1]).toBeCloseTo(31.5, 1);
+    expect(r.heights[2]).toBeCloseTo(24, 1);
+    expect(r.heights[3]).toBeCloseTo(24, 1);
+    expect(r.heights[0]).toBeNull();
+    expect(r.heights[5]).toBeNull();
+    p = await border(2);
+    await page.mouse.dblclick(p.x, p.y);
+    await expect.poll(() => height(2)).toBe(22);
+  });
+}

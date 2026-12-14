@@ -13,7 +13,7 @@ import { Engine } from './formula';
 import { formatNumber } from './format';
 import { type Change, type Choice, type Choices, cellKey, changedCells, contentHash, keepMineCell, mergeStyle, planMerge } from './merge';
 import { cellToInput } from './model';
-import { type CellInput, type CellPos, type ColWidth, MAX_COL_WIDTH, type SaveResult, Session, type SessionOptions, applyInput, validPos } from './session';
+import { type CellInput, type CellPos, type ColWidth, MAX_COL_WIDTH, MAX_ROW_HEIGHT, type RowHeight, type SaveResult, Session, type SessionOptions, applyInput, validPos } from './session';
 import { type CellStyle, type StylePatch, patchStyle, sameStyle } from './style';
 import { BrokenXlsxError, readXlsx } from './xlsxio';
 
@@ -40,6 +40,7 @@ const show = (s: string | null, cell: Parameters<typeof cellToInput>[0]) =>
 const MAX_ROUNDS = 5;
 
 const colEditKey = (sheet: string, col: number) => `${sheet.toLowerCase()}\u0000${col}`;
+const rowEditKey = (sheet: string, row: number) => `${sheet.toLowerCase()}\u0000r\u0000${row}`;
 
 export class MergeSession extends Session {
   override readonly mode = 'save' as const;
@@ -52,6 +53,8 @@ export class MergeSession extends Session {
   private edits = new Map<string, { pos: CellPos; base: string; baseFmt?: string; baseStyle?: CellStyle }>();
   /** 自分が幅を変えた列と、最初に変える前の幅（undefined は標準の幅） */
   private colEdits = new Map<string, { sheet: string; col: number; base: number | undefined }>();
+  /** 自分が高さを変えた行と、最初に変える前の高さ（undefined は標準の高さ） */
+  private rowEdits = new Map<string, { sheet: string; row: number; base: number | undefined }>();
   private workReady = false;
   /** 実行中の保存（保存の途中や、ぶつかったセルを選んでいる間は次の保存を待たせる） */
   private running: Promise<SaveResult> | null = null;
@@ -154,9 +157,29 @@ export class MergeSession extends Session {
     if (hit) this.onCols();
   }
 
-  /** まだ書いていない変更（セルと列）の数 */
+  /** 行の高さを手元のブックに当てて、変更の一覧を更新する（保存のときに書く） */
+  override async setRowHeights(items: RowHeight[]) {
+    let hit = false;
+    for (const it of items) {
+      if (!validPos({ sheet: it.sheet, row: it.row, col: 1 })) continue;
+      if (it.height !== undefined && !(it.height > 0 && it.height <= MAX_ROW_HEIGHT)) continue;
+      const sh = this.loaded.wb.sheet(it.sheet);
+      if (!sh) continue;
+      const k = rowEditKey(sh.name, it.row);
+      const base = this.rowEdits.has(k) ? this.rowEdits.get(k)!.base : sh.rowHeights.get(it.row);
+      if (sh.rowHeights.get(it.row) !== it.height) hit = true;
+      if (it.height === undefined) sh.rowHeights.delete(it.row);
+      else sh.rowHeights.set(it.row, it.height);
+      // 元の高さに戻したら、変更なしとして扱う
+      if (it.height === base) this.rowEdits.delete(k);
+      else this.rowEdits.set(k, { sheet: sh.name, row: it.row, base });
+    }
+    if (hit) this.onRows();
+  }
+
+  /** まだ書いていない変更（セル・列・行）の数 */
   private get unsavedTotal() {
-    return this.edits.size + this.colEdits.size;
+    return this.edits.size + this.colEdits.size + this.rowEdits.size;
   }
 
   override async hasUnsaved(): Promise<boolean> {
@@ -198,6 +221,9 @@ export class MergeSession extends Session {
   }
   private widthAt(c: { sheet: string; col: number }) {
     return this.loaded.wb.sheet(c.sheet)?.colWidths.get(c.col);
+  }
+  private heightAt(r: { sheet: string; row: number }) {
+    return this.loaded.wb.sheet(r.sheet)?.rowHeights.get(r.row);
   }
 
   /** 新しい .xlsx と手元の変更を比べる */
@@ -270,6 +296,18 @@ export class MergeSession extends Session {
       if (mine === undefined) ns.colWidths.delete(e.col);
       else ns.colWidths.set(e.col, mine);
       this.colEdits.set(colEditKey(ns.name, e.col), { sheet: ns.name, col: e.col, base: theirs });
+    }
+    // 高さを変えた行も同じ
+    for (const [k, e] of [...this.rowEdits]) {
+      const ns = next.wb.sheet(e.sheet);
+      this.rowEdits.delete(k);
+      if (!ns) continue;
+      const mine = old.sheet(e.sheet)?.rowHeights.get(e.row);
+      const theirs = ns.rowHeights.get(e.row);
+      if (mine === theirs) continue;
+      if (mine === undefined) ns.rowHeights.delete(e.row);
+      else ns.rowHeights.set(e.row, mine);
+      this.rowEdits.set(rowEditKey(ns.name, e.row), { sheet: ns.name, row: e.row, base: theirs });
     }
     this.loaded = next;
     this.engine = new Engine(next.wb);
@@ -363,11 +401,13 @@ export class MergeSession extends Session {
           // 書いている間に入力されたセルを未保存のまま残すため、書く内容を控えておく
           const snap = [...this.edits].map(([k, e]) => ({ k, pos: e.pos, input: this.inputAt(e.pos), fmt: this.fmtAt(e.pos), style: this.styleAt(e.pos) }));
           const snapCols = [...this.colEdits].map(([k, e]) => ({ k, sheet: e.sheet, col: e.col, width: this.widthAt(e) }));
+          const snapRows = [...this.rowEdits].map(([k, e]) => ({ k, sheet: e.sheet, row: e.row, height: this.heightAt(e) }));
           const written = new Map(this.loaded.written);
           try {
             await this.writeBook(
               snap.map((x) => x.pos),
               snapCols,
+              snapRows,
             );
             this.fileHash = contentHash(this.lastWritten!);
             this.goodBytes = this.lastWritten!;
@@ -386,6 +426,10 @@ export class MergeSession extends Session {
           for (const x of snapCols) {
             if (this.widthAt(x) === x.width) this.colEdits.delete(x.k);
             else this.colEdits.set(x.k, { sheet: x.sheet, col: x.col, base: x.width });
+          }
+          for (const x of snapRows) {
+            if (this.heightAt(x) === x.height) this.rowEdits.delete(x.k);
+            else this.rowEdits.set(x.k, { sheet: x.sheet, row: x.row, base: x.height });
           }
           this.needsMerge = false;
           return { ok: true, backup, pulled, lost };

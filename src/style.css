@@ -578,6 +578,10 @@ button:disabled {
   padding: 2px 4px;
   line-height: 17px;
   white-space: nowrap;
+  /* 縦の寄せ（Excel の既定は下寄せ）。書式の v で変える */
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
   overflow: hidden;
   text-overflow: clip;
   /* ファイルの塗り・文字色（--fill・--fc）。編集中・未対応・エラーなどの状態の色はこれより優先する */
@@ -595,6 +599,7 @@ button:disabled {
 }
 .c.merged {
   display: flex;
+  flex-direction: row;
   align-items: center;
   justify-content: center;
 }
@@ -644,8 +649,10 @@ button:disabled {
 }
 .rh {
   width: 46px;
-  height: 22px;
-  line-height: 21px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 /* 列の幅のドラッグ中の線と幅の表示 */
 .col-guide {
@@ -670,6 +677,18 @@ button:disabled {
 body.col-resizing,
 body.col-resizing * {
   cursor: col-resize !important;
+}
+/* 行の高さのドラッグ中の線 */
+.row-guide {
+  position: absolute;
+  height: 0;
+  border-top: 1px dashed var(--accent);
+  z-index: 6;
+  pointer-events: none;
+}
+body.row-resizing,
+body.row-resizing * {
+  cursor: row-resize !important;
 }
 .ch.on,
 .rh.on {

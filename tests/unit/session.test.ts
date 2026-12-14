@@ -698,3 +698,58 @@ describe('列の幅（realtime 方式）', () => {
     expect(val(b, 1, 3)).toBe('見出し');
   });
 });
+
+describe('行の高さ（realtime 方式）', () => {
+  const height = (s: Session, row: number) => s.workbook.sheet('S')!.rowHeights.get(row);
+
+  it('高さの変更が相手に届き、同じ行は後から変えた人の高さになる。保存すると .xlsx に残る', async () => {
+    const { root, t, sessions: [a, b] } = await setup(['a', 'b']);
+    let rows = 0;
+    b.onRows = () => rows++;
+    await a.setRowHeights([
+      { sheet: 'S', row: 1, height: 30 },
+      { sheet: 'S', row: 2, height: 45 },
+    ]);
+    expect(height(a, 1)).toBe(30);
+    await b.tick();
+    expect(height(b, 1)).toBe(30);
+    expect(height(b, 2)).toBe(45);
+    expect(rows).toBe(1);
+    t.now += 1000;
+    await b.setRowHeights([{ sheet: 'S', row: 1, height: 60 }]);
+    await a.tick();
+    expect(height(a, 1)).toBe(60);
+    await a.setRowHeights([{ sheet: 'S', row: 2, height: undefined }]);
+    await b.tick();
+    expect(height(b, 2)).toBeUndefined();
+    expect(await a.hasUnsaved()).toBe(true);
+    expect((await a.save()).ok).toBe(true);
+    const f = (await root.read('売上.xlsx'))!;
+    const sh = (await readXlsx('売上.xlsx', f.bytes)).wb.sheet('S')!;
+    expect(sh.rowHeights.get(1)).toBe(60);
+    expect(sh.rowHeights.get(2)).toBeUndefined();
+    const c = new Session({ dir: root, fileName: '売上.xlsx', id: 'c', name: 'C', sleep: async () => {} });
+    await c.open();
+    expect(height(c, 1)).toBe(60);
+    expect(await c.hasUnsaved()).toBe(false);
+  });
+
+  it('範囲外の高さは書かない。行の高さの記録は、セル・列の記録として読まれない', async () => {
+    const { root, sessions: [a, b] } = await setup(['a', 'b']);
+    await a.setRowHeights([
+      { sheet: 'S', row: 1, height: 0 },
+      { sheet: 'S', row: 1, height: 500 },
+      { sheet: 'S', row: 0, height: 20 },
+    ]);
+    expect(height(a, 1)).toBeUndefined();
+    await a.setRowHeights([{ sheet: 'S', row: 3, height: 33 }]);
+    await b.tick();
+    expect(height(b, 3)).toBe(33);
+    expect(b.workbook.sheet('S')!.colWidths.size).toBe(0);
+    const ops = await (await (await root.getDir('売上.xlsx.coedit')).getDir('ops')).read('a.jsonl');
+    const lines = new TextDecoder().decode(ops!.bytes).trim().split(String.fromCharCode(10)).map((l) => JSON.parse(l));
+    expect(lines).toEqual([expect.objectContaining({ sheet: 'S', row: 3, height: 33 })]);
+    expect(lines[0].col).toBeUndefined();
+    expect(val(b, 1, 3)).toBe('見出し');
+  });
+});

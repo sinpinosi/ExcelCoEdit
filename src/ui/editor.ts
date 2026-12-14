@@ -8,7 +8,7 @@ import { displayText, unsupportedIn } from '../core/formula';
 import { type FillOut, copyCell, fillCopy, fillSeries } from '../core/fill';
 import { type Cell, type Sheet, cellToInput, isError, parseInput } from '../core/model';
 import { MergeSession } from '../core/mergeSession';
-import { type CellInput, type CellPos, type PeerPresence, type SaveResult, MAX_COL_WIDTH, Session } from '../core/session';
+import { type CellInput, type CellPos, type PeerPresence, type SaveResult, MAX_COL_WIDTH, MAX_ROW_HEIGHT, Session } from '../core/session';
 import { type FormulaRef, type PointedRef, REF_COLORS, findRefs, pointSpan, refColors } from '../core/refs';
 import { parseTsv, toTsv } from '../core/tsv';
 import { type CellStyle, type StylePatch, STYLE_KEYS, diffStyle, patchStyle, resolveColor, sameStyle, styleCss } from '../core/style';
@@ -67,8 +67,12 @@ interface Change {
 interface ColStep {
   cols: { sheet: string; col: number; before: number | undefined; after: number | undefined }[];
 }
+/** 行の高さの変更1回分。高さ（ポイント）が undefined は標準の高さ */
+interface RowStep {
+  rows: { sheet: string; row: number; before: number | undefined; after: number | undefined }[];
+}
 /** 元に戻す・やり直すの1回分 */
-type Step = Change[] | ColStep;
+type Step = Change[] | ColStep | RowStep;
 /** 列の幅の境目をつかめる幅（境目から左右にこのピクセル） */
 const GRIP = 4;
 /** ドラッグで狭められる最小の列の幅（ピクセル） */
@@ -76,6 +80,12 @@ const MIN_COL_PX = 12;
 /** 画面のピクセルを Excel の列の幅（文字数の単位、1/256 刻み）にする。layoutCols の逆 */
 const pxToWidth = (px: number) => Math.round(((px - 5) / 7) * 256) / 256;
 const MAX_COL_PX = Math.round(MAX_COL_WIDTH * 7 + 5);
+/** 行の高さ（ポイント）と画面のピクセル（96dpi で 1px = 0.75pt） */
+const ptToPx = (pt: number) => Math.max(1, Math.round((pt * 4) / 3));
+const pxToPt = (px: number) => Math.round(px * 0.75 * 100) / 100;
+/** ドラッグで低くできる最小の行の高さ（ピクセル） */
+const MIN_ROW_PX = 4;
+const MAX_ROW_PX = ptToPx(MAX_ROW_HEIGHT);
 /** ■で埋める向き */
 type FillDir = 'down' | 'up' | 'right' | 'left';
 
@@ -118,6 +128,8 @@ export class Editor {
   private nRows = 0;
   private nCols = 0;
   private colX: number[] = [];
+  /** rowY[r] は r 行目の下端（見出しを除いた位置）。rowY[0] = 0 */
+  private rowY: number[] = [];
   private merges: Merge[] = [];
 
   private el: HTMLElement;
@@ -206,6 +218,13 @@ export class Editor {
       this.render();
       this.refreshStatus();
     };
+    session.onRows = () => {
+      if (session instanceof MergeSession) this.unsaved = session.unsavedCount > 0;
+      else this.unsaved = true;
+      this.layoutRows();
+      this.render();
+      this.refreshStatus();
+    };
     if (session instanceof MergeSession) {
       session.resolveConflicts = (c) => chooseConflicts(c);
       session.confirmBroken = async (detail) =>
@@ -260,6 +279,7 @@ export class Editor {
     this.nRows = Math.max(sh.maxRow + 100, this.nRows);
     this.nCols = Math.max(sh.maxCol + 10, this.nCols);
     this.layoutCols();
+    this.layoutRows();
     this.renderTabs();
     this.refreshBar();
     this.render();
@@ -351,7 +371,7 @@ export class Editor {
     // 列見出しの境目の上では、幅を変えられる形のカーソルにする
     this.layer.addEventListener('mousemove', (e) => {
       if (e.buttons) return;
-      const cur = this.colBorderAt(e) ? 'col-resize' : '';
+      const cur = this.colBorderAt(e) ? 'col-resize' : this.rowBorderAt(e) ? 'row-resize' : '';
       if (this.layer.style.cursor !== cur) this.layer.style.cursor = cur;
     });
     this.wrap.addEventListener('keydown', (e) => this.onGridKey(e));
@@ -405,6 +425,7 @@ export class Editor {
     this.nRows = Math.max(sh.maxRow + 100, 200);
     this.nCols = Math.max(sh.maxCol + 10, 26);
     this.layoutCols();
+    this.layoutRows();
     this.sel = { row: 1, col: 1 };
     this.wrap.scrollTo(0, 0);
     this.renderTabs();
@@ -418,20 +439,45 @@ export class Editor {
       this.colX[c] = this.colX[c - 1] + (w ? Math.round(w * 7 + 5) : DEFAULT_W);
     }
     this.spacer.style.width = HEAD_W + this.colX[this.nCols] + 'px';
-    this.spacer.style.height = HEAD_H + this.nRows * ROW_H + 'px';
+  }
+
+  private layoutRows() {
+    this.rowY = [0];
+    const hs = this.sheet.rowHeights;
+    for (let r = 1; r <= this.nRows; r++) {
+      const h = hs.get(r);
+      this.rowY[r] = this.rowY[r - 1] + (h ? ptToPx(h) : ROW_H);
+    }
+    this.spacer.style.height = HEAD_H + this.rowY[this.nRows] + 'px';
+  }
+
+  /** r 行目の上端（見出しを除いた位置）。表に出している行より下は標準の高さで数える */
+  private yOf(r: number) {
+    const k = r - 1;
+    return k <= this.nRows ? this.rowY[k] : this.rowY[this.nRows] + (k - this.nRows) * ROW_H;
+  }
+
+  /** 高さ y（見出しを除いた位置）にある行 */
+  private rowAt(y: number) {
+    let lo = 1;
+    let hi = this.nRows;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (this.rowY[mid - 1] <= y) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
   }
 
   private ensureSize(row: number, col: number) {
-    let grow = false;
     if (row > this.nRows - 20 && this.nRows < 1048576) {
       this.nRows = Math.min(1048576, row + 100);
-      grow = true;
+      this.layoutRows();
     }
     if (col > this.nCols - 3 && this.nCols < 16384) {
       this.nCols = Math.min(16384, col + 10);
-      grow = true;
+      this.layoutCols();
     }
-    if (grow) this.layoutCols();
   }
 
   /* ---------- 描画 ---------- */
@@ -462,8 +508,8 @@ export class Editor {
     const left = this.wrap.scrollLeft;
     const h = this.wrap.clientHeight || 600;
     const w = this.wrap.clientWidth || 1000;
-    const r1 = Math.max(1, Math.floor(top / ROW_H) + 1);
-    const r2 = Math.min(this.nRows, r1 + Math.ceil(h / ROW_H) + 1);
+    const r1 = this.rowAt(top);
+    const r2 = Math.min(this.nRows, this.rowAt(top + h) + 1);
     const c1 = this.colAt(left);
     const c2 = Math.min(this.nCols, this.colAt(left + w) + 1);
     const engine = this.session.engine;
@@ -475,9 +521,9 @@ export class Editor {
     const parts: GridItem[] = [];
     const cellHtml = (row: number, col: number, m?: Merge) => {
       const x = HEAD_W + this.colX[col - 1];
-      const y = HEAD_H + (row - 1) * ROW_H;
+      const y = HEAD_H + this.yOf(row);
       const wpx = (m ? this.colX[m.c2] : this.colX[col]) - this.colX[col - 1];
-      const hpx = (m ? m.r2 - m.r1 + 1 : 1) * ROW_H;
+      const hpx = this.yOf((m ? m.r2 : row) + 1) - this.yOf(row);
       const cell = sh.get(row, col);
       let text = '';
       let cls = 'c';
@@ -542,9 +588,9 @@ export class Editor {
       const row = m?.r1 ?? p.sel.row;
       const col = m?.c1 ?? p.sel.col;
       const x = HEAD_W + this.colX[col - 1];
-      const y = HEAD_H + (row - 1) * ROW_H;
+      const y = HEAD_H + this.yOf(row);
       const wpx = (m ? this.colX[m.c2] : this.colX[col]) - this.colX[col - 1];
-      const hpx = (m ? m.r2 - m.r1 + 1 : 1) * ROW_H;
+      const hpx = this.yOf((m ? m.r2 : row) + 1) - this.yOf(row);
       parts.push({
         key: `p${p.id}`,
         cls: 'peer-sel',
@@ -567,8 +613,8 @@ export class Editor {
           key: 'range',
           cls: 'my-range',
           style:
-            `left:${HEAD_W + this.colX[cc1 - 1]}px;top:${HEAD_H + (rr1 - 1) * ROW_H}px;` +
-            `width:${this.colX[cc2] - this.colX[cc1 - 1]}px;height:${(rr2 - rr1 + 1) * ROW_H}px;` +
+            `left:${HEAD_W + this.colX[cc1 - 1]}px;top:${HEAD_H + this.yOf(rr1)}px;` +
+            `width:${this.colX[cc2] - this.colX[cc1 - 1]}px;height:${this.yOf(rr2 + 1) - this.yOf(rr1)}px;` +
             `border-width:${b(rr1 === g.r1)} ${b(cc2 === g.c2)} ${b(rr2 === g.r2)} ${b(cc1 === g.c1)}`,
         });
       }
@@ -581,8 +627,8 @@ export class Editor {
         key: 'fillpv',
         cls: 'fill-preview',
         style:
-          `left:${HEAD_W + this.colX[f.c1 - 1]}px;top:${HEAD_H + (f.r1 - 1) * ROW_H}px;` +
-          `width:${this.colX[f.c2] - this.colX[f.c1 - 1]}px;height:${(f.r2 - f.r1 + 1) * ROW_H}px`,
+          `left:${HEAD_W + this.colX[f.c1 - 1]}px;top:${HEAD_H + this.yOf(f.r1)}px;` +
+          `width:${this.colX[f.c2] - this.colX[f.c1 - 1]}px;height:${this.yOf(f.r2 + 1) - this.yOf(f.r1)}px`,
       });
     }
     // 入力中の数式の参照を、色の枠で囲む（このシートを指すものだけ。見えている部分だけ描く）
@@ -604,8 +650,8 @@ export class Editor {
         key: `ref${i}`,
         cls: 'ref-box',
         style:
-          `left:${HEAD_W + this.colX[cc1 - 1]}px;top:${HEAD_H + (rr1 - 1) * ROW_H}px;` +
-          `width:${this.colX[cc2] - this.colX[cc1 - 1]}px;height:${(rr2 - rr1 + 1) * ROW_H}px;` +
+          `left:${HEAD_W + this.colX[cc1 - 1]}px;top:${HEAD_H + this.yOf(rr1)}px;` +
+          `width:${this.colX[cc2] - this.colX[cc1 - 1]}px;height:${this.yOf(rr2 + 1) - this.yOf(rr1)}px;` +
           `border-width:${b(rr1 === a1)} ${b(cc2 === b2)} ${b(rr2 === a2)} ${b(cc1 === b1)};--ref:${REF_COLORS[hl.colors[i]]}`,
       });
     });
@@ -614,7 +660,7 @@ export class Editor {
       parts.push({
         key: 'fill',
         cls: 'fill-handle',
-        style: `left:${HEAD_W + this.colX[g.c2] - 4}px;top:${HEAD_H + g.r2 * ROW_H - 4}px`,
+        style: `left:${HEAD_W + this.colX[g.c2] - 4}px;top:${HEAD_H + this.yOf(g.r2 + 1) - 4}px`,
         attrs: { title: 'ドラッグで連続データを入力（ダブルクリックで、隣の列のデータがある所まで下へ）' },
       });
     }
@@ -625,9 +671,9 @@ export class Editor {
       const row = m?.r1 ?? this.sel.row;
       const col = m?.c1 ?? this.sel.col;
       const x = HEAD_W + this.colX[col - 1];
-      const y = HEAD_H + (row - 1) * ROW_H;
+      const y = HEAD_H + this.yOf(row);
       const wpx = (m ? this.colX[m.c2] : this.colX[col]) - this.colX[col - 1];
-      const hpx = (m ? m.r2 - m.r1 + 1 : 1) * ROW_H;
+      const hpx = this.yOf((m ? m.r2 : row) + 1) - this.yOf(row);
       parts.push({ key: 'me', cls: 'my-sel', style: `left:${x}px;top:${y}px;width:${wpx}px;height:${hpx}px` });
       if (this.edit && !this.input.hidden) {
         Object.assign(this.input.style, { left: x + 'px', top: y + 'px', width: Math.max(wpx, 120) + 'px', height: hpx + 'px' });
@@ -642,7 +688,7 @@ export class Editor {
     }
     for (let r = r1; r <= r2; r++) {
       const on = r >= g.r1 && r <= g.r2 ? ' on' : '';
-      parts.push({ key: `r${r}`, cls: 'rh' + on, style: `left:${left}px;top:${HEAD_H + (r - 1) * ROW_H}px`, text: String(r) });
+      parts.push({ key: `r${r}`, cls: 'rh' + on, style: `left:${left}px;top:${HEAD_H + this.yOf(r)}px;height:${this.yOf(r + 1) - this.yOf(r)}px`, text: String(r) });
     }
     parts.push({ key: 'corner', cls: 'corner', style: `left:${left}px;top:${top}px` });
     this.patch(parts);
@@ -873,7 +919,7 @@ export class Editor {
   private selectBlock(anchor: { row: number; col: number }, ext: { row: number; col: number }) {
     this.anchor = anchor;
     this.ext = ext;
-    const top = Math.floor(this.wrap.scrollTop / ROW_H) + 1;
+    const top = this.rowAt(this.wrap.scrollTop);
     const left = this.colAt(this.wrap.scrollLeft);
     const row = anchor.row === 1 && ext.row === MAX_ROW ? top : anchor.row;
     const col = anchor.col === 1 && ext.col === MAX_COL ? left : anchor.col;
@@ -944,13 +990,14 @@ export class Editor {
   }
 
   private scrollIntoView(row: number, col: number) {
-    const y = (row - 1) * ROW_H;
+    const y = this.yOf(row);
+    const y2 = this.yOf(row + 1);
     const x = this.colX[col - 1];
     const w = this.wrap;
     const vh = w.clientHeight - HEAD_H;
     const vw = w.clientWidth - HEAD_W;
     if (y < w.scrollTop) w.scrollTop = y;
-    else if (y + ROW_H > w.scrollTop + vh) w.scrollTop = y + ROW_H - vh;
+    else if (y2 > w.scrollTop + vh) w.scrollTop = Math.min(y, y2 - vh);
     if (x < w.scrollLeft) w.scrollLeft = x;
     else if (this.colX[col] > w.scrollLeft + vw) w.scrollLeft = this.colX[col] - vw;
   }
@@ -962,7 +1009,7 @@ export class Editor {
     if (x < 0 || y < 0) return null;
     // 見出しの上（貼り付いているので画面上の位置で判定）
     if (e.clientX - rect.left < HEAD_W || e.clientY - rect.top < HEAD_H) return null;
-    return { row: Math.floor(y / ROW_H) + 1, col: this.colAt(x) };
+    return { row: this.rowAt(y), col: this.colAt(x) };
   }
 
   /** 表の外に出ても、いちばん近いセルを返す（ドラッグで範囲を広げるとき） */
@@ -970,7 +1017,7 @@ export class Editor {
     const rect = this.wrap.getBoundingClientRect();
     const x = Math.max(0, e.clientX - rect.left + this.wrap.scrollLeft - HEAD_W);
     const y = Math.max(0, e.clientY - rect.top + this.wrap.scrollTop - HEAD_H);
-    return { row: Math.min(this.nRows, Math.floor(y / ROW_H) + 1), col: this.colAt(x) };
+    return { row: this.rowAt(y), col: this.colAt(x) };
   }
 
   /** 見出し・角のクリック。行・列をまるごと選ぶ */
@@ -987,6 +1034,13 @@ export class Editor {
     if (border) {
       if (e.detail === 2) void this.autoFitCols(border);
       else this.startResize(border, e);
+      return true;
+    }
+    // 行見出しの境目：ドラッグで高さを変え、ダブルクリックで中身に合わせる
+    const rowBorder = this.rowBorderAt(e);
+    if (rowBorder) {
+      if (e.detail === 2) void this.autoFitRows(rowBorder);
+      else this.startResizeRow(rowBorder, e);
       return true;
     }
     if (onRow && onCol) {
@@ -1148,6 +1202,130 @@ export class Editor {
     }
   }
 
+  /* ---------- 行の高さ ---------- */
+
+  /** 行見出しの境目の上なら、その境目の上の行の番号（境目でなければ 0） */
+  private rowBorderAt(e: MouseEvent): number {
+    const rect = this.wrap.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    if (sx < 0 || sx >= HEAD_W || sy < HEAD_H) return 0;
+    const y = sy + this.wrap.scrollTop - HEAD_H;
+    const k = this.rowAt(y);
+    // 低い行でもつかめるよう、つかめる幅は行の高さの3分の1まで
+    const grip = (r: number) => Math.min(GRIP, Math.max(1, (this.yOf(r + 1) - this.yOf(r)) / 3));
+    if (k > 1 && y - this.yOf(k) <= grip(k - 1)) return k - 1;
+    if (Math.abs(this.yOf(k + 1) - y) <= grip(k)) return k;
+    return 0;
+  }
+
+  /** 高さを変える行：行をまるごと選んでいて、その中の境目なら選んだ行すべて。それ以外はその行だけ */
+  private rowTargets(row: number): number[] {
+    const g = this.range();
+    if (g.c1 !== 1 || g.c2 !== MAX_COL || row < g.r1 || row > g.r2) return [row];
+    // シート全体を選んだときは、表に出している行まで
+    const r2 = Math.min(g.r2, Math.max(this.nRows, this.sheet.maxRow));
+    const out: number[] = [];
+    for (let r = g.r1; r <= r2; r++) out.push(r);
+    return out;
+  }
+
+  /** 境目のドラッグ。動かしている間は線を出し、離したら高さを決める */
+  private startResizeRow(row: number, e: MouseEvent) {
+    const y0 = e.clientY;
+    const h0 = this.yOf(row + 1) - this.yOf(row);
+    let px = h0;
+    const guide = document.createElement('div');
+    guide.className = 'row-guide';
+    const tip = document.createElement('div');
+    tip.className = 'col-tip';
+    this.wrap.append(guide, tip);
+    document.body.classList.add('row-resizing');
+    const place = () => {
+      const top = HEAD_H + this.yOf(row) + px;
+      guide.style.cssText = `top:${top}px;left:${this.wrap.scrollLeft}px;width:${this.wrap.clientWidth}px`;
+      tip.style.cssText = `top:${top + 6}px;left:${this.wrap.scrollLeft + HEAD_W + 4}px`;
+      tip.textContent = `高さ: ${pxToPt(px)}（${px} ピクセル）`;
+    };
+    place();
+    let ended = false;
+    const move = (ev: MouseEvent) => {
+      if (!(ev.buttons & 1)) return up();
+      px = Math.max(MIN_ROW_PX, Math.min(MAX_ROW_PX, Math.round(h0 + ev.clientY - y0)));
+      place();
+    };
+    const up = () => {
+      if (ended) return;
+      ended = true;
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+      guide.remove();
+      tip.remove();
+      document.body.classList.remove('row-resizing');
+      if (px === h0) return;
+      const height = Math.min(MAX_ROW_HEIGHT, pxToPt(px));
+      void this.setRows(this.rowTargets(row).map((r) => ({ row: r, height })));
+    };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+  }
+
+  /** 境目のダブルクリック。行の中身がちょうど入る高さにする（標準の高さで入る行・中身が無い行は標準の高さに戻す） */
+  private async autoFitRows(row: number) {
+    const rows = this.rowTargets(row);
+    const want = new Set(rows);
+    const sh = this.sheet;
+    const engine = this.session.engine;
+    const def = this.session.workbook.defaultFont;
+    // 2行以上にまたがる結合セルは測らない（Excel と同じ）。折り返すセルは列の幅のままで高さを測る
+    const box = document.createElement('div');
+    box.style.cssText = 'left:0;top:0;visibility:hidden;pointer-events:none';
+    const items: { row: number; el: HTMLElement }[] = [];
+    for (const [r, c, cell] of sh.entries()) {
+      if (!want.has(r)) continue;
+      const m = this.mergeAt(r, c);
+      if (m && m.r1 !== m.r2) continue;
+      if (m && (m.r1 !== r || m.c1 !== c)) continue;
+      const text = displayText(engine.value(sh, r, c).value, cell.fmt);
+      if (!text) continue;
+      const st = sh.style(r, c);
+      const el = document.createElement('div');
+      el.className = 'c';
+      const w = (m ? this.colX[m.c2] : this.colX[c]) - this.colX[c - 1];
+      el.style.cssText = `display:block;width:${st?.wrap ? w + 'px' : 'max-content'};` + styleCss(st, false, def);
+      el.textContent = text;
+      box.appendChild(el);
+      items.push({ row: r, el });
+    }
+    const tallest = new Map<number, number>();
+    if (items.length) {
+      this.layer.appendChild(box);
+      for (const it of items) tallest.set(it.row, Math.max(tallest.get(it.row) ?? 0, Math.ceil(it.el.getBoundingClientRect().height)));
+      box.remove();
+    }
+    await this.setRows(
+      rows.map((r) => {
+        const h = tallest.get(r);
+        return { row: r, height: h && h > ROW_H ? Math.min(MAX_ROW_HEIGHT, pxToPt(Math.min(MAX_ROW_PX, h))) : undefined };
+      }),
+    );
+  }
+
+  /** 今のシートの行の高さを変えて、元に戻せるよう記録する */
+  private async setRows(items: { row: number; height: number | undefined }[]) {
+    const sh = this.sheet;
+    const rows = items.map((it) => ({ sheet: sh.name, row: it.row, before: sh.rowHeights.get(it.row), after: it.height })).filter((x) => x.before !== x.after);
+    if (!rows.length) return;
+    try {
+      await this.track(async () => {
+        await this.session.setRowHeights(rows.map((x) => ({ sheet: x.sheet, row: x.row, height: x.after })));
+        this.recordStep({ rows });
+      });
+    } catch (e) {
+      this.toast(`行の高さを変えられませんでした: ${e instanceof Error ? e.message : String(e)}`, 5000);
+    }
+  }
+
   private onMouseDown(e: MouseEvent) {
     if (e.button !== 0) return;
     if (this.onHeadDown(e)) return;
@@ -1268,7 +1446,8 @@ export class Editor {
     const right = span ? span.c2 + 1 : col + 1;
     const ctrl = e.ctrlKey || e.metaKey;
     const shift = e.shiftKey;
-    const page = Math.floor(this.wrap.clientHeight / ROW_H) - 1;
+    // 1画面に入る行の数（行の高さがまちまちでも、今見えている行の数）
+    const page = Math.max(1, this.rowAt(this.wrap.scrollTop + this.wrap.clientHeight - HEAD_H) - this.rowAt(this.wrap.scrollTop) - 1);
     // Shift を押していれば範囲の動かす側の角を、押していなければアクティブセルを動かす
     const to = (r: number, c: number) => (shift ? this.extendTo(r, c) : this.select(r, c));
     const arrow = (dRow: number, dCol: number) => {
@@ -1618,7 +1797,8 @@ export class Editor {
       this.toast(redo ? 'やり直す操作はありません' : '元に戻す操作はありません', 2000);
       return;
     }
-    if (!Array.isArray(c)) return this.undoCols(c, redo, from, to);
+    if ('cols' in c) return this.undoCols(c, redo, from, to);
+    if ('rows' in c) return this.undoRows(c, redo, from, to);
     const done: Change[] = [];
     const writes: CellInput[] = [];
     let changed = 0;
@@ -1710,6 +1890,31 @@ export class Editor {
     }
     if (changed) this.toast(`他の人が後から幅を変えた列（${changed} 列）は${redo ? 'やり直し' : '元に戻し'}ませんでした`, 5000);
     else if (!done.length) this.toast(`${redo ? 'やり直せる' : '元に戻せる'}列はありませんでした`, 3000);
+  }
+
+  /** 行の高さを元に戻す・やり直す。自分の後に他の人が高さを変えた行は戻さない */
+  private async undoRows(step: RowStep, redo: boolean, from: Step[], to: Step[]) {
+    const done: RowStep['rows'] = [];
+    let changed = 0;
+    for (const x of step.rows) {
+      const exp = redo ? x.before : x.after;
+      const cur = this.session.workbook.sheet(x.sheet)?.rowHeights.get(x.row);
+      if (cur === exp) done.push(x);
+      else changed++;
+    }
+    if (done.length) {
+      const gen = this.recordGen;
+      try {
+        await this.session.setRowHeights(done.map((x) => ({ sheet: x.sheet, row: x.row, height: redo ? x.after : x.before })));
+      } catch (e) {
+        from.push(step);
+        this.toast(`${redo ? 'やり直せ' : '元に戻せ'}ませんでした: ${e instanceof Error ? e.message : String(e)}`, 5000);
+        return;
+      }
+      if (redo || gen === this.recordGen) to.push({ rows: done });
+    }
+    if (changed) this.toast(`他の人が後から高さを変えた行（${changed} 行）は${redo ? 'やり直し' : '元に戻し'}ませんでした`, 5000);
+    else if (!done.length) this.toast(`${redo ? 'やり直せる' : '元に戻せる'}行はありませんでした`, 3000);
   }
 
   /** 範囲の中身を消す（表示形式は残す。Excel の Delete と同じ） */

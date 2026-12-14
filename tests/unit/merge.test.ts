@@ -697,3 +697,60 @@ describe('列の幅（save 方式）', () => {
     expect(await fileWidth(root, 1)).toBe(40);
   });
 });
+
+describe('行の高さ（save 方式）', () => {
+  const fileHeight = async (root: MemDir, row: number) => {
+    const f = await root.read('売上.xlsx');
+    return (await readXlsx('売上.xlsx', f!.bytes)).wb.sheet('S')!.rowHeights.get(row);
+  };
+  const height = (s: Session, row: number) => s.workbook.sheet('S')!.rowHeights.get(row);
+
+  it('高さだけ変えても未保存になり、保存すると書く。元の高さに戻したら未保存でなくなる', async () => {
+    const { root, sessions: [a] } = await setupSave(1);
+    await a.setRowHeights([{ sheet: 'S', row: 1, height: 30 }]);
+    expect(a.unsavedCount).toBe(1);
+    await a.setRowHeights([{ sheet: 'S', row: 1, height: undefined }]);
+    expect(await a.hasUnsaved()).toBe(false);
+    await a.setRowHeights([{ sheet: 'S', row: 2, height: 45 }]);
+    expect(await a.save()).toMatchObject({ ok: true });
+    expect(await fileHeight(root, 2)).toBe(45);
+    expect(await a.hasUnsaved()).toBe(false);
+  });
+
+  it('別の行の高さは両方残り、同じ行は後から保存した人の高さになる。セルの変更・列の幅とも合わせる', async () => {
+    const { root, sessions: [a, b], later } = await setupSave();
+    await a.setRowHeights([
+      { sheet: 'S', row: 1, height: 30 },
+      { sheet: 'S', row: 2, height: 40 },
+    ]);
+    expect(await a.save()).toMatchObject({ ok: true });
+    later();
+    b.resolveConflicts = async () => {
+      throw new Error('聞かないはず');
+    };
+    await b.setRowHeights([
+      { sheet: 'S', row: 2, height: 50 },
+      { sheet: 'S', row: 3, height: 20 },
+    ]);
+    await b.setColWidths([{ sheet: 'S', col: 1, width: 20 }]);
+    await b.commit(P(2, 1), '20');
+    expect(await b.save()).toMatchObject({ ok: true });
+    expect(await fileHeight(root, 1)).toBe(30);
+    expect(await fileHeight(root, 2)).toBe(50);
+    expect(await fileHeight(root, 3)).toBe(20);
+    expect(await fileVal(root, 'A2')).toBe(20);
+    expect(height(b, 1)).toBe(30);
+    expect(await b.hasUnsaved()).toBe(false);
+  });
+
+  it('範囲外の高さは書かない', async () => {
+    const { sessions: [a] } = await setupSave(1);
+    await a.setRowHeights([
+      { sheet: 'S', row: 1, height: 0 },
+      { sheet: 'S', row: 1, height: 500 },
+      { sheet: 'S', row: 0, height: 20 },
+    ]);
+    expect(height(a, 1)).toBeUndefined();
+    expect(await a.hasUnsaved()).toBe(false);
+  });
+});

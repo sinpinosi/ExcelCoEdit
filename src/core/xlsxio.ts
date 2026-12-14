@@ -154,6 +154,12 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
       const w = ws.getColumn(c).width;
       if (w) sh.colWidths.set(c, w);
     }
+    // 行の高さ。シートの標準の高さと同じ行は、指定なしとして扱う
+    const defH = ws.properties?.defaultRowHeight;
+    for (let r = 1; r <= ws.rowCount; r++) {
+      const h = ws.findRow(r)?.height;
+      if (h && h > 0 && h !== defH) sh.rowHeights.set(r, Math.min(h, 409));
+    }
     wb.sheets.push(sh);
   });
   dropDefaultFont(wb);
@@ -308,6 +314,21 @@ export function applyCols(loaded: Loaded, cols: Iterable<{ sheet: string; col: n
     const ws = loaded.book.getWorksheet(sh?.name ?? c.sheet);
     if (!sh || !ws) continue;
     ws.getColumn(c.col).width = sh.colWidths.get(c.col);
+  }
+}
+
+/** 高さを変えた行を ExcelJS のブックに当てる（標準の高さに戻した行は高さの指定を外す） */
+export function applyRows(loaded: Loaded, rows: Iterable<{ sheet: string; row: number }>) {
+  for (const x of rows) {
+    const sh = loaded.wb.sheet(x.sheet);
+    const ws = loaded.book.getWorksheet(sh?.name ?? x.sheet);
+    if (!sh || !ws) continue;
+    const h = sh.rowHeights.get(x.row);
+    if (h !== undefined) ws.getRow(x.row).height = h;
+    else {
+      const row = ws.findRow(x.row);
+      if (row) delete (row as any).height;
+    }
   }
 }
 

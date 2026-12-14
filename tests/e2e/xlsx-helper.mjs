@@ -31,6 +31,7 @@ if (cmd === 'make') {
       bold: !!ws.getRow(1).font?.bold,
       merged: wb.getWorksheet('メモ').getCell('A2').isMerged,
       widths: [1, 2, 3, 4, 5, 6].map((c) => ws.getColumn(c).width ?? null),
+      heights: [1, 2, 3, 4, 5, 6].map((r) => ws.getRow(r).height ?? null),
     }),
   );
 }
