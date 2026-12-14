@@ -10,6 +10,7 @@ import { Session, type Timing, findGoodBackup, restoreBackup } from './core/sess
 import { BrokenXlsxError } from './core/xlsxio';
 import { renderCheck } from './ui/check';
 import { Editor } from './ui/editor';
+import { classifyEntry, errText, installErrorHandlers, log, logEnv, logText, onLog } from './ui/diag';
 import { loadFolder, loadName, saveFolder, saveName, tabId } from './ui/store';
 
 const app = document.getElementById('app')!;
@@ -43,17 +44,30 @@ type PermHandle = FileSystemDirectoryHandle & {
 
 async function ensurePermission(h: PermHandle, ask: boolean): Promise<boolean> {
   if (!h.queryPermission) return true;
-  if ((await h.queryPermission({ mode: 'readwrite' })) === 'granted') return true;
+  const now = await h.queryPermission({ mode: 'readwrite' });
+  log(`書き込みの許可（いま）: ${now}`);
+  if (now === 'granted') return true;
   if (!ask || !h.requestPermission) return false;
-  return (await h.requestPermission({ mode: 'readwrite' })) === 'granted';
+  const asked = await h.requestPermission({ mode: 'readwrite' });
+  log(`書き込みの許可（求めた結果）: ${asked}`);
+  return asked === 'granted';
 }
 
-async function listXlsx(h: FileSystemDirectoryHandle): Promise<string[]> {
+type Listing = { names: string[]; skipped: { name: string; reason: string }[] };
+
+async function listXlsx(h: FileSystemDirectoryHandle): Promise<Listing> {
   const names: string[] = [];
+  const skipped: Listing['skipped'] = [];
+  log(`「${h.name}」の中を読みます`);
   for await (const [name, entry] of (h as any).entries() as AsyncIterable<[string, FileSystemHandle]>) {
-    if (entry.kind === 'file' && /\.(xlsx|xlsm)$/i.test(name) && !name.startsWith('~$')) names.push(name);
+    const r = classifyEntry(name, entry.kind);
+    if (r === 'ok') names.push(name);
+    else skipped.push({ name, reason: r });
   }
-  return names.sort((a, b) => a.localeCompare(b, 'ja'));
+  log(`読み終わり: .xlsx/.xlsm ${names.length} 件、それ以外 ${skipped.length} 件`);
+  for (const s of skipped.slice(0, 30)) log(`  出さない: ${s.name}（${s.reason}）`);
+  if (skipped.length > 30) log(`  …ほか ${skipped.length - 30} 件`);
+  return { names: names.sort((a, b) => a.localeCompare(b, 'ja')), skipped };
 }
 
 // 細い線のアイコン（色は currentColor）
@@ -95,6 +109,7 @@ function showStart(message = '') {
         </section>
         <p class="note" data-test="save-note">${saveNote(config)}</p>
         <details class="check-box"><summary>このツールで計算できるか調べる</summary><div class="check"></div></details>
+        <details class="check-box diag" data-test="diag"><summary>記録（うまく動かないときは、これをコピーして伝えてください）</summary><button class="copy-log">コピー</button><pre class="log" data-test="log"></pre></details>
       </div>
     </div>`;
   renderCheck(app.querySelector<HTMLElement>('.check')!);
@@ -103,6 +118,33 @@ function showStart(message = '') {
   const reuse = app.querySelector<HTMLButtonElement>('.reuse')!;
   const pick = app.querySelector<HTMLButtonElement>('.pick')!;
   nameInput.addEventListener('input', () => nameInput.classList.remove('need'));
+
+  const diag = app.querySelector<HTMLDetailsElement>('.diag')!;
+  const logPre = app.querySelector<HTMLElement>('.log')!;
+  const drawLog = () => {
+    logPre.textContent = logText();
+  };
+  drawLog();
+  const offLog = onLog(() => (logPre.isConnected ? drawLog() : offLog()));
+  app.querySelector<HTMLButtonElement>('.copy-log')!.addEventListener('click', async (ev) => {
+    const b = ev.currentTarget as HTMLButtonElement;
+    try {
+      await navigator.clipboard.writeText(logText());
+      b.textContent = 'コピーしました';
+    } catch {
+      // コピーできない環境では、選択して Ctrl+C してもらう
+      getSelection()?.selectAllChildren(logPre);
+      b.textContent = '選択しました。Ctrl+C でコピーしてください';
+    }
+  });
+  /** エラーを一覧の場所に出し、記録にも残して開いておく */
+  const showError = (prefix: string, e: unknown) => {
+    const t = errText(e);
+    log(`エラー: ${prefix}${t}`);
+    if ((e as Error)?.stack) log(String((e as Error).stack));
+    files.innerHTML = `<p class="error box">${esc(prefix + t)}<br><small>下の「記録」をコピーして伝えてください。</small></p>`;
+    diag.open = true;
+  };
 
   // 一覧を出したあとは「別のフォルダを選ぶ」だけを控えめに残す
   const setPickSecondary = () => {
@@ -122,12 +164,21 @@ function showStart(message = '') {
   };
 
   const showFiles = async (h: FileSystemDirectoryHandle) => {
-    const names = await listXlsx(h);
+    const { names, skipped } = await listXlsx(h);
     reuse.hidden = true;
     setPickSecondary();
     const head = `<div class="folder-name">${ICON_FOLDER}${esc(h.name)}<span class="count">${names.length} 件</span></div>`;
     if (!names.length) {
-      files.innerHTML = `${head}<p class="empty">このフォルダに .xlsx がありません。</p>`;
+      const items = skipped
+        .slice(0, 30)
+        .map((s) => `<li>${esc(s.name)} <span class="hint">… ${esc(s.reason)}</span></li>`)
+        .join('');
+      const more = skipped.length > 30 ? `<li class="hint">…ほか ${skipped.length - 30} 件</li>` : '';
+      const found = skipped.length
+        ? `<p class="hint">このフォルダで見つかったもの（${skipped.length} 件。一覧に出さない理由つき）</p><ul class="skipped" data-test="skipped">${items}${more}</ul>`
+        : '<p class="hint">このフォルダの中は空に見えます（ファイルもフォルダも見つかりませんでした）。</p>';
+      files.innerHTML = `${head}<p class="empty">このフォルダに .xlsx がありません。</p>${found}`;
+      diag.open = true;
       return;
     }
     files.innerHTML = `${head}<ul class="file-list">${names
@@ -145,16 +196,28 @@ function showStart(message = '') {
   };
 
   pick.addEventListener('click', async () => {
+    log('「フォルダを選ぶ」を押しました');
+    let h: FileSystemDirectoryHandle;
     try {
-      const h = (await (window as any).showDirectoryPicker({ mode: 'readwrite', id: 'coedit' })) as FileSystemDirectoryHandle;
+      h = (await (window as any).showDirectoryPicker({ mode: 'readwrite', id: 'coedit' })) as FileSystemDirectoryHandle;
+      log(`選んだフォルダ: ${h.name}`);
+    } catch (e) {
+      // 取り消しは記録だけ（Chrome が開けないフォルダを止めたときも、取り消し扱いになることがある）
+      if ((e as DOMException).name === 'AbortError') log(`フォルダの選択が取り消されました（${errText(e)}）`);
+      else showError('フォルダを選べませんでした：', e);
+      return;
+    }
+    try {
       if (!(await ensurePermission(h, true))) {
+        log('書き込みが許可されませんでした');
         files.innerHTML = '<p class="error box">フォルダへの書き込みが許可されませんでした。</p>';
+        diag.open = true;
         return;
       }
       await saveFolder(h);
       await showFiles(h);
     } catch (e) {
-      if ((e as DOMException).name !== 'AbortError') files.innerHTML = `<p class="error box">${esc(String((e as Error).message ?? e))}</p>`;
+      showError(`「${h.name}」を読めませんでした：`, e);
     }
   });
 
@@ -165,6 +228,7 @@ function showStart(message = '') {
     reuse.innerHTML = `${ICON_FOLDER}前回の「${esc(h.name)}」を開く`;
     setPickSecondary();
     reuse.addEventListener('click', async () => {
+      log(`前回のフォルダ「${h.name}」を開きます`);
       try {
         if (!(await ensurePermission(h, true))) {
           files.innerHTML = '<p class="error box">フォルダへの書き込みが許可されませんでした。「別のフォルダを選ぶ」から選び直してください。</p>';
@@ -172,13 +236,14 @@ function showStart(message = '') {
         }
         await showFiles(h);
       } catch (e) {
-        files.innerHTML = `<p class="error box">前回のフォルダを開けませんでした（${esc(String((e as Error).message ?? e))}）。「別のフォルダを選ぶ」から選び直してください。</p>`;
+        showError('前回のフォルダを開けませんでした（「別のフォルダを選ぶ」から選び直してください）：', e);
       }
     });
   });
 }
 
 async function openFile(h: FileSystemDirectoryHandle, fileName: string, name: string, c: Config = config) {
+  log(`「${fileName}」を開きます（方式: ${c.mode}）`);
   app.innerHTML = `<div class="loading">「${esc(fileName)}」を読み込んでいます…</div>`;
   try {
     const opts = { dir: new FsaDir(h), fileName, id: tabId(), name, timing: timingOf(c) };
@@ -191,6 +256,8 @@ async function openFile(h: FileSystemDirectoryHandle, fileName: string, name: st
     (app.querySelector('.grid-wrap') as HTMLElement).focus();
     return session;
   } catch (e) {
+    log(`「${fileName}」を開けませんでした: ${errText(e)}`);
+    if ((e as Error)?.stack) log(String((e as Error).stack));
     // 書き込みの途中で失敗したなどで壊れている：読める控えがあれば、戻すかを聞く
     if (e instanceof BrokenXlsxError) {
       const dir = new FsaDir(h);
@@ -241,4 +308,7 @@ window.addEventListener('beforeunload', (e) => {
   },
 };
 
+installErrorHandlers();
+logEnv();
+log(`設定: 方式 ${config.mode}（coedit.config.js ${(window as any).COEDIT_CONFIG ? 'あり' : 'なし'}）`);
 showStart();
