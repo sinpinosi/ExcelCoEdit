@@ -357,7 +357,14 @@ use chrome, FireFox or Internet Explorer 11`)}var a=e(`safe-buffer`),o=e(`random
 /*$vite$:1*/</style>
   </head>
   <body>
-    <div id="app"></div>
+    <!-- 中の案内は JavaScript が動かないときだけ見える（動けば main.ts が書き換える） -->
+    <div id="app">
+      <div style="max-width: 40em; margin: 3em auto; padding: 0 1em; font-family: sans-serif; line-height: 1.7">
+        <h1 style="font-size: 1.3em">画面が表示されません</h1>
+        <p>配布用のファイルは <b>dist フォルダの coedit.html（約 1.3MB）</b>です。この画面が出ている coedit.html が 1KB 未満なら、それは開発用のファイルです。</p>
+        <p>約 1.3MB の coedit.html でもこの画面が出る場合は、パソコン版の Chrome か Edge の最新版で開いてください。それでも出る場合は、F12 キーで開く「Console」の赤いメッセージを管理者に伝えてください。</p>
+      </div>
+    </div>
     <!-- 同じフォルダの設定（無くても動く）。file:// でも読めるよう、モジュールでない script で読む -->
     <script src="./coedit.config.js"></script>
   </body>
