@@ -754,3 +754,58 @@ describe('行の高さ（save 方式）', () => {
     expect(await a.hasUnsaved()).toBe(false);
   });
 });
+
+describe('セルの結合（save 方式）', () => {
+  const fileMerges = async (root: MemDir) => {
+    const f = await root.read('売上.xlsx');
+    return (await readXlsx('売上.xlsx', f!.bytes)).wb.sheet('S')!.merges;
+  };
+
+  it('結合だけでも未保存になり、保存すると書く。解除して元に戻したら未保存でなくなる', async () => {
+    const { root, sessions: [a] } = await setupSave(1);
+    await a.setMerges([{ sheet: 'S', range: 'A5:B6', on: true }]);
+    expect(a.unsavedCount).toBe(1);
+    await a.setMerges([{ sheet: 'S', range: 'A5:B6', on: false }]);
+    expect(await a.hasUnsaved()).toBe(false);
+    await a.setMerges([{ sheet: 'S', range: 'C5:D5', on: true }]);
+    expect(await a.save()).toMatchObject({ ok: true });
+    expect(await fileMerges(root)).toEqual(['C5:D5']);
+    expect(await a.hasUnsaved()).toBe(false);
+    await a.setMerges([{ sheet: 'S', range: 'C5:D5', on: false }]);
+    expect(await a.save()).toMatchObject({ ok: true });
+    expect(await fileMerges(root)).toEqual([]);
+  });
+
+  it('別の範囲の結合は両方残り、重なる結合は後から保存した人の方になる。セルの変更とも合わせる', async () => {
+    const { root, sessions: [a, b], later } = await setupSave();
+    await a.setMerges([
+      { sheet: 'S', range: 'A5:B6', on: true },
+      { sheet: 'S', range: 'E1:F1', on: true },
+    ]);
+    expect(await a.save()).toMatchObject({ ok: true });
+    later();
+    b.resolveConflicts = async () => {
+      throw new Error('聞かないはず');
+    };
+    await b.setMerges([
+      { sheet: 'S', range: 'B6:C7', on: true },
+      { sheet: 'S', range: 'A9:A10', on: true },
+    ]);
+    await b.commit(P(2, 1), '20');
+    expect(await b.save()).toMatchObject({ ok: true });
+    expect((await fileMerges(root)).sort()).toEqual(['A9:A10', 'B6:C7', 'E1:F1']);
+    expect(await fileVal(root, 'A2')).toBe(20);
+    expect(b.workbook.sheet('S')!.merges.sort()).toEqual(['A9:A10', 'B6:C7', 'E1:F1']);
+    expect(await b.hasUnsaved()).toBe(false);
+  });
+
+  it('相手と同じ結合をしていたら書くものは無い', async () => {
+    const { sessions: [a, b], later } = await setupSave();
+    await a.setMerges([{ sheet: 'S', range: 'A5:B6', on: true }]);
+    expect(await a.save()).toMatchObject({ ok: true });
+    later();
+    await b.setMerges([{ sheet: 'S', range: 'A5:B6', on: true }]);
+    expect(await b.save()).toMatchObject({ ok: false, reason: 'nothing' });
+    expect(await b.hasUnsaved()).toBe(false);
+  });
+});

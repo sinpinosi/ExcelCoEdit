@@ -3,6 +3,7 @@
  * 表は見えている範囲のセルだけを DOM に置き、スクロールのたびに作り直す。
  */
 import { colToName, toAddr } from '../core/addr';
+import { type Rect, overlaps, parseRange, rangeText } from '../core/cellMerge';
 import { formatNumber } from '../core/format';
 import { displayText, unsupportedIn } from '../core/formula';
 import { type FillOut, copyCell, fillCopy, fillSeries } from '../core/fill';
@@ -71,8 +72,15 @@ interface ColStep {
 interface RowStep {
   rows: { sheet: string; row: number; before: number | undefined; after: number | undefined }[];
 }
+/** セルの結合・解除1回分。on は結合した範囲、off は解除した範囲、cells は結合で消した値 */
+interface MergeStep {
+  merge: string;
+  on: string[];
+  off: string[];
+  cells: Change[];
+}
 /** 元に戻す・やり直すの1回分 */
-type Step = Change[] | ColStep | RowStep;
+type Step = Change[] | ColStep | RowStep | MergeStep;
 /** 列の幅の境目をつかめる幅（境目から左右にこのピクセル） */
 const GRIP = 4;
 /** ドラッグで狭められる最小の列の幅（ピクセル） */
@@ -104,19 +112,8 @@ const NODE_ATTRS = ['data-addr', 'data-locked-by', 'data-peer', 'title'];
 const cellKey = (p: CellPos) => `${p.sheet}!${p.row},${p.col}`;
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
 
-interface Merge {
-  r1: number;
-  c1: number;
-  r2: number;
-  c2: number;
-}
-
-function parseRange(a: string): Merge | null {
-  const m = /^([A-Z]+)(\d+):([A-Z]+)(\d+)$/i.exec(a);
-  if (!m) return null;
-  const col = (s: string) => [...s.toUpperCase()].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0);
-  return { r1: Number(m[2]), c1: col(m[1]), r2: Number(m[4]), c2: col(m[3]) };
-}
+type Merge = Rect;
+const readMerges = (sh: Sheet) => sh.merges.map(parseRange).filter((m): m is Merge => !!m);
 
 export class Editor {
   private sheet: Sheet;
@@ -225,6 +222,18 @@ export class Editor {
       this.render();
       this.refreshStatus();
     };
+    session.onMerges = () => {
+      if (session instanceof MergeSession) this.unsaved = session.unsavedCount > 0;
+      else this.unsaved = true;
+      this.merges = readMerges(this.sheet);
+      // アクティブセルが結合の途中になったら、結合の左上へ移る
+      const m = this.mergeAt(this.sel.row, this.sel.col);
+      if (m && !this.edit && (m.r1 !== this.sel.row || m.c1 !== this.sel.col)) this.select(m.r1, m.c1);
+      this.render();
+      this.refreshTools();
+      if (!this.edit) this.refreshBar();
+      this.refreshStatus();
+    };
     if (session instanceof MergeSession) {
       session.resolveConflicts = (c) => chooseConflicts(c);
       session.confirmBroken = async (detail) =>
@@ -275,7 +284,7 @@ export class Editor {
       return;
     }
     this.sheet = sh;
-    this.merges = sh.merges.map(parseRange).filter((m): m is Merge => !!m);
+    this.merges = readMerges(sh);
     this.nRows = Math.max(sh.maxRow + 100, this.nRows);
     this.nCols = Math.max(sh.maxCol + 10, this.nCols);
     this.layoutCols();
@@ -329,6 +338,7 @@ export class Editor {
           <button class="tb" data-h="center" data-test="fmt-center" title="中央揃え"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M4 6.5h8M2 10h12M4 13.5h8" stroke="currentColor" stroke-width="1.4"/></svg></button>
           <button class="tb" data-h="right" data-test="fmt-right" title="右揃え"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M6 6.5h8M2 10h12M6 13.5h8" stroke="currentColor" stroke-width="1.4"/></svg></button>
           <span class="sep"></span>
+          <button class="tb merge" data-test="fmt-merge" title="セルの結合：選んだ範囲を1つのセルにする（結合したセルを選んで押すと解除）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="1.5" y="2.5" width="13" height="11" rx="1" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M3.5 8h9M3.5 8l2-2M3.5 8l2 2M12.5 8l-2-2M12.5 8l-2 2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></button>
           <button class="tb painter" data-test="fmt-painter" title="書式のコピー/貼り付け：押してから、書式を貼るセルを選ぶ（ダブルクリックすると続けて貼れる。Esc でやめる）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="2" y="1.5" width="10" height="4" rx="1" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M12 3.5h2v4H7.5v2" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="6.2" y="9.5" width="2.6" height="5" rx=".8" fill="currentColor"/></svg></button>
         </div>
         <div class="palette" data-test="palette" hidden></div>
@@ -421,7 +431,7 @@ export class Editor {
   private useSheet(sh: Sheet) {
     this.cancelEdit();
     this.sheet = sh;
-    this.merges = sh.merges.map(parseRange).filter((m): m is Merge => !!m);
+    this.merges = readMerges(sh);
     this.nRows = Math.max(sh.maxRow + 100, 200);
     this.nCols = Math.max(sh.maxCol + 10, 26);
     this.layoutCols();
@@ -1797,6 +1807,7 @@ export class Editor {
       this.toast(redo ? 'やり直す操作はありません' : '元に戻す操作はありません', 2000);
       return;
     }
+    if ('merge' in c) return this.undoMerge(c, redo, from, to);
     if ('cols' in c) return this.undoCols(c, redo, from, to);
     if ('rows' in c) return this.undoRows(c, redo, from, to);
     const done: Change[] = [];
@@ -1865,6 +1876,111 @@ export class Editor {
     if (locked) msg.push(`他の人が編集中のセル ${locked} 個`);
     if (msg.length) this.toast(`${msg.join('と、')}は${redo ? 'やり直し' : '元に戻し'}ませんでした`, 5000);
     else if (!done.length) this.toast(`${redo ? 'やり直せる' : '元に戻せる'}セルはありませんでした`, 3000);
+  }
+
+  /**
+   * 結合・解除を元に戻す・やり直す。自分の後に他の人が結合を変えていたら戻さない。
+   * 戻すときは「解除 → 消した値を戻す → 解除していた結合を戻す」、やり直すときは「値を消す → 結合」の順
+   */
+  private async undoMerge(step: MergeStep, redo: boolean, from: Step[], to: Step[]) {
+    const sh = this.session.workbook.sheet(step.merge);
+    const has = (range: string) => !!sh?.merges.some((m) => {
+      const r = parseRange(m);
+      return !!r && rangeText(r) === range;
+    });
+    const what = redo ? 'やり直し' : '元に戻し';
+    // 今の結合が、この操作の後（やり直すなら前）のままか
+    if (!sh || step.on.some((r) => has(r) === redo) || step.off.some((r) => has(r) !== redo)) {
+      this.toast(`他の人が後から結合を変えたため、${what}ませんでした`, 5000);
+      return;
+    }
+    const writes: CellInput[] = [];
+    const done: Change[] = [];
+    let skipped = 0;
+    for (const x of step.cells) {
+      const exp = redo ? x.before : x.after;
+      const tgt = redo ? x.after : x.before;
+      if (valueKey(this.snap(x.pos)) !== valueKey(exp) || this.session.lockedBy(x.pos)) {
+        skipped++;
+        continue;
+      }
+      done.push(x);
+      writes.push({ pos: x.pos, input: tgt.input, fmt: tgt.fmt ?? 'General' });
+    }
+    const sheet = sh.name;
+    const gen = this.recordGen;
+    try {
+      if (redo) {
+        if (writes.length) await this.session.commitMany(writes);
+        await this.session.setMerges([...step.off.map((range) => ({ sheet, range, on: false })), ...step.on.map((range) => ({ sheet, range, on: true }))]);
+      } else {
+        if (step.on.length) await this.session.setMerges(step.on.map((range) => ({ sheet, range, on: false })));
+        if (writes.length) await this.session.commitMany(writes);
+        if (step.off.length) await this.session.setMerges(step.off.map((range) => ({ sheet, range, on: true })));
+      }
+    } catch (e) {
+      from.push(step);
+      this.toast(`${redo ? 'やり直せ' : '元に戻せ'}ませんでした: ${e instanceof Error ? e.message : String(e)}`, 5000);
+      return;
+    }
+    if (redo || gen === this.recordGen) to.push({ ...step, cells: done });
+    if (!this.edit) this.refreshBar();
+    this.render();
+    if (skipped) this.toast(`他の人が後から変更したセル・編集中のセル（${skipped} 個）の値は${what}ませんでした`, 5000);
+  }
+
+  /** ツールバーの結合ボタン。選んだ範囲が結合に触れていれば解除し、触れていなければ結合する */
+  private async toggleMerge() {
+    if (this.edit) await this.finishEdit(true);
+    await this.undoChain;
+    await this.settled();
+    const g = this.range();
+    const sheet = this.sheet.name;
+    const touching = this.merges.filter((m) => overlaps(m, g));
+    if (touching.length) {
+      const off = touching.map(rangeText);
+      await this.track(async () => {
+        await this.session.setMerges(off.map((range) => ({ sheet, range, on: false })));
+        this.recordStep({ merge: sheet, on: [], off, cells: [] });
+      });
+      this.refreshTools();
+      return;
+    }
+    if (g.r1 === g.r2 && g.c1 === g.c2) {
+      this.toast('結合する範囲（2つ以上のセル）を選んでから押してください', 3000);
+      return;
+    }
+    if ((g.r1 === 1 && g.r2 === MAX_ROW) || (g.c1 === 1 && g.c2 === MAX_COL) || (g.r2 - g.r1 + 1) * (g.c2 - g.c1 + 1) > FILL_LIMIT) {
+      this.toast(`選んでいる範囲が広すぎるため結合しませんでした（${FILL_LIMIT.toLocaleString()} セルまで）`, 5000);
+      return;
+    }
+    const inside = (p: CellPos) => p.sheet.toLowerCase() === sheet.toLowerCase() && p.row >= g.r1 && p.row <= g.r2 && p.col >= g.c1 && p.col <= g.c2;
+    const busy = this.session.others().find((p) => p.editing && inside(p.editing));
+    if (busy) {
+      this.toast(`${busy.name} さんが範囲の中のセルを編集中のため、結合しませんでした`, 5000);
+      return;
+    }
+    // 左上以外の値は消える（Excel と同じ）
+    const tails: CellInput[] = [];
+    for (const [r, c, cell] of this.sheet.entries()) {
+      if (r < g.r1 || r > g.r2 || c < g.c1 || c > g.c2 || (r === g.r1 && c === g.c1) || (cell.v === null && !cell.f)) continue;
+      tails.push({ pos: this.pos(r, c), input: '' });
+    }
+    if (tails.length && !confirm('結合すると、左上のセルの値だけが残り、ほかのセルの値は消えます。結合しますか？')) return;
+    const range = rangeText(g);
+    try {
+      await this.track(async () => {
+        const was = tails.map((it) => this.snap(it.pos));
+        if (tails.length) await this.session.commitMany(tails);
+        await this.session.setMerges([{ sheet, range, on: true }]);
+        this.recordStep({ merge: sheet, on: [range], off: [], cells: tails.map((it, i) => ({ pos: it.pos, before: was[i], after: this.snap(it.pos) })) });
+      });
+    } catch (e) {
+      this.toast(`結合できませんでした: ${e instanceof Error ? e.message : String(e)}`, 5000);
+      return;
+    }
+    this.select(g.r1, g.c1);
+    this.refreshTools();
   }
 
   /** 列の幅を元に戻す・やり直す。自分の後に他の人が幅を変えた列は戻さない */
@@ -2194,6 +2310,7 @@ export class Editor {
       sp.querySelector('.main')!.addEventListener('click', () => void this.applyColor(kind, this.lastColor[kind]));
       sp.querySelector('.drop')!.addEventListener('click', (e) => this.openPalette(kind, e.currentTarget as HTMLElement));
     }
+    bar.querySelector('.merge')!.addEventListener('click', () => void this.toggleMerge());
     const painter = bar.querySelector<HTMLButtonElement>('.painter')!;
     painter.addEventListener('click', (e) => {
       // 2回目のクリック（ダブルクリック）なら続けて貼る形にする
@@ -2237,6 +2354,8 @@ export class Editor {
     for (const b of this.fmtBar.querySelectorAll<HTMLButtonElement>('button[data-k]')) b.classList.toggle('on', !!st?.[b.dataset.k as ToggleKey]);
     for (const b of this.fmtBar.querySelectorAll<HTMLButtonElement>('button[data-h]')) b.classList.toggle('on', st?.h === b.dataset.h);
     this.fmtBar.querySelector('.painter')!.classList.toggle('on', !!this.painter);
+    const g = this.range();
+    this.fmtBar.querySelector('.merge')!.classList.toggle('on', this.merges.some((m) => overlaps(m, g)));
   }
 
   /** 色のボタンの下の帯を、最後に選んだ色にする */

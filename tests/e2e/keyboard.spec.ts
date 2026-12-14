@@ -638,3 +638,73 @@ for (const mode of ['save', 'realtime'] as const) {
     await expect.poll(() => height(2)).toBe(22);
   });
 }
+
+/* ---------- セルの結合（ツールバーのボタン。2方式とも） ---------- */
+
+for (const mode of ['save', 'realtime'] as const) {
+  test(`[${mode}] 範囲を結合し、左上以外の値を消す。Ctrl+Z で戻し、結合したセルで押すと解除する`, async ({ page }) => {
+    const folder = await open(page, mode);
+    const btn = page.locator('[data-test=fmt-merge]');
+    const size = (a: string) => cell(page, a).evaluate((el) => [Math.round(el.getBoundingClientRect().width), Math.round(el.getBoundingClientRect().height)]);
+    const [w1] = await size('A2');
+    const [w2] = await size('B2');
+
+    // 1セルだけなら案内だけ出す
+    await cell(page, 'A2').click();
+    await btn.click();
+    await expect(page.locator('[data-test=toast]')).toContainText('2つ以上のセル');
+
+    // A2:B3 を結合する。値が消える確認を出す
+    await cell(page, 'B3').click({ modifiers: ['Shift'] });
+    let asked = '';
+    page.once('dialog', (d) => {
+      asked = d.message();
+      void d.accept();
+    });
+    await btn.click();
+    await expect(cell(page, 'B2')).toHaveCount(0);
+    expect(asked).toContain('左上のセルの値だけが残り');
+    const [mw, mh] = await size('A2');
+    expect(Math.abs(mw - (w1 + w2))).toBeLessThanOrEqual(1);
+    expect(mh).toBeGreaterThanOrEqual(43);
+    await expect(cell(page, 'A2')).toHaveText('りんご');
+    await expect(btn).toHaveClass(/\bon\b/);
+    await expect(addr(page)).toHaveText('A2');
+
+    // Ctrl+Z で結合を戻し、消した値も戻る。Ctrl+Y でもう一度結合する
+    await page.keyboard.press('Control+z');
+    await expect(cell(page, 'B2')).toHaveText('120');
+    await expect(cell(page, 'A3')).toHaveText('みかん');
+    await page.keyboard.press('Control+y');
+    await expect(cell(page, 'B2')).toHaveCount(0);
+    await expect(cell(page, 'A2')).toHaveText('りんご');
+
+    if (mode === 'realtime') {
+      const b = await page.context().newPage();
+      await b.goto('/coedit.html');
+      await join(b, folder, mode, 'Bさん');
+      await expect(cell(b, 'A2')).toHaveText('りんご');
+      await expect(cell(b, 'B2')).toHaveCount(0, { timeout: 8000 });
+      await b.close();
+    } else {
+      await expect(page.locator('[data-test=status]')).toHaveText(/未保存の変更 \d+ 個/);
+    }
+
+    await page.keyboard.press('Control+s');
+    await expect(page.locator('[data-test=toast]')).toContainText('保存しました', { timeout: 10000 });
+    let r = checkXlsx(await readXlsxB64(page, folder));
+    expect(r.merges).toEqual(['A2:B3']);
+    expect(r.vals[0]).toBe('りんご');
+
+    // 結合したセルを選んで押すと解除する。消えた値は戻らない
+    await cell(page, 'A2').click();
+    await btn.click();
+    await expect(cell(page, 'B2')).toHaveText('');
+    await expect(btn).not.toHaveClass(/\bon\b/);
+    await page.keyboard.press('Control+s');
+    await expect(page.locator('[data-test=toast]').last()).toContainText('保存しました', { timeout: 10000 });
+    await expect.poll(async () => checkXlsx(await readXlsxB64(page, folder)).merges).toEqual([]);
+    r = checkXlsx(await readXlsxB64(page, folder));
+    expect(r.vals).toEqual(['りんご', null, null, null]);
+  });
+}

@@ -9,11 +9,12 @@
  *                      同じセルを両方が違う値にしていたら、ロックを外して利用者に選ばせ、もう一度最初から
  * 他の人の選択中のセル・編集中の鍵は扱わない（同じセルの同時編集は保存のときに選ぶ）。
  */
+import { normRange, overlaps, parseRange } from './cellMerge';
 import { Engine } from './formula';
 import { formatNumber } from './format';
 import { type Change, type Choice, type Choices, cellKey, changedCells, contentHash, keepMineCell, mergeStyle, planMerge } from './merge';
-import { cellToInput } from './model';
-import { type CellInput, type CellPos, type ColWidth, MAX_COL_WIDTH, MAX_ROW_HEIGHT, type RowHeight, type SaveResult, Session, type SessionOptions, applyInput, validPos } from './session';
+import { type Sheet, cellToInput } from './model';
+import { type CellInput, type CellPos, type ColWidth, MAX_COL_WIDTH, MAX_ROW_HEIGHT, type MergeChange, type RowHeight, type SaveResult, Session, type SessionOptions, applyInput, validPos } from './session';
 import { type CellStyle, type StylePatch, patchStyle, sameStyle } from './style';
 import { BrokenXlsxError, readXlsx } from './xlsxio';
 
@@ -41,6 +42,18 @@ const MAX_ROUNDS = 5;
 
 const colEditKey = (sheet: string, col: number) => `${sheet.toLowerCase()}\u0000${col}`;
 const rowEditKey = (sheet: string, row: number) => `${sheet.toLowerCase()}\u0000r\u0000${row}`;
+const mergeEditKey = (sheet: string, range: string) => `${sheet.toLowerCase()}\u0000m\u0000${range}`;
+
+const hasMerge = (sh: Sheet, range: string) => sh.merges.some((m) => normRange(m) === range);
+/** シートの結合を1範囲分変える。結合するときは、重なる結合を外す */
+function putMerge(sh: Sheet, range: string, on: boolean) {
+  const r = parseRange(range)!;
+  const rest = sh.merges.filter((m) => {
+    const x = parseRange(m);
+    return on ? !x || !overlaps(x, r) : normRange(m) !== range;
+  });
+  sh.merges = on ? [...rest, range] : rest;
+}
 
 export class MergeSession extends Session {
   override readonly mode = 'save' as const;
@@ -55,6 +68,8 @@ export class MergeSession extends Session {
   private colEdits = new Map<string, { sheet: string; col: number; base: number | undefined }>();
   /** 自分が高さを変えた行と、最初に変える前の高さ（undefined は標準の高さ） */
   private rowEdits = new Map<string, { sheet: string; row: number; base: number | undefined }>();
+  /** 自分が結合・解除した範囲と、最初に変える前に結合していたか */
+  private mergeEdits = new Map<string, { sheet: string; range: string; on: boolean; base: boolean }>();
   private workReady = false;
   /** 実行中の保存（保存の途中や、ぶつかったセルを選んでいる間は次の保存を待たせる） */
   private running: Promise<SaveResult> | null = null;
@@ -177,9 +192,28 @@ export class MergeSession extends Session {
     if (hit) this.onRows();
   }
 
-  /** まだ書いていない変更（セル・列・行）の数 */
+  /** 結合・解除を手元のブックに当てて、変更の一覧を更新する（保存のときに書く） */
+  override async setMerges(items: MergeChange[]) {
+    let hit = false;
+    for (const it of items) {
+      const range = typeof it.sheet === 'string' ? normRange(it.range) : null;
+      const sh = range && this.loaded.wb.sheet(it.sheet);
+      if (!range || !sh) continue;
+      const on = !!it.on;
+      const k = mergeEditKey(sh.name, range);
+      const base = this.mergeEdits.has(k) ? this.mergeEdits.get(k)!.base : hasMerge(sh, range);
+      if (hasMerge(sh, range) !== on) hit = true;
+      putMerge(sh, range, on);
+      // 元に戻したら、変更なしとして扱う
+      if (on === base) this.mergeEdits.delete(k);
+      else this.mergeEdits.set(k, { sheet: sh.name, range, on, base });
+    }
+    if (hit) this.onMerges();
+  }
+
+  /** まだ書いていない変更（セル・列・行・結合）の数 */
   private get unsavedTotal() {
-    return this.edits.size + this.colEdits.size + this.rowEdits.size;
+    return this.edits.size + this.colEdits.size + this.rowEdits.size + this.mergeEdits.size;
   }
 
   override async hasUnsaved(): Promise<boolean> {
@@ -309,6 +343,16 @@ export class MergeSession extends Session {
       else ns.rowHeights.set(e.row, mine);
       this.rowEdits.set(rowEditKey(ns.name, e.row), { sheet: ns.name, row: e.row, base: theirs });
     }
+    // 結合・解除も、変えた順に新しい .xlsx に当て直す（重なる相手の結合は外れる）
+    for (const [k, e] of [...this.mergeEdits]) {
+      const ns = next.wb.sheet(e.sheet);
+      this.mergeEdits.delete(k);
+      if (!ns) continue;
+      const theirs = hasMerge(ns, e.range);
+      if (theirs === e.on) continue;
+      putMerge(ns, e.range, e.on);
+      this.mergeEdits.set(mergeEditKey(ns.name, e.range), { sheet: ns.name, range: e.range, on: e.on, base: theirs });
+    }
     this.loaded = next;
     this.engine = new Engine(next.wb);
     this.fileHash = contentHash(file.bytes);
@@ -402,12 +446,14 @@ export class MergeSession extends Session {
           const snap = [...this.edits].map(([k, e]) => ({ k, pos: e.pos, input: this.inputAt(e.pos), fmt: this.fmtAt(e.pos), style: this.styleAt(e.pos) }));
           const snapCols = [...this.colEdits].map(([k, e]) => ({ k, sheet: e.sheet, col: e.col, width: this.widthAt(e) }));
           const snapRows = [...this.rowEdits].map(([k, e]) => ({ k, sheet: e.sheet, row: e.row, height: this.heightAt(e) }));
+          const snapMerges = [...this.mergeEdits].map(([k, e]) => ({ k, sheet: e.sheet, range: e.range, on: e.on }));
           const written = new Map(this.loaded.written);
           try {
             await this.writeBook(
               snap.map((x) => x.pos),
               snapCols,
               snapRows,
+              new Set(snapMerges.map((x) => x.sheet)),
             );
             this.fileHash = contentHash(this.lastWritten!);
             this.goodBytes = this.lastWritten!;
@@ -430,6 +476,11 @@ export class MergeSession extends Session {
           for (const x of snapRows) {
             if (this.heightAt(x) === x.height) this.rowEdits.delete(x.k);
             else this.rowEdits.set(x.k, { sheet: x.sheet, row: x.row, base: x.height });
+          }
+          for (const x of snapMerges) {
+            const sh = this.loaded.wb.sheet(x.sheet);
+            if (!sh || hasMerge(sh, x.range) === x.on) this.mergeEdits.delete(x.k);
+            else this.mergeEdits.set(x.k, { sheet: x.sheet, range: x.range, on: !x.on, base: x.on });
           }
           this.needsMerge = false;
           return { ok: true, backup, pulled, lost };

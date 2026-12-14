@@ -753,3 +753,54 @@ describe('行の高さ（realtime 方式）', () => {
     expect(val(b, 1, 3)).toBe('見出し');
   });
 });
+
+describe('セルの結合（realtime 方式）', () => {
+  const merges = (s: Session) => s.workbook.sheet('S')!.merges;
+
+  it('結合・解除が相手に届き、保存すると .xlsx に残る。左上以外の値は書かない', async () => {
+    const { root, t, sessions: [a, b] } = await setup(['a', 'b']);
+    let n = 0;
+    b.onMerges = () => n++;
+    await a.commit(P(3, 1), '左上');
+    await a.setMerges([{ sheet: 'S', range: 'b4:a3', on: true }]);
+    expect(merges(a)).toEqual(['A3:B4']);
+    await b.tick();
+    expect(merges(b)).toEqual(['A3:B4']);
+    expect(n).toBe(1);
+    expect((await a.save()).ok).toBe(true);
+    let sh = (await readXlsx('売上.xlsx', (await root.read('売上.xlsx'))!.bytes)).wb.sheet('S')!;
+    expect(sh.merges).toEqual(['A3:B4']);
+    expect(sh.get(3, 1)?.v).toBe('左上');
+    t.now += 1000;
+    await b.setMerges([{ sheet: 'S', range: 'A3:B4', on: false }]);
+    await a.tick();
+    expect(merges(a)).toEqual([]);
+    expect((await b.save()).ok).toBe(true);
+    sh = (await readXlsx('売上.xlsx', (await root.read('売上.xlsx'))!.bytes)).wb.sheet('S')!;
+    expect(sh.merges).toEqual([]);
+    expect(sh.get(3, 1)?.v).toBe('左上');
+    const c = new Session({ dir: root, fileName: '売上.xlsx', id: 'c', name: 'C', sleep: async () => {} });
+    await c.open();
+    expect(await c.hasUnsaved()).toBe(false);
+  });
+
+  it('重なる結合を2人がしたら、後から結合した方が残る。1セルや読めない範囲は書かない', async () => {
+    const { root, t, sessions: [a, b] } = await setup(['a', 'b']);
+    await a.setMerges([{ sheet: 'S', range: 'A5:B6', on: true }]);
+    t.now += 1000;
+    await b.setMerges([{ sheet: 'S', range: 'B6:C7', on: true }]);
+    await a.tick();
+    await b.tick();
+    expect(merges(a)).toEqual(['B6:C7']);
+    expect(merges(b)).toEqual(['B6:C7']);
+    await b.setMerges([
+      { sheet: 'S', range: 'A1:A1', on: true },
+      { sheet: 'S', range: 'xx', on: true },
+    ]);
+    const ops = await (await (await root.getDir('売上.xlsx.coedit')).getDir('ops')).read('b.jsonl');
+    const lines = new TextDecoder().decode(ops!.bytes).trim().split(String.fromCharCode(10)).map((l) => JSON.parse(l));
+    expect(lines).toEqual([expect.objectContaining({ sheet: 'S', range: 'B6:C7', on: true })]);
+    expect(lines[0].row).toBeUndefined();
+    expect(val(b, 1, 3)).toBe('見出し');
+  });
+});

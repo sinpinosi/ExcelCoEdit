@@ -7,6 +7,7 @@
  */
 import ExcelJS from 'exceljs';
 import { jsDateToSerial } from './format';
+import { normRange } from './cellMerge';
 import { type Cell, type Value, Sheet, Workbook, addXlfn, isError } from './model';
 import { type CellStyle, type DefaultFont, diffStyle, readStyle, themeColors } from './style';
 
@@ -328,6 +329,31 @@ export function applyRows(loaded: Loaded, rows: Iterable<{ sheet: string; row: n
     else {
       const row = ws.findRow(x.row);
       if (row) delete (row as any).height;
+    }
+  }
+}
+
+/** ExcelJS のシートにある結合の範囲 */
+function wsMerges(ws: ExcelJS.Worksheet): string[] {
+  return Object.values(((ws as any)._merges ?? {}) as Record<string, { range: string }>).map((m) => m.range);
+}
+
+/**
+ * シートの結合を手元のブックに揃える。'remove' は手元に無い結合を解除し、'add' は手元にあってファイルに無い結合を足す
+ * （値を書く前に解除し、書いた後に結合する）
+ */
+export function applyMerges(loaded: Loaded, sheets: Iterable<string>, phase: 'remove' | 'add') {
+  for (const name of sheets) {
+    const sh = loaded.wb.sheet(name);
+    const ws = loaded.book.getWorksheet(sh?.name ?? name);
+    if (!sh || !ws) continue;
+    const want = new Set(sh.merges.map(normRange).filter((r): r is string => !!r));
+    const have = wsMerges(ws);
+    if (phase === 'remove') {
+      for (const m of have) if (!want.has(normRange(m) ?? '')) ws.unMergeCells(m);
+    } else {
+      const now = new Set(have.map(normRange));
+      for (const m of want) if (!now.has(m)) ws.mergeCells(m);
     }
   }
 }

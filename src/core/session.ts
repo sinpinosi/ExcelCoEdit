@@ -14,9 +14,10 @@ import { Engine } from './formula';
 import type { Dir, FileInfo } from './fs';
 import { toBytes, toText } from './fs';
 import { type Value, Sheet, Workbook, parseInput } from './model';
+import { normRange, resolveMerges } from './cellMerge';
 import { contentHash } from './merge';
 import { type StylePatch, cleanPatch } from './style';
-import { type Loaded, applyCells, applyCols, applyRows, readXlsx, refreshResults, writeXlsx } from './xlsxio';
+import { type Loaded, applyCells, applyCols, applyMerges, applyRows, readXlsx, refreshResults, writeXlsx } from './xlsxio';
 
 export interface CellPos {
   sheet: string;
@@ -78,6 +79,25 @@ export interface RowHeight {
 
 /** Excel で設定できる行の高さの上限（ポイント） */
 export const MAX_ROW_HEIGHT = 409;
+
+/** セルの結合・解除の記録（row・col を持たないので、結合を知らない古い版は読み飛ばす） */
+export interface MergeOp {
+  sheet: string;
+  /** "A1:B2"（大文字・左上:右下） */
+  range: string;
+  /** true は結合、false は解除 */
+  on: boolean;
+  ts: number;
+  user: string;
+  seq: number;
+}
+
+/** 結合・解除の1範囲分 */
+export interface MergeChange {
+  sheet: string;
+  range: string;
+  on: boolean;
+}
 
 /** まとめて書くときの1セル分。input が無ければ値はそのまま */
 export interface CellInput {
@@ -176,6 +196,9 @@ const colKey = (p: { sheet: string; col: number }) => `${p.sheet.toLowerCase()}\
 /** 行の高さの記録のキー */
 const rowKey = (p: { sheet: string; row: number }) => `${p.sheet.toLowerCase()}\u0000r\u0000${p.row}`;
 
+/** 結合の記録のキー（範囲ごと） */
+const mergeKey = (sheet: string, range: string) => `${sheet.toLowerCase()}\u0000m\u0000${range}`;
+
 /** 後勝ちの順番（時刻 → 参加ID → 連番） */
 function later(a: Pick<Op, 'ts' | 'user' | 'seq'>, b: Pick<Op, 'ts' | 'user' | 'seq'>): boolean {
   if (a.ts !== b.ts) return a.ts > b.ts;
@@ -258,6 +281,23 @@ function validRowOp(o: any, now: number): o is RowOp {
     typeof o.user === 'string' &&
     isInt(o.seq, 0, Number.MAX_SAFE_INTEGER) &&
     (o.height === null || (typeof o.height === 'number' && o.height > 0 && o.height <= MAX_ROW_HEIGHT))
+  );
+}
+function validMergeOp(o: any, now: number): o is MergeOp {
+  return (
+    !!o &&
+    typeof o === 'object' &&
+    o.row === undefined &&
+    o.col === undefined &&
+    typeof o.sheet === 'string' &&
+    typeof o.range === 'string' &&
+    normRange(o.range) === o.range &&
+    typeof o.on === 'boolean' &&
+    Number.isFinite(o.ts) &&
+    o.ts > 0 &&
+    o.ts <= now + DAY &&
+    typeof o.user === 'string' &&
+    isInt(o.seq, 0, Number.MAX_SAFE_INTEGER)
   );
 }
 function cleanPresence(p: any, id: string): Presence | null {
@@ -390,6 +430,8 @@ export class Session {
   onCols: () => void = () => {};
   /** 行の高さが変わった（画面は行の位置を取り直す） */
   onRows: () => void = () => {};
+  /** セルの結合が変わった（画面は結合を取り直す） */
+  onMerges: () => void = () => {};
 
   /** 'save' 方式（MergeSession）は他の人の位置・鍵を扱わない */
   readonly mode: 'realtime' | 'save' = 'realtime';
@@ -419,6 +461,12 @@ export class Session {
   private touchedCols = new Map<string, { sheet: string; col: number }>();
   /** 開いてから高さが変わった行（書き戻しの対象） */
   private touchedRows = new Map<string, { sheet: string; row: number }>();
+  /** 開いたときの結合（シート名の小文字 → 範囲）。記録を当てるたびに、ここから求め直す */
+  private mergeBase = new Map<string, string[]>();
+  /** 範囲ごとの最新の結合・解除の記録（シート名の小文字 → 範囲 → 記録） */
+  private mergeRecs = new Map<string, Map<string, Pick<MergeOp, 'on' | 'ts' | 'user' | 'seq'>>>();
+  /** 開いてから結合が変わったシート（書き戻しの対象） */
+  private touchedMerges = new Set<string>();
   private peers = new Map<string, PeerPresence>();
   private me: Presence;
   private lastPresenceWrite = 0;
@@ -523,6 +571,7 @@ export class Session {
     }
     this.loaded = await readXlsx(this.fileName, file.bytes);
     this.engine = new Engine(this.loaded.wb);
+    for (const sh of this.loaded.wb.sheets) this.mergeBase.set(sh.name.toLowerCase(), [...sh.merges]);
     this.baseModified = file.lastModified;
     this.baseHash = contentHash(file.bytes);
     this.stateRaw = raw;
@@ -686,6 +735,47 @@ export class Session {
     if (hit) this.onRows();
   }
 
+  /** 結合・解除の記録を当てる（範囲ごとに後勝ち）。当てたら true */
+  private applyMergeOp(op: MergeOp): boolean {
+    const sh = this.loaded.wb.sheet(op.sheet);
+    if (!sh) return false;
+    const sk = sh.name.toLowerCase();
+    let recs = this.mergeRecs.get(sk);
+    if (!recs) this.mergeRecs.set(sk, (recs = new Map()));
+    const cur = recs.get(op.range);
+    if (cur && !later(op, cur)) return false;
+    recs.set(op.range, { on: op.on, ts: op.ts, user: op.user, seq: op.seq });
+    this.stamps.set(mergeKey(sh.name, op.range), { ts: op.ts, user: op.user, seq: op.seq });
+    // 新しい記録から順に当てる（重なる結合は後に書いた方を残す）
+    const changes = [...recs].sort((a, b) => (later(a[1], b[1]) ? -1 : later(b[1], a[1]) ? 1 : 0)).map(([range, r]) => ({ range, on: r.on }));
+    sh.merges = resolveMerges(this.mergeBase.get(sk) ?? [], changes);
+    this.touchedMerges.add(sh.name);
+    return true;
+  }
+
+  /** セルを結合・解除する（ツールバーの結合ボタン、元に戻す）。結合するときは、重なる結合を解除する記録も渡す */
+  async setMerges(items: MergeChange[]) {
+    const ok = items.flatMap((it) => {
+      const range = typeof it.sheet === 'string' ? normRange(it.range) : null;
+      return range ? [{ sheet: it.sheet, range, on: !!it.on }] : [];
+    });
+    if (!ok.length) return;
+    let hit = false;
+    await this.serial(async () => {
+      const now = this.serverNow();
+      let text = '';
+      // 解除を先に書く（同じ時刻でも、後に書いた結合が残るように連番で並ぶ）
+      for (const it of [...ok.filter((x) => !x.on), ...ok.filter((x) => x.on)]) {
+        const cur = this.stamps.get(mergeKey(it.sheet, it.range));
+        const op: MergeOp = { ...it, ts: Math.max(now, cur ? cur.ts + 1 : 0), user: this.id, seq: ++this.seq };
+        if (this.applyMergeOp(op)) hit = true;
+        text += JSON.stringify(op) + '\n';
+      }
+      await this.appendOps(text);
+    });
+    if (hit) this.onMerges();
+  }
+
   /** 自分の記録ファイルに行を足す */
   private async appendOps(text: string) {
     const name = this.id + '.jsonl';
@@ -775,6 +865,7 @@ export class Session {
     const changed: CellPos[] = [];
     let cols = false;
     let rows = false;
+    let merges = false;
     const nowS = this.serverNow();
     for (const ent of await this.opsDir.list()) {
       if (ent.kind !== 'file' || !ent.name.endsWith('.jsonl')) continue;
@@ -811,6 +902,11 @@ export class Session {
             if (this.applyRowOp(op)) rows = true;
             continue;
           }
+          if (validMergeOp(op, nowS)) {
+            if (op.user === this.id && op.seq > this.seq) this.seq = op.seq;
+            if (this.applyMergeOp(op)) merges = true;
+            continue;
+          }
           if (!validOp(op, nowS)) continue;
           if (op.user === this.id && op.seq > this.seq) this.seq = op.seq;
           this.applyOp(op, changed);
@@ -825,6 +921,7 @@ export class Session {
     }
     if (cols) this.onCols();
     if (rows) this.onRows();
+    if (merges) this.onMerges();
   }
 
   /** 書き戻されていない編集があるか */
@@ -1027,7 +1124,7 @@ export class Session {
       const offsets = Object.fromEntries([...this.readOffsets].map(([id, off]) => [id, off - (this.partial.get(id)?.length ?? 0)]));
 
       const backup = await this.backupIfDue(cur.bytes, auto && !force);
-      const lm = await this.writeBook(this.touched.values(), this.touchedCols.values(), this.touchedRows.values());
+      const lm = await this.writeBook(this.touched.values(), this.touchedCols.values(), this.touchedRows.values(), this.touchedMerges);
       const written = contentHash(this.lastWritten!);
       // 上書き（force）でも、書いた中身は手元のブック＝ baseModified から作ったもの
       const state: SaveState = {
@@ -1103,12 +1200,17 @@ export class Session {
     cells: Iterable<CellPos>,
     cols: Iterable<{ sheet: string; col: number }> = [],
     rows: Iterable<{ sheet: string; row: number }> = [],
+    merges: Iterable<string> = [],
   ): Promise<number> {
     const value = (p: CellPos): Value => {
       const sh = this.loaded.wb.sheet(p.sheet);
       return sh ? this.engine.value(sh, p.row, p.col).value : null;
     };
+    const mergeSheets = [...merges];
+    // 解除してから値を書き、最後に結合する（ExcelJS は結合の中のセルに書くと左上のセルに書いてしまう）
+    applyMerges(this.loaded, mergeSheets, 'remove');
     applyCells(this.loaded, cells, value);
+    applyMerges(this.loaded, mergeSheets, 'add');
     applyCols(this.loaded, cols);
     applyRows(this.loaded, rows);
     refreshResults(this.loaded, value);
