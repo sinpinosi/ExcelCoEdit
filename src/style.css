@@ -1286,3 +1286,129 @@ body.row-resizing * {
 .dv-dialog .hint.warn {
   color: #9a6700;
 }
+
+/* ---------- 検索・置換（Ctrl+F・Ctrl+H）。開いたまま表を操作できるパネル ---------- */
+.find-panel {
+  position: absolute;
+  top: 76px;
+  right: 16px;
+  z-index: 40;
+  width: min(440px, calc(100% - 32px));
+  max-height: calc(100% - 100px);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px 10px;
+  background: #fff;
+  border: 1px solid #c8c8c8;
+  border-radius: 6px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.2);
+  font-size: 12px;
+}
+.find-panel[hidden] {
+  display: none;
+}
+.find-panel .find-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+}
+.find-panel .find-tab {
+  border: none;
+  background: none;
+  padding: 4px 10px;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+  font: inherit;
+}
+.find-panel .find-tab.on {
+  border-bottom-color: var(--accent);
+  font-weight: bold;
+}
+.find-panel .find-x {
+  border: none;
+  background: none;
+  font-size: 16px;
+  cursor: pointer;
+  padding: 0 4px;
+}
+.find-panel .find-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.find-panel .find-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 6px;
+}
+.find-panel:not(.replace) .rep {
+  display: none;
+}
+.find-panel .find-opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+.find-panel .find-opts label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.find-panel .hint {
+  margin: 0;
+  color: var(--sub);
+}
+.find-panel .find-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.find-panel .find-actions button {
+  padding: 3px 10px;
+}
+.find-panel .find-actions button.primary {
+  background: var(--accent);
+  color: #fff;
+  border: 1px solid var(--accent);
+  border-radius: 3px;
+}
+.find-panel .find-msg {
+  margin: 0;
+  min-height: 1.4em;
+  color: var(--sub);
+}
+.find-panel .find-list {
+  overflow: auto;
+  max-height: 220px;
+  border: 1px solid var(--line);
+}
+.find-panel .find-list[hidden] {
+  display: none;
+}
+.find-panel .find-list table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.find-panel .find-list th,
+.find-panel .find-list td {
+  padding: 2px 6px;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 220px;
+}
+.find-panel .find-list th {
+  position: sticky;
+  top: 0;
+  background: var(--head);
+}
+.find-panel .find-list tr[data-test='find-item'] {
+  cursor: pointer;
+}
+.find-panel .find-list tr[data-test='find-item']:hover,
+.find-panel .find-list tr.on {
+  background: var(--head-on);
+}

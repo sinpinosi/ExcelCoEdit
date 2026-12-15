@@ -463,3 +463,67 @@ test('入力規則：別シートの範囲を一覧にすると B の画面に�
   await a.keyboard.press('Control+z');
   await expect(a.locator('.dv-btn')).toBeVisible();
 });
+
+test('検索・置換：Ctrl+F で次へ移り図形も選び、別シートへ移り、Ctrl+H のすべて置換が B に届いて Ctrl+Z 1回で戻る', async () => {
+  // C6 に文字、図形にも文字を入れる
+  await typeInto(a, 'C6', 'memo2');
+  // 確定の確認（1.5 秒ほど）を待たずに続ける。検索はその確定を待ってから探す
+  await a.locator('[data-test=fmt-shape]').click();
+  await a.locator('[data-test=shape-rect]').click();
+  const c = (await cell(a, 'E8').boundingBox())!;
+  await a.mouse.click(c.x + 5, c.y + 5);
+  await expect(a.locator('.shape')).toHaveCount(1);
+  await a.keyboard.type('Memo');
+  await a.keyboard.press('Escape');
+  await expect(b.locator('.shape .shape-text')).toHaveText('Memo', { timeout: 4000 });
+
+  // Ctrl+F：次を検索で C6 → 図形 → C6 と回る
+  await cell(a, 'A1').click();
+  await a.keyboard.press('Control+f');
+  const panel = a.locator('[data-test=find-panel]');
+  await expect(panel).toBeVisible();
+  await expect(panel.locator('[data-test=find-with]')).toBeHidden();
+  await panel.locator('[data-test=find-query]').fill('memo');
+  await a.keyboard.press('Enter');
+  await expect(panel.locator('[data-test=find-msg]')).toHaveText('1 / 2 件目');
+  await expect(a.locator('[data-test=addr]')).toHaveText('C6');
+  await a.keyboard.press('Enter');
+  await expect(a.locator('.shape')).toHaveClass(/\bon\b/);
+  await a.keyboard.press('Enter');
+  await expect(a.locator('[data-test=addr]')).toHaveText('C6');
+  await expect(a.locator('.shape')).not.toHaveClass(/\bon\b/);
+  // 前を検索は図形へ戻る
+  await a.keyboard.press('Shift+Enter');
+  await expect(a.locator('.shape')).toHaveClass(/\bon\b/);
+
+  // すべて検索の一覧
+  await panel.locator('[data-test=find-all]').click();
+  await expect(panel.locator('[data-test=find-item]')).toHaveCount(2);
+
+  // 別シートの文字：シートだけなら見つからず、ブックなら メモ に移る
+  await panel.locator('[data-test=find-query]').fill('担当');
+  await panel.locator('[data-test=find-next]').click();
+  await expect(panel.locator('[data-test=find-msg]')).toHaveText('一致するものは見つかりませんでした');
+  await panel.locator('[data-test=find-scope]').selectOption('book');
+  await panel.locator('[data-test=find-next]').click();
+  await expect(a.locator('[data-test=tabs] .tab.on')).toHaveText('メモ');
+  await expect(a.locator('[data-test=addr]')).toHaveText('A1');
+  await a.screenshot({ path: `${SHOTS}/検索.png` });
+
+  // Ctrl+H：置換タブに切り替わり、すべて置換がセルと図形の両方に効く
+  await a.keyboard.press('Control+h');
+  await expect(panel.locator('[data-test=find-with]')).toBeVisible();
+  await panel.locator('[data-test=find-query]').fill('memo');
+  await panel.locator('[data-test=find-with]').fill('Note');
+  await panel.locator('[data-test=find-replace-all]').click();
+  await expect(panel.locator('[data-test=find-msg]')).toHaveText('2 件を置換しました');
+  await expect(cell(b, 'C6')).toHaveText('Note2', { timeout: 4000 });
+  await expect(b.locator('.shape .shape-text')).toHaveText('Note', { timeout: 4000 });
+
+  // Esc で閉じて Ctrl+Z 1回で、セルも図形も戻る
+  await a.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await a.keyboard.press('Control+z');
+  await expect(cell(b, 'C6')).toHaveText('memo2', { timeout: 4000 });
+  await expect(b.locator('.shape .shape-text')).toHaveText('Memo', { timeout: 4000 });
+});

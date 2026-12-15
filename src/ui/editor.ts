@@ -34,6 +34,8 @@ import { parseTsv, toTsv } from '../core/tsv';
 import { type CellStyle, type StylePatch, STYLE_KEYS, diffStyle, patchStyle, resolveColor, sameStyle, styleCss } from '../core/style';
 import { chooseConflicts } from './mergeDialog';
 import { editRule } from './validationDialog';
+import { type FindActions, FindPanel, type FindRequest, type FindRow } from './findDialog';
+import { type FindHit, type Matcher, compileFind, findAll, inputText, isShapeHit, nextHit, replaceInput, sameHit } from '../core/find';
 import { type Validation, listItems, ruleAt, ruleFullSig, ruleIn, rulesForRange } from '../core/validation';
 
 const ROW_H = 22;
@@ -147,8 +149,12 @@ interface RuleStep {
   ruleSheet: string;
   rules: { id: string; before: Validation | null; after: Validation | null }[];
 }
+/** いくつかの変更を1回の操作として戻す（すべて置換でセルと図形をまとめて変えたときなど）。group は行った順 */
+interface GroupStep {
+  group: Step[];
+}
 /** 元に戻す・やり直すの1回分 */
-type Step = Change[] | ColStep | RowStep | MergeStep | FilterStep | ShapeStep | RuleStep;
+type Step = Change[] | ColStep | RowStep | MergeStep | FilterStep | ShapeStep | RuleStep | GroupStep;
 const cloneRule = (v: Validation | null | undefined): Validation | null => (v ? { ...v } : null);
 /** 図形の中身を比べるための文字列（無い図形は空） */
 const shapeKeyOf = (s: Shape | null | undefined) => (s ? shapeSig(s) : '');
@@ -299,6 +305,7 @@ export class Editor {
   private fltMenu!: HTMLElement;
   /** 入力規則のプルダウンの一覧 */
   private dvMenu!: HTMLElement;
+  private findPanel!: FindPanel;
   /** ■をドラッグしている間の、埋める先の範囲（点線で見せる） */
   private fillPreview: Merge | null = null;
   /** 確定したが、まだ書いていない入力（realtime で他の人と重なっていないかの確認を待つ間、先に表に出す） */
@@ -491,6 +498,8 @@ export class Editor {
           <button class="tb painter" data-test="fmt-painter" title="書式のコピー/貼り付け：押してから、書式を貼るセルを選ぶ（ダブルクリックすると続けて貼れる。Esc でやめる）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="2" y="1.5" width="10" height="4" rx="1" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M12 3.5h2v4H7.5v2" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="6.2" y="9.5" width="2.6" height="5" rx=".8" fill="currentColor"/></svg></button>
           <span class="sep"></span>
           <button class="tb shape-insert" data-test="fmt-shape" title="図形の挿入：一覧から選んで、表の上をドラッグして描く（クリックだけなら標準の大きさ。Esc でやめる）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="1.5" y="1.5" width="8" height="7" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="10.5" cy="10.5" r="4" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>図形 ▾</button>
+          <span class="sep"></span>
+          <button class="tb find" data-test="fmt-find" title="検索と置換 (Ctrl+F・Ctrl+H)：セルと図形の文字を探す・置き換える"><svg viewBox="0 0 16 16" width="14" height="14"><circle cx="6.5" cy="6.5" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 10l4.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
         </div>
         <div class="palette" data-test="palette" hidden></div>
         <div class="shape-menu" data-test="shape-menu" hidden></div>
@@ -533,6 +542,9 @@ export class Editor {
     this.fltMenu = q('.flt-menu');
     this.dvMenu = q('.dv-menu');
     this.buildFmtBar();
+    this.findPanel = new FindPanel(this.findActions());
+    q('.editor').append(this.findPanel.el);
+    q('[data-test="fmt-find"]').addEventListener('click', () => this.findPanel.open('find'));
 
     this.wrap.addEventListener('scroll', () => this.render());
     window.addEventListener('resize', () => this.render());
@@ -1904,6 +1916,13 @@ export class Editor {
         if (!ctrl || !shift || e.altKey) return this.typeKey(e);
         void this.toggleFilter();
         break;
+      case 'f':
+      case 'F':
+      case 'h':
+      case 'H':
+        if (!ctrl || e.altKey || shift) return this.typeKey(e);
+        this.findPanel.open(e.key.toLowerCase() === 'h' ? 'replace' : 'find');
+        break;
       case 'Escape':
         if (!this.painter && this.palette.hidden && this.fltMenu.hidden && this.borderMenu.hidden && this.dvMenu.hidden) return;
         this.dvMenu.hidden = true;
@@ -2180,6 +2199,26 @@ export class Editor {
       this.toast(redo ? 'やり直す操作はありません' : '元に戻す操作はありません', 2000);
       return;
     }
+    await this.undoStep(c, redo, from, to);
+  }
+
+  /**
+   * まとめた操作を戻す（戻すときは後ろから、やり直すときは前から）。
+   * 戻せた分だけを1つにまとめて反対側へ積む。戻せなかった分（失敗・他の人の変更）は捨てる
+   */
+  private async undoGroup(step: GroupStep, redo: boolean, from: Step[], to: Step[]) {
+    const gen = this.recordGen;
+    const tmpFrom: Step[] = [];
+    const tmpTo: Step[] = [];
+    for (const s of redo ? step.group : [...step.group].reverse()) await this.undoStep(s, redo, tmpFrom, tmpTo);
+    if (tmpTo.length && (redo || gen === this.recordGen)) to.push({ group: redo ? tmpTo : tmpTo.reverse() });
+    // 書けなかった分（通信の失敗など）は、もう一度戻せるように元の側へ戻す
+    if (tmpFrom.length) from.push({ group: redo ? tmpFrom : tmpFrom.reverse() });
+  }
+
+  /** 1回分の操作を戻す・やり直す。戻せた分を to に積み、書けなかったら from に戻す */
+  private async undoStep(c: Step, redo: boolean, from: Step[], to: Step[]) {
+    if ('group' in c) return this.undoGroup(c, redo, from, to);
     if ('fltSheet' in c) return this.undoFilter(c, redo, to);
     if ('shapeSheet' in c) return this.undoShapes(c, redo, from, to);
     if ('ruleSheet' in c) return this.undoRules(c, redo, from, to);
@@ -2472,6 +2511,206 @@ export class Editor {
     else if (!done.length) this.toast(`${redo ? 'やり直せる' : '元に戻せる'}行はありませんでした`, 3000);
   }
 
+  /* ---------- 検索・置換 ---------- */
+
+  private findActions(): FindActions {
+    return {
+      next: async (r, back) => (await this.findSettle()) ?? this.findNext(r, back),
+      all: async (r) => {
+        const busy = await this.findSettle();
+        return busy ? { rows: [], msg: busy } : this.findList(r);
+      },
+      replaceOne: (r) => this.replaceOne(r),
+      replaceAll: (r) => this.replaceAll(r),
+      jump: (h) => this.jumpTo(h),
+      closed: () => this.wrap.focus(),
+    };
+  }
+
+  /**
+   * 確定を待っている入力（衝突の確認に 1.5 秒ほどかかる）と元に戻すのが済むまで待つ。
+   * 待たないと、画面に出ているだけでまだ書いていない値が探せない。入力中なら探さず、その旨を返す
+   */
+  private async findSettle(): Promise<string | undefined> {
+    if (this.edit) return 'セルの入力を確定してから探してください';
+    // 入力中の図形の文字は確定してから探す
+    if (this.shapeEdit) this.closeShapeText(true);
+    await this.undoChain;
+    await this.settled();
+    return undefined;
+  }
+
+  /** 探すシート（隠しシートは探さない）と、一致する所 */
+  private findHits(r: FindRequest): { m: Matcher; hits: FindHit[] } | null {
+    const m = compileFind(r);
+    if (!m) return null;
+    const sheets = r.scope === 'sheet' ? [this.sheet] : this.session.workbook.sheets.filter((s) => !s.hidden);
+    const hits = findAll(m, {
+      sheets,
+      lookIn: r.lookIn,
+      shapes: r.shapes,
+      shown: (sh, row, col, cell) => displayText(this.session.engine.value(sh, row, col).value, cell.fmt),
+      // フィルターで隠している行は探さない（Excel と同じ）
+      skipRow: (sh, row) => !!this.filters.get(sh.name.toLowerCase())?.hidden.has(row),
+    });
+    return { m, hits };
+  }
+
+  /** 今いる所（選んでいる図形か、アクティブセル） */
+  private findAt(): FindHit {
+    return this.selShape ? { sheet: this.sheet.name, shape: this.selShape } : { sheet: this.sheet.name, row: this.sel.row, col: this.sel.col };
+  }
+
+  private static readonly NOT_FOUND = '一致するものは見つかりませんでした';
+  private static readonly EMPTY = '検索する文字列を入れてください';
+
+  private findNext(r: FindRequest, back: boolean): string {
+    if (this.edit) return 'セルの入力を確定してから探してください';
+    const f = this.findHits(r);
+    if (!f) return Editor.EMPTY;
+    const h = nextHit(this.session.workbook, f.hits, this.findAt(), back);
+    if (!h) return Editor.NOT_FOUND;
+    this.jumpTo(h);
+    return `${f.hits.findIndex((x) => sameHit(x, h)) + 1} / ${f.hits.length} 件目`;
+  }
+
+  private findList(r: FindRequest): { rows: FindRow[]; msg: string } {
+    const f = this.findHits(r);
+    if (!f) return { rows: [], msg: Editor.EMPTY };
+    const wb = this.session.workbook;
+    const rows = f.hits.map((h): FindRow => {
+      const sh = wb.sheet(h.sheet)!;
+      if (isShapeHit(h)) return { hit: h, sheet: sh.name, where: '図形', text: this.findShape(h.shape, sh.name)?.text ?? '' };
+      const cell = sh.get(h.row, h.col);
+      const text = r.lookIn === 'values' && cell ? displayText(this.session.engine.value(sh, h.row, h.col).value, cell.fmt) : inputText(cell);
+      return { hit: h, sheet: sh.name, where: toAddr(h.row, h.col), text };
+    });
+    return { rows, msg: rows.length ? `${rows.length} 件見つかりました` : Editor.NOT_FOUND };
+  }
+
+  /** 見つかった所へ移る（別のシートなら切り替える） */
+  private jumpTo(h: FindHit) {
+    if (this.edit) return;
+    const sh = this.session.workbook.sheet(h.sheet);
+    if (!sh || sh.hidden) return;
+    if (sh !== this.sheet) this.useSheet(sh);
+    if (isShapeHit(h)) {
+      const s = this.findShape(h.shape);
+      if (!s) return;
+      this.ensureSize(s.to.row, s.to.col);
+      const r = this.shapeRect(s);
+      const w = this.wrap;
+      const vh = w.clientHeight - HEAD_H;
+      const vw = w.clientWidth - HEAD_W;
+      if (r.y < w.scrollTop || r.y + Math.min(r.h, vh) > w.scrollTop + vh) w.scrollTop = Math.max(0, r.y - 16);
+      if (r.x < w.scrollLeft || r.x + Math.min(r.w, vw) > w.scrollLeft + vw) w.scrollLeft = Math.max(0, r.x - 16);
+      this.selectShape(h.shape);
+      return;
+    }
+    if (this.selShape) this.selectShape(null);
+    this.select(h.row, h.col);
+  }
+
+  /** 置換：今いる所が一致していれば置き換えてから次へ。一致していなければ次を探すだけ（Excel と同じ） */
+  private async replaceOne(r: FindRequest): Promise<string> {
+    if (this.edit || (await this.findSettle())) return 'セルの入力を確定してから置換してください';
+    const f = this.findHits(r);
+    if (!f) return Editor.EMPTY;
+    const at = this.findAt();
+    if (!f.hits.some((h) => sameHit(h, at))) return this.findNext(r, false);
+    const res = await this.applyReplace(f.m, [at], r.replaceWith);
+    if (res.error) return `置換できませんでした: ${res.error}`;
+    if (res.locked) return 'このセルは他の人が編集中のため、置換しませんでした';
+    if (res.skipped) return 'このセルは時刻を含む日付のため、置換しませんでした（置き換えると時刻が消えます）';
+    if (!res.cells && !res.shapes) return '置換したものはありません';
+    const again = this.findHits(r)!;
+    const h = nextHit(this.session.workbook, again.hits, at);
+    if (h) this.jumpTo(h);
+    return h ? `1 件を置換しました（残り ${again.hits.length} 件）` : '1 件を置換しました（残りはありません）';
+  }
+
+  private async replaceAll(r: FindRequest): Promise<string> {
+    if (this.edit || (await this.findSettle())) return 'セルの入力を確定してから置換してください';
+    const f = this.findHits(r);
+    if (!f) return Editor.EMPTY;
+    if (!f.hits.length) return Editor.NOT_FOUND;
+    const res = await this.applyReplace(f.m, f.hits, r.replaceWith);
+    this.render();
+    const n = res.cells + res.shapes;
+    let msg = n ? `${n} 件を置換しました` : '置換したものはありません';
+    if (res.locked) msg += `（他の人が編集中のセル ${res.locked} 個は置換しませんでした）`;
+    if (res.skipped) msg += `（時刻を含む日付のセル ${res.skipped} 個は、置き換えると時刻が消えるので置換しませんでした）`;
+    return res.error ? `途中で止まりました: ${res.error}。${msg}` : msg;
+  }
+
+  /**
+   * 一致した所を置き換えて、セルと図形を1回の Ctrl+Z で戻せるように記録する。
+   * セルは数式バーの文字（数式なら =…）を置き換えて入力し直す。他の人が編集中のセルは飛ばす
+   */
+  private async applyReplace(m: Matcher, hits: FindHit[], to: string) {
+    await this.undoChain;
+    const wb = this.session.workbook;
+    const cellHits = hits.filter((h): h is { sheet: string; row: number; col: number } => !isShapeHit(h));
+    const poss = cellHits.map((h) => ({ sheet: wb.sheet(h.sheet)!.name, row: h.row, col: h.col }));
+    await Promise.all(poss.map((p) => this.finishing.get(cellKey(p))?.catch(() => {})));
+    const items: CellInput[] = [];
+    let locked = 0;
+    let skipped = 0;
+    for (const pos of poss) {
+      const next = replaceInput(wb.sheet(pos.sheet)?.get(pos.row, pos.col), m, to);
+      if (next === undefined) continue;
+      if (next === 'skip') {
+        skipped++;
+        continue;
+      }
+      if (this.session.lockedBy(pos)) {
+        locked++;
+        continue;
+      }
+      items.push({ pos, input: next });
+    }
+    // 図形はシートごとにまとめる
+    const shapeBySheet = new Map<string, { before: Shape; after: Shape }[]>();
+    for (const h of hits) {
+      if (!isShapeHit(h)) continue;
+      const sheet = wb.sheet(h.sheet)!.name;
+      const s = this.findShape(h.shape, sheet);
+      if (!s) continue;
+      const text = m.replace(s.text, to);
+      if (text === s.text) continue;
+      if (this.shapeEdit?.id === s.id) this.closeShapeText(false);
+      shapeBySheet.set(sheet, [...(shapeBySheet.get(sheet) ?? []), { before: cloneShape(s)!, after: { ...cloneShape(s)!, text } }]);
+    }
+    const steps: Step[] = [];
+    let cells = 0;
+    let shapes = 0;
+    let error: string | undefined;
+    try {
+      await this.track(async () => {
+        if (items.length) {
+          const was = items.map((it) => this.snap(it.pos));
+          await this.session.commitMany(items);
+          const ch = items.map((it, i) => ({ pos: it.pos, before: was[i], after: this.snap(it.pos) })).filter((x) => snapKey(x.before) !== snapKey(x.after));
+          if (ch.length) steps.push(ch);
+          cells = ch.length;
+        }
+        for (const [sheet, list] of shapeBySheet) {
+          await this.session.setShapes(list.map((x) => ({ sheet, id: x.after.id, shape: cloneShape(x.after) })));
+          steps.push({ shapeSheet: sheet, shapes: list.map((x) => ({ id: x.after.id, before: x.before, after: cloneShape(x.after) })) });
+          shapes += list.length;
+        }
+      });
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      // 途中で失敗しても、書けた分は元に戻せるようにする
+      if (steps.length === 1) this.recordStep(steps[0]);
+      else if (steps.length > 1) this.recordStep({ group: steps });
+      this.refreshBar();
+    }
+    return { cells, shapes, locked, skipped, error };
+  }
+
   /* ---------- 図形（追加・選択・移動・大きさ・文字・書式・削除） ---------- */
 
   /** id の図形。sheet を省けば今のシート */
@@ -2729,6 +2968,8 @@ export class Editor {
       const k = e.key.toLowerCase();
       // 元に戻す・やり直す・保存はそのまま。それ以外（太字など）はセルに使わない
       if (k === 'z' || k === 'y' || k === 's') return false;
+      // 検索・置換はセルのときと同じく開く
+      if ((k === 'f' || k === 'h') && !e.shiftKey && !e.altKey) return false;
       // コピー・切り取り・貼り付けは、ブラウザの copy・cut・paste に任せる（onCopy・onCutShape・onPaste が図形を扱う）
       if (k === 'c' || k === 'x' || k === 'v') return true;
       e.preventDefault();

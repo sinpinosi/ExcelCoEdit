@@ -226,6 +226,11 @@ export function parseInput(raw: string, thisYear?: number): Parsed {
   return { v: raw };
 }
 
+/** 数値のセルを数式バーで yyyy/m/d として出すか（日付の書式。時刻だけの書式は除く） */
+export function inputAsDate(cell: Cell): boolean {
+  return typeof cell.v === 'number' && !cell.f && !!cell.fmt && /[ymd]/i.test(cell.fmt.replace(/"[^"]*"/g, '')) && !/^\[?h/i.test(cell.fmt);
+}
+
 /** 数式バー・入力欄に出す文字列（parseInput の逆） */
 export function cellToInput(cell: Cell | undefined, fmtDate?: (serial: number, fmt: string) => string): string {
   if (!cell) return '';
@@ -235,8 +240,7 @@ export function cellToInput(cell: Cell | undefined, fmtDate?: (serial: number, f
   if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
   if (isError(v)) return v.error;
   if (typeof v === 'number') {
-    if (fmtDate && cell.fmt && /[ymd]/i.test(cell.fmt.replace(/"[^"]*"/g, '')) && !/^\[?h/i.test(cell.fmt))
-      return fmtDate(v, 'yyyy/m/d');
+    if (fmtDate && inputAsDate(cell)) return fmtDate(v, 'yyyy/m/d');
     if (cell.fmt && /%/.test(cell.fmt)) return String(Number((v * 100).toPrecision(15))) + '%';
     return String(Number(v.toPrecision(15)));
   }
