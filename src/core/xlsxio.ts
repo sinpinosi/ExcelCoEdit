@@ -8,6 +8,9 @@
 import ExcelJS from 'exceljs';
 import { jsDateToSerial } from './format';
 import { normRange } from './cellMerge';
+import { fixWorkbookNames } from './definedNames';
+import { readDrawings, writeDrawings } from './drawing';
+import { readTables, restoreTables } from './tables';
 import { type Cell, type Value, Sheet, Workbook, addXlfn, isError } from './model';
 import { type CellStyle, type DefaultFont, diffStyle, readStyle, themeColors } from './style';
 
@@ -22,6 +25,8 @@ export interface Loaded {
    * （引き継いだ列の塗りなどを消さない。付けた太字を外したときは外す）
    */
   written?: Map<string, CellStyle | undefined>;
+  /** 元のファイルのテーブル（名前 → XML）。ExcelJS が壊して書くので、保存のときに元の XML に差し替える */
+  tables?: Map<string, string>;
 }
 
 /* ---------- ZIP の中のファイル名（中央ディレクトリだけを読む） ---------- */
@@ -71,6 +76,8 @@ export function inspect(fileName: string, bytes: Uint8Array): { error?: string; 
   if (has(/^xl\/pivotTables\//i)) reasons.push('ピボットテーブルがあり、書き戻すと壊れるおそれがあります');
   if (has(/^xl\/slicers\//i) || has(/^xl\/timelines\//i)) reasons.push('スライサーがあり、書き戻すと消えます');
   if (has(/^xl\/externalLinks\//i)) reasons.push('他のブックへのリンクがあり、書き戻すと壊れるおそれがあります');
+  // テーブルに結び付いた外部データの取り込み（クエリ）。ExcelJS は queryTable と接続を書き戻さない
+  if (has(/^xl\/queryTables\//i) || has(/^xl\/connections\.xml$/i)) reasons.push('外部データの取り込み（クエリ・接続）があり、書き戻すと消えるおそれがあります');
   return { readOnlyReasons: reasons };
 }
 
@@ -164,7 +171,15 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
     wb.sheets.push(sh);
   });
   dropDefaultFont(wb);
-  return { wb, book, readOnlyReasons: check.readOnlyReasons, written: new Map() };
+  const drawings = await readDrawings(bytes, theme);
+  for (const sh of wb.sheets) {
+    const d = drawings.sheets.get(sh.name);
+    if (!d) continue;
+    sh.shapes = d.shapes;
+    if (d.kept) sh.keptDrawing = d.kept;
+  }
+  const tables = zipEntryNames(bytes).some((n) => /^xl\/tables\//i.test(n)) ? await readTables(bytes) : undefined;
+  return { wb, book, readOnlyReasons: [...check.readOnlyReasons, ...drawings.readOnly], written: new Map(), tables };
 }
 
 /**
@@ -376,9 +391,38 @@ export function refreshResults(loaded: Loaded, result: (ref: CellRef) => Value) 
   }
 }
 
+/**
+ * ExcelJS は高さもセルも無い行を書き出さないので、非表示・アウトライン・行の書式だけが付いた空の行が消える
+ * （Excel で非表示にした空の行が、保存すると表示に戻る）。そういう行にシートの標準の高さを入れて残す
+ */
+function keepEmptyRows(ws: ExcelJS.Worksheet) {
+  const defH = ws.properties?.defaultRowHeight || 15;
+  for (let r = 1; r <= ws.rowCount; r++) {
+    const row = ws.findRow(r);
+    if (!row || (row as any).model) continue; // model が null の行だけが書き出されない
+    const style = (row as unknown as { style?: object }).style;
+    const styled = !!style && Object.keys(style).length > 0;
+    if (row.hidden || row.outlineLevel || row.collapsed || styled) row.height = defH;
+  }
+}
+
 export async function writeXlsx(loaded: Loaded): Promise<Uint8Array> {
   // Excel で開いたときに全部計算し直させる
   loaded.book.calcProperties = { ...(loaded.book.calcProperties ?? {}), fullCalcOnLoad: true };
+  loaded.book.eachSheet((ws) => keepEmptyRows(ws));
   const buf = await loaded.book.xlsx.writeBuffer();
-  return new Uint8Array(buf as ArrayBuffer);
+  // テーブルの見出しのセルの今の文字（テーブル名 → シート）
+  const tableSheet = new Map<string, string>();
+  loaded.book.eachSheet((ws) => {
+    for (const name of Object.keys((ws as unknown as { tables: Record<string, unknown> }).tables ?? {})) tableSheet.set(name, ws.name);
+  });
+  const headerText = (table: string, row: number, col: number) => {
+    const sheet = tableSheet.get(table);
+    const v = sheet ? loaded.wb.sheet(sheet)?.get(row, col)?.v : null;
+    if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE'; // Excel の表示と同じ
+    return v == null || typeof v === 'object' ? null : String(v);
+  };
+  const withTables = await restoreTables(await fixWorkbookNames(new Uint8Array(buf as ArrayBuffer)), loaded.tables, headerText);
+  const drawings = new Map(loaded.wb.sheets.map((sh) => [sh.name, { shapes: sh.shapes, kept: sh.keptDrawing }]));
+  return writeDrawings(withTables, drawings);
 }

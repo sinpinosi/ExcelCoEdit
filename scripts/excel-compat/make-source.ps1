@@ -1,0 +1,89 @@
+﻿# Excel の互換チェック用の元ファイルを、Excel 自身（COM）で作る。
+# ツールで開いて編集・保存したあとも Excel で開けて、ツールが扱わない機能も残っているかを確かめるためのもの。
+# 使い方: powershell -NoProfile -ExecutionPolicy Bypass -File make-source.ps1 -Out <出力 .xlsx>
+param([Parameter(Mandatory = $true)][string]$Out)
+$ErrorActionPreference = 'Stop'
+trap { [Console]::Error.WriteLine("行 $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())"); break }
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$Out = [IO.Path]::GetFullPath($Out)
+New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
+if (Test-Path $Out) { Remove-Item $Out }
+
+# 画像に使う小さな PNG
+Add-Type -AssemblyName System.Drawing
+$png = Join-Path (Split-Path $Out) 'compat-pic.png'
+$bmp = New-Object Drawing.Bitmap 40, 30
+$g = [Drawing.Graphics]::FromImage($bmp); $g.Clear([Drawing.Color]::SteelBlue); $g.Dispose()
+$bmp.Save($png, [Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+
+$x = New-Object -ComObject Excel.Application
+$x.DisplayAlerts = $false
+try {
+  $wb = $x.Workbooks.Add()
+  while ($wb.Worksheets.Count -lt 2) { [void]$wb.Worksheets.Add([Type]::Missing, $wb.Worksheets.Item($wb.Worksheets.Count)) }
+  $s1 = $wb.Worksheets.Item(1); $s1.Name = 'データ'
+  $s2 = $wb.Worksheets.Item(2); $s2.Name = '単価表'
+
+  # --- 値・数式・表示形式 ---
+  $s1.Range('A1:E1').Value2 = @('品名', '数量', '単価', '金額', '日付')
+  $rows = @(@('りんご', 3, 120), @('みかん', 5, 80), @('ぶどう', 2, 300), @('もも', 4, 250))
+  for ($i = 0; $i -lt $rows.Count; $i++) {
+    $r = $i + 2
+    $s1.Cells.Item($r, 1).Value2 = $rows[$i][0]
+    $s1.Cells.Item($r, 2).Formula = "$($rows[$i][1])"
+    $s1.Cells.Item($r, 3).Formula = "=VLOOKUP(A$r,単価表!`$A`$1:`$B`$10,2,FALSE)"
+    $s1.Cells.Item($r, 4).Formula = "=B$r*C$r"
+    $s1.Cells.Item($r, 5).Formula = "=DATE(2026,12,$r)"
+  }
+  $s1.Range('A6').Value2 = '合計'
+  $s1.Range('D6').Formula = '=SUM(D2:D5)'
+  $s1.Range('F2').Formula = '=D2/$D$6'
+  $s1.Range('G2').Formula = 'TRUE'
+  $s1.Range('D2:D6').NumberFormat = '#,##0'
+  $s1.Range('E2:E5').NumberFormat = 'yyyy/mm/dd'
+  $s1.Range('F2').NumberFormat = '0.0%'
+  for ($i = 0; $i -lt $rows.Count; $i++) { $s2.Cells.Item($i + 1, 1).Value2 = $rows[$i][0]; $s2.Cells.Item($i + 1, 2).Formula = "$($rows[$i][2])" }
+
+  # --- 書式・罫線・列幅・行高・結合・非表示 ---
+  $h = $s1.Range('A1:E1'); $h.Font.Bold = $true; $h.Interior.Color = 0xF2DDC6; $h.HorizontalAlignment = -4108
+  $s1.Range('A6').Font.Color = 0x0000C0
+  $s1.Range('A1:E6').Borders.LineStyle = 1
+  $s1.Columns.Item(1).ColumnWidth = 14
+  $s1.Rows.Item(1).RowHeight = 24
+  $s1.Range('A8:C8').Merge(); $s1.Range('A8').Value2 = '結合したセル'
+  $s1.Columns.Item(8).Hidden = $true
+  $s1.Rows.Item(10).Hidden = $true
+
+  # --- Excel の機能（ツールは画面に出さないが、残ってほしいもの） ---
+  $fc = $s1.Range('D2:D5').FormatConditions.Add(1, 5, '=500'); $fc.Interior.Color = 0x9CC7FF
+  $v = $s1.Range('B2:B5').Validation; $v.Add(1, 1, 1, '1', '100')
+  $v2 = $s1.Range('G2').Validation; $v2.Add(3, 1, 1, 'はい,いいえ')
+  [void]$s1.Range('A2').AddComment('メモです')
+  [void]$wb.Names.Add('合計金額', '=データ!$D$6')
+  [void]$s1.Hyperlinks.Add($s1.Range('A12'), 'https://example.com/', '', '', 'リンク')
+  $s1.Tab.Color = 0x50B000
+  $s1.PageSetup.Orientation = 2
+  $s1.PageSetup.PrintArea = '$A$1:$F$8'
+  $s1.PageSetup.CenterHeader = '売上'
+  [void]$s1.Range('A1:G6').AutoFilter(1)
+  $s1.Activate(); $x.ActiveWindow.SplitRow = 1; $x.ActiveWindow.SplitColumn = 0; $x.ActiveWindow.FreezePanes = $true
+  # テーブル（ListObject）は別シートに置く（オートフィルターと範囲が重なると作れない）
+  $s2.Range('D1:E1').Value2 = @('区分', '件数')
+  $s2.Range('D2').Value2 = '甲'; $s2.Range('E2').Formula = '1'; $s2.Range('D3').Value2 = '乙'; $s2.Range('E3').Formula = '2'
+  $lo = $s2.ListObjects.Add(1, $s2.Range('D1:E3'), [Type]::Missing, 1); $lo.Name = '区分表'
+
+  # --- 図形・画像 ---
+  $r1 = $s1.Shapes.AddShape(1, 400, 30, 100, 40); $r1.Name = '四角1'; $r1.TextFrame2.TextRange.Text = '四角'
+  $c1 = $s1.Shapes.AddShape(106, 400, 100, 120, 50); $c1.Name = '吹き出し1'; $c1.TextFrame2.TextRange.Text = '吹き出し'
+  $ln = $s1.Shapes.AddLine(400, 180, 500, 220); $ln.Name = '線1'
+  $ov = $s1.Shapes.AddShape(9, 520, 30, 60, 40); $ov.Name = '楕円1'
+  $pic = $s1.Shapes.AddPicture($png, 0, 1, 520, 100, 40, 30); $pic.Name = '画像1'
+
+  $s1.Activate(); $s1.Range('A1').Select()
+  $wb.SaveAs($Out, 51)
+  $wb.Close($false)
+  "作成: $Out"
+} finally {
+  $x.Quit(); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($x)
+  Remove-Item $png -ErrorAction SilentlyContinue
+}

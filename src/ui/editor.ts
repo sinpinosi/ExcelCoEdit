@@ -20,7 +20,9 @@ import {
   isNumberColumn,
   sortOrder,
 } from '../core/filter';
+import { type Shape, type ShapeAnchor, type ShapeKind, EMU_PER_PX, cleanShape, newShapeId, shapeForOp, shapeSig } from '../core/drawing';
 import { formatNumber } from '../core/format';
+import { shapePath } from './shapeSvg';
 import { displayText, unsupportedIn } from '../core/formula';
 import { type FillOut, copyCell, fillCopy, fillSeries } from '../core/fill';
 import { type Cell, type Sheet, cellToInput, isError, parseInput } from '../core/model';
@@ -72,8 +74,9 @@ const STANDARD: [string, string][] = [
   ['#002060', '濃い青'],
   ['#7030a0', '紫'],
 ];
-type ColorKind = 'color' | 'fill';
-type ToggleKey = 'bold' | 'italic' | 'underline' | 'strike';
+/** line は図形の枠線（図形を選んでいるときだけ出す） */
+type ColorKind = 'color' | 'fill' | 'line';
+type ToggleKey = 'bold' | 'italic' | 'underline' | 'strike' | 'wrap';
 /** 1つのセルの変更（元に戻す・やり直すの記録） */
 interface Change {
   pos: CellPos;
@@ -101,8 +104,39 @@ interface FilterStep {
   before: FilterState | null;
   after: FilterState | null;
 }
+/** 図形の変更1回分（追加・移動・大きさ・文字・色・削除）。null は図形が無い */
+interface ShapeStep {
+  shapeSheet: string;
+  shapes: { id: string; before: Shape | null; after: Shape | null }[];
+}
 /** 元に戻す・やり直すの1回分 */
-type Step = Change[] | ColStep | RowStep | MergeStep | FilterStep;
+type Step = Change[] | ColStep | RowStep | MergeStep | FilterStep | ShapeStep;
+/** 図形の中身を比べるための文字列（無い図形は空） */
+const shapeKeyOf = (s: Shape | null | undefined) => (s ? shapeSig(s) : '');
+/** 図形の写し（記録が後の変更で書き換わらないように） */
+const cloneShape = (s: Shape | null | undefined): Shape | null => (s ? (JSON.parse(JSON.stringify(s)) as Shape) : null);
+/** 挿入できる図形（ツールバーの一覧の順） */
+const SHAPE_MENU: [ShapeKind, string][] = [
+  ['rect', '四角形'],
+  ['roundRect', '角丸四角形'],
+  ['wedgeRectCallout', '吹き出し: 四角形'],
+  ['wedgeRoundRectCallout', '吹き出し: 角を丸めた四角形'],
+];
+/** クリックだけで図形を置いたときの大きさ（ピクセル） */
+const SHAPE_DEFAULT_PX = 96;
+/** 図形をドラッグで小さくできる限度（ピクセル） */
+const SHAPE_MIN_PX = 2;
+/** Ctrl+D で複製するときのずれ（12pt = 16px。Office の Duplicate の既定のずれ。Excel の実際の値は未確認） */
+const SHAPE_DUP_PX = 16;
+/** Ctrl+ドラッグで複製している途中の図形の仮の id */
+const DUP_DRAFT_ID = '__dup';
+/** 図形をコピーしたときのクリップボードの独自の形式（同じブラウザの別のタブへも貼れる） */
+const SHAPE_MIME = 'application/x-coedit-shape';
+/** クリップボードに入れる図形（位置と大きさは見出しを除いたピクセル） */
+interface ShapeClipData {
+  shape: Omit<Shape, 'id' | 'raw' | 'rawSig'>;
+  rect: { x: number; y: number; w: number; h: number };
+}
 /** フィルターの状態を写す（記録が後の変更で書き換わらないように） */
 const cloneFilter = (st: FilterState | null | undefined): FilterState | null =>
   st ? { ...st, conds: new Map([...st.conds].map(([c, v]) => [c, cloneCond(v)])), hidden: new Set(st.hidden) } : null;
@@ -132,7 +166,7 @@ interface GridItem {
   text?: string;
   html?: string;
 }
-const NODE_ATTRS = ['data-addr', 'data-locked-by', 'data-peer', 'data-col', 'title'];
+const NODE_ATTRS = ['data-addr', 'data-locked-by', 'data-peer', 'data-col', 'data-shape', 'title'];
 
 const cellKey = (p: CellPos) => `${p.sheet}!${p.row},${p.col}`;
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
@@ -148,6 +182,16 @@ export class Editor {
   /** 選んでいる範囲の角。anchor が起点、ext が Shift+矢印・ドラッグで動かす側。1セルだけなら両方 sel と同じ */
   private anchor = { row: 1, col: 1 };
   private ext = { row: 1, col: 1 };
+  /** 選んでいる図形の id（Excel と同じく、図形を選んでいる間はセルへの入力を受けない） */
+  private selShape: string | null = null;
+  /** ドラッグで動かしている・大きさを変えている・描いている途中の図形（rect は見出しを除いた位置のピクセル） */
+  private shapeDrag: { id: string; rect: { x: number; y: number; w: number; h: number }; draft?: Shape } | null = null;
+  /** コピー（切り取り）した図形と、そのときクリップボードに入れた文字（他のアプリでコピーし直したかを見分ける） */
+  private shapeClip: { text: string; data: ShapeClipData } | null = null;
+  /** 文字を入力している図形と、その入力欄 */
+  private shapeEdit: { id: string; sheet: string; el: HTMLElement; box: HTMLElement } | null = null;
+  /** 挿入する図形を選んで、表の上で描く位置を待っている */
+  private inserting: ShapeKind | null = null;
   private nRows = 0;
   private nCols = 0;
   private colX: number[] = [];
@@ -204,9 +248,11 @@ export class Editor {
   /** 書式のコピーで取った書式（sticky はダブルクリックで続けて貼るとき） */
   private painter: { cells: (CellStyle | undefined)[][]; sticky: boolean } | null = null;
   /** 色のボタンの本体を押したときに使う色（最後に選んだ色） */
-  private lastColor: Record<ColorKind, string | null> = { color: '#ff0000', fill: '#ffff00' };
+  private lastColor: Record<ColorKind, string | null> = { color: '#ff0000', fill: '#ffff00', line: '#000000' };
   private fmtBar!: HTMLElement;
   private palette!: HTMLElement;
+  /** 挿入する図形の一覧 */
+  private shapeMenu!: HTMLElement;
   /** フィルターの値の一覧 */
   private fltMenu!: HTMLElement;
   /** ■をドラッグしている間の、埋める先の範囲（点線で見せる） */
@@ -265,6 +311,15 @@ export class Editor {
       if (!this.edit) this.refreshBar();
       this.refreshStatus();
     };
+    session.onShapes = () => {
+      if (session instanceof MergeSession) this.unsaved = session.unsavedCount > 0;
+      else this.unsaved = true;
+      // 文字を入力している図形を他の人が消したら、入力をやめる
+      if (this.shapeEdit && !this.findShape(this.shapeEdit.id, this.shapeEdit.sheet)) this.closeShapeText(false);
+      if (this.selShape && !this.findShape(this.selShape)) this.selectShape(null);
+      else this.render();
+      this.refreshStatus();
+    };
     if (session instanceof MergeSession) {
       session.resolveConflicts = (c) => chooseConflicts(c);
       session.confirmBroken = async (detail) =>
@@ -293,6 +348,7 @@ export class Editor {
   private onDocDown = (e: MouseEvent) => {
     const t = e.target as HTMLElement;
     if (this.fltMenu && !this.fltMenu.hidden && !this.fltMenu.contains(t) && !t.classList?.contains('flt-btn')) this.fltMenu.hidden = true;
+    if (this.shapeMenu && !this.shapeMenu.hidden && !this.shapeMenu.contains(t) && !t.closest?.('.shape-insert')) this.shapeMenu.hidden = true;
     if (!this.palette || this.palette.hidden) return;
     if (this.palette.contains(t) || t.closest?.('.split .drop')) return;
     this.palette.hidden = true;
@@ -316,6 +372,7 @@ export class Editor {
       return;
     }
     this.sheet = sh;
+    if (this.shapeEdit && !this.findShape(this.shapeEdit.id, this.shapeEdit.sheet)) this.closeShapeText(false);
     this.merges = readMerges(sh);
     this.nRows = Math.max(sh.maxRow + 100, this.nRows);
     this.nCols = Math.max(sh.maxCol + 10, this.nCols);
@@ -366,16 +423,21 @@ export class Editor {
           <span class="sep"></span>
           <span class="split" data-kind="fill"><button class="tb main" data-test="fmt-fill" title="塗りつぶしの色"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M3 7l5-5 5 5-5 5z" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M13.5 9.5c0 1 .7 1.6.7 2.3a.7.7 0 0 1-1.4 0c0-.7.7-1.3.7-2.3z" fill="currentColor"/></svg><span class="swatch"></span></button><button class="tb drop" data-test="fmt-fill-menu" title="塗りつぶしの色を選ぶ">▾</button></span>
           <span class="split" data-kind="color"><button class="tb main" data-test="fmt-color" title="フォントの色"><span class="glyph">A</span><span class="swatch"></span></button><button class="tb drop" data-test="fmt-color-menu" title="フォントの色を選ぶ">▾</button></span>
+          <span class="split" data-kind="line" hidden><button class="tb main" data-test="fmt-line" title="図形の枠線の色"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="2.5" y="2.5" width="11" height="9" fill="none" stroke="currentColor" stroke-width="1.6"/></svg><span class="swatch"></span></button><button class="tb drop" data-test="fmt-line-menu" title="図形の枠線の色を選ぶ">▾</button></span>
           <span class="sep"></span>
           <button class="tb" data-h="left" data-test="fmt-left" title="左揃え"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M2 6.5h8M2 10h12M2 13.5h8" stroke="currentColor" stroke-width="1.4"/></svg></button>
           <button class="tb" data-h="center" data-test="fmt-center" title="中央揃え"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M4 6.5h8M2 10h12M4 13.5h8" stroke="currentColor" stroke-width="1.4"/></svg></button>
           <button class="tb" data-h="right" data-test="fmt-right" title="右揃え"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M6 6.5h8M2 10h12M6 13.5h8" stroke="currentColor" stroke-width="1.4"/></svg></button>
+          <button class="tb" data-k="wrap" data-test="fmt-wrap" title="折り返して全体を表示する：セルの幅に合わせて文字を折り返す"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M2 7.5h10a2 2 0 0 1 0 4H8.5M10 10l-1.6 1.5L10 13M2 12h4" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></button>
           <span class="sep"></span>
           <button class="tb merge" data-test="fmt-merge" title="セルの結合：選んだ範囲を1つのセルにする（結合したセルを選んで押すと解除）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="1.5" y="2.5" width="13" height="11" rx="1" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M3.5 8h9M3.5 8l2-2M3.5 8l2 2M12.5 8l-2-2M12.5 8l-2 2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></button>
           <button class="tb filter" data-test="fmt-filter" title="フィルター (Ctrl+Shift+L)：見出しの ▼ で、表示する行を絞り込む（自分の画面だけ。ファイルと他の人の画面は変わらない）"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12l-4.5 5.5V13l-3 1.5v-6z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg></button>
           <button class="tb painter" data-test="fmt-painter" title="書式のコピー/貼り付け：押してから、書式を貼るセルを選ぶ（ダブルクリックすると続けて貼れる。Esc でやめる）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="2" y="1.5" width="10" height="4" rx="1" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M12 3.5h2v4H7.5v2" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="6.2" y="9.5" width="2.6" height="5" rx=".8" fill="currentColor"/></svg></button>
+          <span class="sep"></span>
+          <button class="tb shape-insert" data-test="fmt-shape" title="図形の挿入：一覧から選んで、表の上をドラッグして描く（クリックだけなら標準の大きさ。Esc でやめる）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="1.5" y="1.5" width="8" height="7" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="10.5" cy="10.5" r="4" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>図形 ▾</button>
         </div>
         <div class="palette" data-test="palette" hidden></div>
+        <div class="shape-menu" data-test="shape-menu" hidden></div>
         <div class="flt-menu" data-test="flt-menu" hidden></div>
         <div class="banner" data-test="banner" hidden></div>
         <div class="formula-bar">
@@ -408,6 +470,7 @@ export class Editor {
     this.saveBtn = q('.save');
     this.fmtBar = q('.fmtbar');
     this.palette = q('.palette');
+    this.shapeMenu = q('.shape-menu');
     this.fltMenu = q('.flt-menu');
     this.buildFmtBar();
 
@@ -423,6 +486,7 @@ export class Editor {
     this.wrap.addEventListener('keydown', (e) => this.onGridKey(e));
     this.wrap.addEventListener('paste', (e) => void this.onPaste(e));
     this.wrap.addEventListener('copy', (e) => this.onCopy(e));
+    this.wrap.addEventListener('cut', (e) => this.onCutShape(e));
     this.input.addEventListener('keydown', (e) => this.onEditKey(e, 'cell'));
     this.inputHl = q('.ref-hl[data-test="cell-hl"]');
     this.barHl = q('.ref-hl[data-test="bar-hl"]');
@@ -466,6 +530,9 @@ export class Editor {
 
   private useSheet(sh: Sheet) {
     this.cancelEdit();
+    if (this.shapeEdit) this.closeShapeText(true);
+    this.selShape = null;
+    this.setInserting(null);
     if (this.fltMenu) this.fltMenu.hidden = true;
     this.sheet = sh;
     this.merges = readMerges(sh);
@@ -504,6 +571,12 @@ export class Editor {
   private yOf(r: number) {
     const k = r - 1;
     return k <= this.nRows ? this.rowY[k] : this.rowY[this.nRows] + (k - this.nRows) * ROW_H;
+  }
+
+  /** c 列目の左端（見出しを除いた位置）。表に出している列より右は標準の幅で数える */
+  private xOf(c: number) {
+    const k = c - 1;
+    return k <= this.nCols ? this.colX[k] : this.colX[this.nCols] + (k - this.nCols) * DEFAULT_W;
   }
 
   /** 高さ y（見出しを除いた位置）にある行 */
@@ -632,6 +705,41 @@ export class Editor {
         cellHtml(r, c);
       }
     }
+
+    // 図形（Excel と同じく、セル・選択枠より上に浮かせる。見えている範囲に掛かるものだけ）
+    if (this.selShape && !sh.shapes.some((s) => s.id === this.selShape)) this.selShape = null;
+    const drawn: Shape[] = [...sh.shapes];
+    // 描いている途中の新しい図形
+    if (this.shapeDrag?.draft) drawn.push(this.shapeDrag.draft);
+    for (const s of drawn) {
+      // ドラッグで動かしている途中の図形は、マウスの位置で描く
+      const d = this.shapeDrag?.id === s.id ? this.shapeDrag.rect : this.shapeRect(s);
+      const { x, y, w: sw, h: shh } = d;
+      if (x > left + w || y > top + h || x + sw < left - 200 || y + shh < top - 200) continue;
+      const stroke = s.line ? `stroke="${s.line}" stroke-width="1"` : 'stroke="none"';
+      const fill = s.fill ?? 'none';
+      const svg = `<svg class="shape-svg" width="${sw}" height="${shh}"><path d="${shapePath(s.kind, sw, shh, s.adj)}" fill="${fill}" ${stroke}/></svg>`;
+      const ta = s.align === 'ctr' ? 'center' : s.align === 'r' ? 'right' : 'left';
+      const va = s.vAlign === 'ctr' ? 'center' : s.vAlign === 'b' ? 'flex-end' : 'flex-start';
+      const text = `<div class="shape-text" style="text-align:${ta};justify-content:${va};color:${s.textColor ?? '#000000'};font-size:${ptToPx(s.textSize ?? 11)}px">${esc(s.text)}</div>`;
+      const on = s.id === this.selShape;
+      const handles = on
+        ? '<div class="shape-frame"></div>' +
+          ['0,0', '50,0', '100,0', '0,50', '100,50', '0,100', '50,100', '100,100']
+            .map((xy) => xy.split(','))
+            .map(([hx, hy]) => `<div class="shape-handle h${hx}-${hy}" data-hx="${hx}" data-hy="${hy}" style="left:${hx}%;top:${hy}%"></div>`)
+            .join('')
+        : '';
+      parts.push({
+        key: `s${s.id}`,
+        cls: 'shape' + (on ? ' on' : '') + (this.shapeEdit?.id === s.id ? ' editing' : ''),
+        style: `left:${HEAD_W + x}px;top:${HEAD_H + y}px;width:${sw}px;height:${shh}px`,
+        attrs: { 'data-shape': s.id },
+        html: svg + text + handles,
+      });
+    }
+
+    this.placeShapeText();
 
     // 他の人の選択枠と名前札
     for (const p of peers) {
@@ -1427,13 +1535,45 @@ export class Editor {
   private onMouseDown(e: MouseEvent) {
     if (e.button !== 0) return;
     const fb = e.target as HTMLElement;
+    // 図形の文字の入力欄の中は、文字のカーソルを動かすだけ
+    if (fb.closest?.('.shape-edit')) return;
     if (fb.classList?.contains('flt-btn')) {
       e.preventDefault();
       if (this.edit) void this.finishEdit(true);
       this.openFilterMenu(Number(fb.dataset.col), fb);
       return;
     }
+    // 挿入する図形を選んでいたら、押した所から図形を描く（見出しの上でも、表の左上の角から描く）
+    if (this.inserting) {
+      e.preventDefault();
+      if (this.edit) void this.finishEdit(true);
+      this.wrap.focus();
+      this.startDrawShape(this.inserting, e);
+      return;
+    }
     if (this.onHeadDown(e)) return;
+    // 図形の持ち手を押したら、大きさを変える
+    if (fb.classList?.contains('shape-handle')) {
+      const id = (fb.closest('.shape') as HTMLElement | null)?.dataset.shape;
+      if (id) {
+        e.preventDefault();
+        this.startShapeDrag(id, e, Number(fb.dataset.hx), Number(fb.dataset.hy));
+        return;
+      }
+    }
+    // 図形をクリックしたら、下のセルではなく図形を選ぶ（塗りの無い図形は、枠線の上だけが図形）。そのままドラッグすれば動かす
+    const shapeEl = fb.closest?.('.shape') as HTMLElement | null;
+    if (shapeEl?.dataset.shape) {
+      e.preventDefault();
+      if (this.edit) void this.finishEdit(true);
+      const id = shapeEl.dataset.shape;
+      this.wrap.focus();
+      this.selectShape(id);
+      if (e.detail === 2) this.openShapeText(null);
+      else this.startShapeDrag(id, e);
+      return;
+    }
+    if (this.selShape) this.selectShape(null);
     if ((e.target as HTMLElement).classList?.contains('fill-handle')) {
       e.preventDefault();
       this.wrap.focus();
@@ -1545,6 +1685,15 @@ export class Editor {
 
   private onGridKey(e: KeyboardEvent) {
     if (this.edit) return;
+    // 図形を選んでいる間は、セルへの入力・移動をしない（Esc で選択を外す。元に戻す・やり直しは通す）
+    if (this.inserting && e.key === 'Escape') {
+      e.preventDefault();
+      this.setInserting(null);
+      return;
+    }
+    if (this.selShape) {
+      if (this.onShapeKey(e)) return;
+    }
     const { row, col } = this.sel;
     const span = this.mergeAt(row, col);
     const down = span ? span.r2 + 1 : row + 1;
@@ -1909,6 +2058,7 @@ export class Editor {
       return;
     }
     if ('fltSheet' in c) return this.undoFilter(c, redo, to);
+    if ('shapeSheet' in c) return this.undoShapes(c, redo, from, to);
     if ('merge' in c) return this.undoMerge(c, redo, from, to);
     if ('cols' in c) return this.undoCols(c, redo, from, to);
     if ('rows' in c) return this.undoRows(c, redo, from, to);
@@ -2151,6 +2301,453 @@ export class Editor {
     else if (!done.length) this.toast(`${redo ? 'やり直せる' : '元に戻せる'}行はありませんでした`, 3000);
   }
 
+  /* ---------- 図形（追加・選択・移動・大きさ・文字・書式・削除） ---------- */
+
+  /** id の図形。sheet を省けば今のシート */
+  private findShape(id: string, sheet?: string): Shape | undefined {
+    const sh = sheet ? this.session.workbook.sheet(sheet) : this.sheet;
+    return sh?.shapes.find((s) => s.id === id);
+  }
+
+  /** アンカーの位置（見出しを除いた位置のピクセル）。ずれはセルの大きさまでにする（隠した行・狭い列でも外へはみ出さない） */
+  private anchorPx(a: ShapeAnchor) {
+    const x0 = this.xOf(a.col);
+    const y0 = this.yOf(a.row);
+    return {
+      x: x0 + Math.min(a.dx / EMU_PER_PX, this.xOf(a.col + 1) - x0),
+      y: y0 + Math.min(a.dy / EMU_PER_PX, this.yOf(a.row + 1) - y0),
+    };
+  }
+
+  /** 図形の位置と大きさ（見出しを除いた位置のピクセル） */
+  private shapeRect(s: Shape) {
+    const a = this.anchorPx(s.from);
+    const b = this.anchorPx(s.to);
+    return { x: Math.round(a.x), y: Math.round(a.y), w: Math.max(1, Math.round(b.x - a.x)), h: Math.max(1, Math.round(b.y - a.y)) };
+  }
+
+  /** ピクセルの位置（見出しを除いた位置）を、セルとそこからのずれにする。shapeRect の逆 */
+  private toAnchor(x: number, y: number): ShapeAnchor {
+    x = Math.max(0, Math.round(x));
+    y = Math.max(0, Math.round(y));
+    const endX = this.colX[this.nCols];
+    const endY = this.rowY[this.nRows];
+    const col = x >= endX ? Math.min(MAX_COL, this.nCols + 1 + Math.floor((x - endX) / DEFAULT_W)) : this.colAt(x);
+    const row = y >= endY ? Math.min(MAX_ROW, this.nRows + 1 + Math.floor((y - endY) / ROW_H)) : this.rowAt(y);
+    return { row, col, dx: Math.max(0, (x - this.xOf(col)) * EMU_PER_PX), dy: Math.max(0, (y - this.yOf(row)) * EMU_PER_PX) };
+  }
+
+  /** マウスの位置（見出しを除いた表の上の位置。表の左上より外は 0） */
+  private gridPoint(e: MouseEvent) {
+    const rect = this.wrap.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.round(e.clientX - rect.left + this.wrap.scrollLeft - HEAD_W)),
+      y: Math.max(0, Math.round(e.clientY - rect.top + this.wrap.scrollTop - HEAD_H)),
+    };
+  }
+
+  /** 図形を選ぶ（null で外す）。選んでいる間はツールバーが図形の書式を変える */
+  private selectShape(id: string | null) {
+    if (this.shapeEdit && this.shapeEdit.id !== id) this.closeShapeText(true);
+    this.selShape = id;
+    this.render();
+    this.refreshTools();
+  }
+
+  /** 挿入する図形を選ぶ（null でやめる）。選んでいる間は、表の上を押した所から描く */
+  private setInserting(kind: ShapeKind | null) {
+    this.inserting = kind;
+    if (!this.fmtBar) return;
+    this.wrap.classList.toggle('inserting', !!kind);
+    this.fmtBar.querySelector('.shape-insert')?.classList.toggle('on', !!kind);
+    this.shapeMenu.hidden = true;
+  }
+
+  /** 図形を変えて、元に戻せるように記録する（before が null は追加、after が null は削除） */
+  private async changeShapes(items: { before: Shape | null; after: Shape | null }[], sheet = this.sheet.name) {
+    const ch = items.filter((i) => shapeKeyOf(i.before) !== shapeKeyOf(i.after));
+    if (!ch.length) return;
+    try {
+      await this.track(async () => {
+        await this.session.setShapes(ch.map((i) => ({ sheet, id: (i.after ?? i.before)!.id, shape: cloneShape(i.after) })));
+        this.recordStep({ shapeSheet: sheet, shapes: ch.map((i) => ({ id: (i.after ?? i.before)!.id, before: cloneShape(i.before), after: cloneShape(i.after) })) });
+      });
+    } catch (e) {
+      this.toast(`図形を変えられませんでした: ${e instanceof Error ? e.message : String(e)}`, 5000);
+    }
+  }
+
+  /** 図形の移動（hx・hy が無いとき）と、持ち手での大きさの変更。離したときに1回だけ書く */
+  private startShapeDrag(id: string, e: MouseEvent, hx?: number, hy?: number) {
+    const s = this.findShape(id);
+    if (!s) return;
+    const r0 = this.shapeRect(s);
+    const p0 = this.gridPoint(e);
+    let moved = false;
+    const move = (ev: MouseEvent) => {
+      const p = this.gridPoint(ev);
+      const dx = p.x - p0.x;
+      const dy = p.y - p0.y;
+      // 少し動かしただけ（クリックのぶれ）では動かさない
+      if (!moved && Math.abs(dx) + Math.abs(dy) < 3) return;
+      moved = true;
+      let x1 = r0.x;
+      let y1 = r0.y;
+      let x2 = r0.x + r0.w;
+      let y2 = r0.y + r0.h;
+      if (hx === undefined || hy === undefined) {
+        // Shift を押していれば、横か縦のまっすぐにだけ動かす（Excel と同じ）
+        const straight = ev.shiftKey;
+        const mx = straight && Math.abs(dy) > Math.abs(dx) ? 0 : Math.max(-x1, dx);
+        const my = straight && Math.abs(dx) >= Math.abs(dy) ? 0 : Math.max(-y1, dy);
+        x1 += mx;
+        x2 += mx;
+        y1 += my;
+        y2 += my;
+      } else {
+        if (hx === 0) x1 = Math.max(0, Math.min(x1 + dx, x2 - SHAPE_MIN_PX));
+        if (hx === 100) x2 = Math.max(x2 + dx, x1 + SHAPE_MIN_PX);
+        if (hy === 0) y1 = Math.max(0, Math.min(y1 + dy, y2 - SHAPE_MIN_PX));
+        if (hy === 100) y2 = Math.max(y2 + dy, y1 + SHAPE_MIN_PX);
+      }
+      const rect = { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+      // Ctrl を押しながら動かすと複製になる（元の図形はそのまま。離したときに Ctrl を押していれば複製）
+      dup = hx === undefined && (ev.ctrlKey || ev.metaKey);
+      this.shapeDrag = dup ? { id: DUP_DRAFT_ID, rect, draft: { ...cloneShape(s)!, id: DUP_DRAFT_ID } } : { id, rect };
+      this.render();
+    };
+    let dup = false;
+    const up = (ev: MouseEvent) => {
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+      const d = this.shapeDrag;
+      this.shapeDrag = null;
+      if (!moved || !d) return;
+      const cur = this.findShape(id);
+      if (!cur) {
+        this.render();
+        return;
+      }
+      const { x, y, w, h } = d.rect;
+      if (dup && (ev.ctrlKey || ev.metaKey)) {
+        void this.addShapeCopy(shapeForOp(cur), d.rect);
+        return;
+      }
+      void this.changeShapes([{ before: cur, after: { ...cloneShape(cur)!, from: this.toAnchor(x, y), to: this.toAnchor(x + w, y + h) } }]).then(() => this.render());
+    };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+  }
+
+  /** 挿入する図形を、押した所からドラッグした所まで描く。クリックだけなら標準の大きさで置く */
+  private startDrawShape(kind: ShapeKind, e: MouseEvent) {
+    const p0 = this.gridPoint(e);
+    let id = newShapeId();
+    while (this.findShape(id)) id = newShapeId();
+    const none = { row: 1, col: 1, dx: 0, dy: 0 };
+    // 新しい図形の見た目（Excel の既定のテーマの図形に合わせた）
+    const draft: Shape = { id, kind, from: none, to: none, fill: '#4472c4', line: '#2f528f', text: '', textColor: '#ffffff' };
+    let rect = { x: p0.x, y: p0.y, w: 0, h: 0 };
+    const move = (ev: MouseEvent) => {
+      const p = this.gridPoint(ev);
+      rect = { x: Math.min(p0.x, p.x), y: Math.min(p0.y, p.y), w: Math.abs(p.x - p0.x), h: Math.abs(p.y - p0.y) };
+      this.shapeDrag = { id, rect, draft };
+      this.render();
+    };
+    const up = async () => {
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+      this.shapeDrag = null;
+      this.setInserting(null);
+      if (rect.w < 3 && rect.h < 3) rect = { x: p0.x, y: p0.y, w: SHAPE_DEFAULT_PX, h: SHAPE_DEFAULT_PX };
+      rect.w = Math.max(SHAPE_MIN_PX, rect.w);
+      rect.h = Math.max(SHAPE_MIN_PX, rect.h);
+      const shape: Shape = { ...draft, from: this.toAnchor(rect.x, rect.y), to: this.toAnchor(rect.x + rect.w, rect.y + rect.h) };
+      await this.changeShapes([{ before: null, after: shape }]);
+      if (this.findShape(id)) this.selectShape(id);
+      else this.render();
+    };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+  }
+
+  /** コピーした図形を、同じ大きさで rect の位置に足して選ぶ（貼り付け・Ctrl+D・Ctrl+ドラッグ） */
+  private async addShapeCopy(src: Omit<Shape, 'id' | 'raw' | 'rawSig'>, rect: { x: number; y: number; w: number; h: number }) {
+    if (this.shapeEdit) this.closeShapeText(true);
+    let id = newShapeId();
+    while (this.findShape(id)) id = newShapeId();
+    const x = Math.max(0, Math.round(rect.x));
+    const y = Math.max(0, Math.round(rect.y));
+    const shape = cleanShape({ ...src, from: this.toAnchor(x, y), to: this.toAnchor(x + rect.w, y + rect.h) }, id);
+    if (!shape) return;
+    await this.changeShapes([{ before: null, after: shape }]);
+    if (this.findShape(id)) this.selectShape(id);
+    else this.render();
+  }
+
+  /** 選んでいる図形をクリップボードへ入れる（文字は他のアプリへ貼れるように text/plain にも入れる） */
+  private copyShape(e: ClipboardEvent) {
+    const s = this.selShape ? this.findShape(this.selShape) : undefined;
+    e.preventDefault();
+    if (!s) return;
+    const data: ShapeClipData = { shape: shapeForOp(s), rect: this.shapeRect(s) };
+    e.clipboardData?.setData('text/plain', s.text);
+    e.clipboardData?.setData(SHAPE_MIME, JSON.stringify(data));
+    this.shapeClip = { text: s.text, data };
+    // セルのコピーの記録は捨てる（後で同じ文字を貼ったとき、セルの書式を付けないように）
+    this.clip = null;
+  }
+
+  /** Ctrl+X：図形を選んでいれば、コピーして消す（セルの切り取りは今までどおり扱わない） */
+  private onCutShape(e: ClipboardEvent) {
+    if (this.edit || this.shapeEdit || !this.selShape) return;
+    const s = this.findShape(this.selShape);
+    this.copyShape(e);
+    if (s) void this.changeShapes([{ before: s, after: null }]);
+  }
+
+  /** 貼り付けで受け取ったものが図形なら、その中身を返す */
+  private clipShape(json: string, text: string | null): ShapeClipData | null {
+    if (json) {
+      try {
+        const o = JSON.parse(json);
+        const r = o?.rect;
+        const ok = (v: unknown) => typeof v === 'number' && Number.isFinite(v);
+        const shape = cleanShape(o?.shape, 'clip');
+        if (shape && r && ok(r.x) && ok(r.y) && ok(r.w) && ok(r.h) && r.w > 0 && r.h > 0) {
+          const { id: _id, ...rest } = shape;
+          return { shape: rest, rect: { x: r.x, y: r.y, w: Math.min(r.w, 100000), h: Math.min(r.h, 100000) } };
+        }
+      } catch {
+        // 読めなければ図形ではない
+      }
+      return null;
+    }
+    // 独自の形式が届かないブラウザでは、コピーしたときの文字と同じなら図形とみなす
+    if (this.shapeClip && text != null && this.shapeClip.text.replace(/\r/g, '') === text.replace(/\r/g, '')) return this.shapeClip.data;
+    return null;
+  }
+
+  /**
+   * 図形を貼る。セルを選んでいれば、選んだ範囲の左上のセルの左上へ（Excel と同じ）。
+   * 図形を選んでいれば、元の位置が見えていればそこへ重ねて、見えていなければ見えている所の左上へ
+   */
+  private async pasteShape(c: ShapeClipData) {
+    if (!this.selShape) {
+      const g = this.range();
+      await this.addShapeCopy(c.shape, { ...c.rect, x: this.xOf(g.c1), y: this.yOf(g.r1) });
+      return;
+    }
+    const left = this.wrap.scrollLeft;
+    const top = this.wrap.scrollTop;
+    const vw = this.wrap.clientWidth - HEAD_W;
+    const vh = this.wrap.clientHeight - HEAD_H;
+    const r = c.rect;
+    const seen = r.x < left + vw && r.y < top + vh && r.x + r.w > left && r.y + r.h > top;
+    await this.addShapeCopy(c.shape, seen ? r : { ...r, x: left + 8, y: top + 8 });
+  }
+
+  /** 図形を選んでいるときのキー。処理したら true（セルへは渡さない） */
+  private onShapeKey(e: KeyboardEvent): boolean {
+    const s = this.selShape ? this.findShape(this.selShape) : undefined;
+    if (!s) {
+      this.selectShape(null);
+      return false;
+    }
+    if (e.ctrlKey || e.metaKey) {
+      const k = e.key.toLowerCase();
+      // 元に戻す・やり直す・保存はそのまま。それ以外（太字など）はセルに使わない
+      if (k === 'z' || k === 'y' || k === 's') return false;
+      // コピー・切り取り・貼り付けは、ブラウザの copy・cut・paste に任せる（onCopy・onCutShape・onPaste が図形を扱う）
+      if (k === 'c' || k === 'x' || k === 'v') return true;
+      e.preventDefault();
+      // Ctrl+D：少しずらした所に複製する（Excel と同じ）
+      if (k === 'd' && !e.shiftKey && !e.altKey) {
+        const r = this.shapeRect(s);
+        void this.addShapeCopy(shapeForOp(s), { ...r, x: r.x + SHAPE_DUP_PX, y: r.y + SHAPE_DUP_PX });
+      }
+      return true;
+    }
+    if (e.altKey) return true;
+    const arrows: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    if (arrows[e.key]) {
+      e.preventDefault();
+      const [ax, ay] = arrows[e.key];
+      const r = this.shapeRect(s);
+      const x = Math.max(0, r.x + ax);
+      const y = Math.max(0, r.y + ay);
+      if (x !== r.x || y !== r.y) void this.changeShapes([{ before: s, after: { ...cloneShape(s)!, from: this.toAnchor(x, y), to: this.toAnchor(x + r.w, y + r.h) } }]);
+      return true;
+    }
+    switch (e.key) {
+      case 'Escape':
+        e.preventDefault();
+        this.selectShape(null);
+        return true;
+      case 'Delete':
+      case 'Backspace':
+        e.preventDefault();
+        void this.changeShapes([{ before: s, after: null }]);
+        return true;
+      case 'Enter':
+      case 'F2':
+        e.preventDefault();
+        this.openShapeText(null);
+        return true;
+      case 'Tab': {
+        // 同じシートの次（Shift なら前）の図形を選ぶ
+        e.preventDefault();
+        const list = this.sheet.shapes;
+        const i = list.findIndex((x) => x.id === s.id);
+        const next = list[(i + (e.shiftKey ? list.length - 1 : 1)) % list.length];
+        if (next) this.selectShape(next.id);
+        return true;
+      }
+    }
+    if (e.key.length === 1) {
+      e.preventDefault();
+      this.openShapeText(e.key);
+      return true;
+    }
+    // 日本語入力の開始（keydown では文字が取れない）
+    if (e.key === 'Process' || e.isComposing) {
+      this.openShapeText('');
+      return true;
+    }
+    return true;
+  }
+
+  /** 選んでいる図形の文字を入力する。initial が null なら今の文字のまま、文字なら末尾に足して始める */
+  private openShapeText(initial: string | null) {
+    const s = this.selShape ? this.findShape(this.selShape) : undefined;
+    if (!s || this.shapeEdit) return;
+    const box = document.createElement('div');
+    box.className = 'shape-edit';
+    box.dataset.test = 'shape-edit';
+    const el = document.createElement('div');
+    el.className = 'shape-edit-text';
+    el.contentEditable = 'plaintext-only';
+    el.spellcheck = false;
+    el.textContent = s.text + (initial ?? '');
+    box.appendChild(el);
+    this.layer.appendChild(box);
+    this.shapeEdit = { id: s.id, sheet: this.sheet.name, el, box };
+    el.addEventListener('keydown', (e) => {
+      // Ctrl+S は保存へ通す（保存の前に確定する）。それ以外は表のキー操作に渡さない
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') return;
+      e.stopPropagation();
+      if (e.key === 'Escape' && !e.isComposing) {
+        e.preventDefault();
+        this.closeShapeText(true);
+        this.wrap.focus();
+      }
+    });
+    el.addEventListener('blur', () => this.closeShapeText(true));
+    this.placeShapeText();
+    this.render();
+    el.focus();
+    // カーソルを末尾へ
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    range.collapse(false);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+  }
+
+  /** 文字の入力欄を、図形の位置・文字の書式に合わせる */
+  private placeShapeText() {
+    const ed = this.shapeEdit;
+    if (!ed) return;
+    const s = this.findShape(ed.id, ed.sheet);
+    const show = !!s && ed.sheet === this.sheet.name;
+    ed.box.hidden = !show;
+    if (!s || !show) return;
+    const d = this.shapeRect(s);
+    const st = ed.box.style;
+    st.left = `${HEAD_W + d.x}px`;
+    st.top = `${HEAD_H + d.y}px`;
+    st.width = `${d.w}px`;
+    st.height = `${d.h}px`;
+    st.justifyContent = s.vAlign === 'ctr' ? 'center' : s.vAlign === 'b' ? 'flex-end' : 'flex-start';
+    st.textAlign = s.align === 'ctr' ? 'center' : s.align === 'r' ? 'right' : 'left';
+    st.color = s.textColor ?? '#000000';
+    st.fontSize = `${ptToPx(s.textSize ?? 11)}px`;
+  }
+
+  /** 図形の文字の入力を終える（commit なら入力した文字にする） */
+  private closeShapeText(commit: boolean) {
+    const ed = this.shapeEdit;
+    if (!ed) return;
+    this.shapeEdit = null;
+    const text = (ed.el.textContent ?? '').replace(/\r\n?/g, '\n').slice(0, 32767);
+    ed.box.remove();
+    const s = this.findShape(ed.id, ed.sheet);
+    if (commit && s && s.text !== text) void this.changeShapes([{ before: s, after: { ...cloneShape(s)!, text } }], ed.sheet).then(() => this.render());
+    this.render();
+  }
+
+  /** ツールバーの書式を、選んでいる図形に使う（塗り・枠線・文字の色・大きさ・横の配置） */
+  private async styleShape(patch: Record<string, unknown>) {
+    if (this.shapeEdit) this.closeShapeText(true);
+    await this.settled();
+    const s = this.selShape ? this.findShape(this.selShape) : undefined;
+    if (!s) return;
+    const next = cloneShape(s)!;
+    const color = (v: unknown) => (typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v) ? v.toLowerCase() : null);
+    let other = false;
+    for (const [k, v] of Object.entries(patch)) {
+      if (k === 'fill') next.fill = color(v);
+      else if (k === 'line') next.line = color(v);
+      else if (k === 'color') {
+        const c = color(v);
+        if (c) next.textColor = c;
+        else delete next.textColor;
+      } else if (k === 'size' && typeof v === 'number') next.textSize = v;
+      else if (k === 'h') {
+        const a = v === 'center' ? 'ctr' : v === 'right' ? 'r' : v === 'left' ? 'l' : undefined;
+        if (a) next.align = a;
+        else delete next.align;
+      } else other = true;
+    }
+    if (other) {
+      this.toast('図形に使える書式は、塗りつぶし・枠線・フォントの色・フォント サイズ・横の配置だけです', 4000);
+      this.refreshTools();
+      return;
+    }
+    await this.changeShapes([{ before: s, after: next }]);
+    this.refreshTools();
+  }
+
+  /** 図形の変更を元に戻す・やり直す。自分の後に他の人が変えた図形は戻さない */
+  private async undoShapes(step: ShapeStep, redo: boolean, from: Step[], to: Step[]) {
+    const sheet = step.shapeSheet;
+    const done: ShapeStep['shapes'] = [];
+    let changed = 0;
+    for (const x of step.shapes) {
+      const exp = redo ? x.before : x.after;
+      if (shapeKeyOf(this.findShape(x.id, sheet)) === shapeKeyOf(exp)) done.push(x);
+      else changed++;
+    }
+    if (done.length) {
+      if (this.shapeEdit && done.some((x) => x.id === this.shapeEdit!.id)) this.closeShapeText(false);
+      const gen = this.recordGen;
+      try {
+        await this.session.setShapes(done.map((x) => ({ sheet, id: x.id, shape: cloneShape(redo ? x.after : x.before) })));
+      } catch (e) {
+        from.push(step);
+        this.toast(`${redo ? 'やり直せ' : '元に戻せ'}ませんでした: ${e instanceof Error ? e.message : String(e)}`, 5000);
+        return;
+      }
+      if (redo || gen === this.recordGen) to.push({ shapeSheet: sheet, shapes: done });
+      // 戻した図形を選ぶ（Excel と同じ）
+      const back = done.map((x) => (redo ? x.after : x.before)).find(Boolean);
+      if (back && sheet === this.sheet.name && this.findShape(back.id)) this.selectShape(back.id);
+    }
+    if (changed) this.toast(`他の人が後から変えた図形（${changed} 個）は${redo ? 'やり直し' : '元に戻し'}ませんでした`, 5000);
+    else if (!done.length) this.toast(`${redo ? 'やり直せる' : '元に戻せる'}図形はありませんでした`, 3000);
+  }
+
   /** 範囲の中身を消す（表示形式は残す。Excel の Delete と同じ） */
   private async clearRange() {
     if (!this.isMulti()) {
@@ -2168,8 +2765,20 @@ export class Editor {
   }
 
   private async onPaste(e: ClipboardEvent) {
-    if (this.edit) return;
+    if (this.edit || this.shapeEdit) return;
     const text = e.clipboardData?.getData('text/plain');
+    // 図形をコピーしてあれば、図形を貼る（他のタブでコピーした図形も、ブラウザの独自の形式で受け取る）
+    const shape = this.clipShape(e.clipboardData?.getData(SHAPE_MIME) ?? '', text ?? null);
+    if (shape) {
+      e.preventDefault();
+      await this.pasteShape(shape);
+      return;
+    }
+    if (this.selShape) {
+      // 図形を選んでいる間は、セルへ貼らない
+      e.preventDefault();
+      return;
+    }
     if (text == null) return;
     e.preventDefault();
     const rows = parseTsv(text);
@@ -2219,7 +2828,12 @@ export class Editor {
   }
 
   private onCopy(e: ClipboardEvent) {
-    if (this.edit) return;
+    // 図形の文字の入力中は、ブラウザのコピーのまま
+    if (this.edit || this.shapeEdit) return;
+    if (this.selShape) {
+      this.copyShape(e);
+      return;
+    }
     // 列・行をまるごと選んでいるときは、値のある所までにする
     const g = this.range();
     const last = this.sheet.lastUsed();
@@ -2436,7 +3050,7 @@ export class Editor {
       b.addEventListener('click', () => {
         const h = b.dataset.h as 'left' | 'center' | 'right';
         // 押している寄せをもう一度押したら外す（Excel と同じ）
-        void this.applyStyle({ h: this.curStyle()?.h === h ? null : h });
+        void this.applyStyle({ h: b.classList.contains('on') ? null : h });
       });
     for (const sp of bar.querySelectorAll<HTMLElement>('.split')) {
       const kind = sp.dataset.kind as ColorKind;
@@ -2454,6 +3068,37 @@ export class Editor {
       } else if (this.painter) this.setPainter(null);
       else void this.startPainter();
     });
+    // 図形の挿入：一覧を開き、選んだ図形を表の上で描く
+    const ins = bar.querySelector<HTMLButtonElement>('.shape-insert')!;
+    this.shapeMenu.innerHTML = SHAPE_MENU.map(
+      ([k, name]) =>
+        `<button data-kind="${k}" data-test="shape-${k}" title="${esc(name)}"><svg width="30" height="22"><path d="${shapePath(k, 28, 18)}" transform="translate(1,1)" fill="#dbe4f3" stroke="#2f528f"/></svg><span>${esc(name)}</span></button>`,
+    ).join('');
+    ins.addEventListener('click', () => {
+      if (this.inserting) {
+        this.setInserting(null);
+        return;
+      }
+      const m = this.shapeMenu;
+      if (!m.hidden) {
+        m.hidden = true;
+        return;
+      }
+      const r = ins.getBoundingClientRect();
+      const host = (m.parentElement ?? this.el).getBoundingClientRect();
+      m.style.left = `${Math.max(4, r.left - host.left)}px`;
+      m.style.top = `${r.bottom - host.top + 2}px`;
+      m.hidden = false;
+    });
+    this.shapeMenu.addEventListener('mousedown', (e) => e.preventDefault());
+    for (const b of this.shapeMenu.querySelectorAll<HTMLButtonElement>('button[data-kind]'))
+      b.addEventListener('click', async () => {
+        if (this.edit) await this.finishEdit(true);
+        this.selectShape(null);
+        this.setInserting(b.dataset.kind as ShapeKind);
+        this.toast('表の上をドラッグして図形を描きます（クリックだけなら標準の大きさ。Esc でやめる）', 4000);
+        this.wrap.focus();
+      });
     document.addEventListener('mousedown', this.onDocDown, true);
     this.paintSwatches();
   }
@@ -2491,6 +3136,20 @@ export class Editor {
     const g = this.range();
     this.fmtBar.querySelector('.merge')!.classList.toggle('on', this.merges.some((m) => overlaps(m, g)));
     this.fmtBar.querySelector('.filter')!.classList.toggle('on', !!this.flt());
+    // 図形を選んでいる間は、枠線の色を出し、文字の大きさ・横の配置を図形に合わせる
+    const shape = this.selShape ? this.findShape(this.selShape) : undefined;
+    this.fmtBar.querySelector<HTMLElement>('.split[data-kind="line"]')!.hidden = !shape;
+    if (shape) {
+      const sz = shape.textSize ?? 11;
+      if (![...size.options].some((o) => o.value === String(sz))) {
+        size.add(new Option(String(sz), String(sz)));
+        size.dataset.opts = '';
+      }
+      size.value = String(sz);
+      const h = shape.align === 'ctr' ? 'center' : shape.align === 'r' ? 'right' : shape.align === 'l' ? 'left' : undefined;
+      for (const b of this.fmtBar.querySelectorAll<HTMLButtonElement>('button[data-h]')) b.classList.toggle('on', h === b.dataset.h);
+      for (const b of this.fmtBar.querySelectorAll<HTMLButtonElement>('button[data-k]')) b.classList.remove('on');
+    }
   }
 
   /* ---------- フィルター（自分の画面だけ） ---------- */
@@ -2877,6 +3536,7 @@ export class Editor {
 
   /** 選んでいる範囲の書式を変える。結合セルの途中と、変わらないセルは飛ばす */
   private async applyStyle(patch: StylePatch) {
+    if (this.selShape) return this.styleShape(patch);
     if (this.edit) await this.finishEdit(true);
     const g = this.usedRange();
     if ((g.r2 - g.r1 + 1) * (g.c2 - g.c1 + 1) > FILL_LIMIT) {
@@ -2906,6 +3566,8 @@ export class Editor {
     this.lastColor[kind] = c;
     this.paintSwatches();
     this.palette.hidden = true;
+    if (this.selShape) return this.styleShape({ [kind]: c });
+    if (kind === 'line') return;
     return this.applyStyle({ [kind]: c });
   }
 
@@ -2926,7 +3588,7 @@ export class Editor {
     }
     p.dataset.kind = kind;
     p.innerHTML = `
-      <button class="auto" data-c="" data-test="palette-none">${kind === 'fill' ? '塗りつぶしなし' : '自動'}</button>
+      <button class="auto" data-c="" data-test="palette-none">${kind === 'fill' ? '塗りつぶしなし' : kind === 'line' ? '枠線なし' : '自動'}</button>
       <div class="ph">テーマの色</div><div class="theme">${theme}</div>
       <div class="ph">標準の色</div><div class="std">${STANDARD.map(([h, n]) => cell(h, n)).join('')}</div>
       <label class="more">その他の色…<input type="color" data-test="palette-more" value="${this.lastColor[kind] ?? '#000000'}" /></label>`;
@@ -3006,6 +3668,11 @@ export class Editor {
   async save(force: boolean) {
     if (this.saving) return;
     if (this.edit) await this.finishEdit(true);
+    // 図形の文字を入力中なら、確定して書き終えてから保存する
+    if (this.shapeEdit) {
+      this.closeShapeText(true);
+      await this.settled();
+    }
     this.saving = true;
     this.refreshStatus();
     try {

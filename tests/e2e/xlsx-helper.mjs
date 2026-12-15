@@ -2,6 +2,8 @@
 //   node xlsx-helper.mjs make <出力先>
 //   node xlsx-helper.mjs check <xlsx>   → JSON を標準出力へ
 import ExcelJS from 'exceljs';
+import JSZip from 'jszip';
+import { readFileSync } from 'node:fs';
 
 const [cmd, path] = process.argv.slice(2);
 
@@ -24,6 +26,9 @@ if (cmd === 'make') {
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.readFile(path);
   const ws = wb.getWorksheet('売上');
+  // 図形は ExcelJS が読まないので、drawing の XML をそのまま返す
+  const zip = await JSZip.loadAsync(readFileSync(path));
+  const drawings = await Promise.all(Object.keys(zip.files).filter((n) => /^xl\/drawings\/drawing\d+\.xml$/.test(n)).sort().map((n) => zip.file(n).async('string')));
   console.log(
     JSON.stringify({
       C2: ws.getCell('C2').value,
@@ -34,6 +39,7 @@ if (cmd === 'make') {
       heights: [1, 2, 3, 4, 5, 6].map((r) => ws.getRow(r).height ?? null),
       merges: ws.model.merges ?? [],
       vals: ['A2', 'B2', 'A3', 'B3'].map((a) => ws.getCell(a).value ?? null),
+      drawings,
     }),
   );
 }

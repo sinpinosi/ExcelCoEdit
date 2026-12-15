@@ -1,0 +1,140 @@
+/**
+ * Excel との互換チェック。
+ * 1. Excel（COM）で、Excel の機能を盛り込んだ元ファイルを作る（scripts/excel-compat/make-source.ps1）
+ * 2. ツールで開き、値・数式・書式・列幅・行高・結合・図形を変えて保存する
+ * 3. 元と保存後を Excel で開いて JSON にし（dump.ps1）、違いを比べる（compare.mjs）
+ * 違いの一覧は tests/output/excel-compat/report.md に書く。
+ * 編集した所以外で違いが出たら失敗にする（わざと許すものは ALLOWED に理由と一緒に書く）。
+ */
+import { expect, test } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+// @ts-expect-error 型の無い .mjs
+import { diffDumps } from '../../scripts/excel-compat/compare.mjs';
+
+const DIR = 'tests/output/excel-compat';
+const FILE = '互換.xlsx';
+const ps = (script: string, ...args: string[]) =>
+  execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', `scripts/excel-compat/${script}`, ...args], {
+    encoding: 'utf8',
+    timeout: 240_000,
+  });
+const dump = (xlsx: string, json: string) => {
+  ps('dump.ps1', '-Path', xlsx, '-Out', json);
+  return JSON.parse(readFileSync(json, 'utf8'));
+};
+
+/** ツールで変えたので違って当然の所（パスの先頭一致） */
+const EDITED = [
+  'sheets[データ].cells.B2', // 数量を変えた
+  'sheets[データ].cells.D2', // ↑の計算結果
+  'sheets[データ].cells.D6',
+  'sheets[データ].cells.F2',
+  'sheets[データ].cells.B3', // 太字・塗り
+  'sheets[データ].cells.A9', // 新しい文字
+  'sheets[データ].cells.D9', // 新しい数式
+  'sheets[データ].colWidths', // B 列の幅
+  'sheets[データ].rowHeights', // 3 行目の高さ
+  'sheets[データ].merges', // A11:B11 を結合
+  'sheets[データ].shapes[四角1]', // 動かした
+];
+/** 編集していないのに変わるが、許すもの（理由も書く） */
+const MOVED_BY_SIZE = 'B 列の幅・3 行目の高さを変えたため。セル基準の位置（anchor）は元のままで、Excel で同じ操作をしても同じく動く';
+const ALLOWED: { path: string; why: string }[] = [
+  { path: 'sheets[データ].shapes[吹き出し1].left', why: MOVED_BY_SIZE },
+  { path: 'sheets[データ].shapes[吹き出し1].top', why: MOVED_BY_SIZE },
+  { path: 'sheets[データ].shapes[線1].left', why: MOVED_BY_SIZE },
+  { path: 'sheets[データ].shapes[線1].top', why: MOVED_BY_SIZE },
+  { path: 'sheets[データ].shapes[楕円1].left', why: MOVED_BY_SIZE },
+  { path: 'sheets[データ].shapes[楕円1].h', why: `${MOVED_BY_SIZE}（3 行目をまたぐので高さが伸びる）` },
+  { path: 'sheets[データ].shapes[画像1].left', why: MOVED_BY_SIZE },
+  { path: 'sheets[データ].shapes[画像1].top', why: MOVED_BY_SIZE },
+  { path: 'sheets[データ].shapes[Comment 1]', why: 'ExcelJS がコメントの吹き出し（vml）を書き直すため、マウスを載せたときの枠の位置・大きさが変わる。文字は残る（軽微）' },
+];
+
+test('Excel で作ったファイルをツールで編集・保存しても Excel で開け、機能が残る', async ({ page }) => {
+  mkdirSync(DIR, { recursive: true });
+  const src = join(DIR, 'source.xlsx');
+  const out = join(DIR, 'saved.xlsx');
+  ps('make-source.ps1', '-Out', src);
+  const before = dump(src, join(DIR, 'source.json'));
+  expect(before.open).toBe(true);
+
+  await page.goto('/coedit.html');
+  const folder = 'compat-' + Date.now();
+  await page.evaluate(
+    async ({ folder, b64, file }) => {
+      const root = await navigator.storage.getDirectory();
+      const dir = await root.getDirectoryHandle(folder, { create: true });
+      const w = await (await dir.getFileHandle(file, { create: true })).createWritable();
+      await w.write(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)));
+      await w.close();
+      await (window as any).coeditTest.openFolder(dir, file, '確認', { mode: 'save', autosaveMinutes: 0 });
+    },
+    { folder, b64: readFileSync(src).toString('base64'), file: FILE },
+  );
+  await expect(page.locator('[data-test=grid]')).toBeVisible();
+
+  const res = await page.evaluate(async () => {
+    const t = (window as any).coeditTest;
+    const s = t.session;
+    const sheet = 'データ';
+    await s.commitMany([
+      { pos: { sheet, row: 2, col: 2 }, input: '10' },
+      { pos: { sheet, row: 3, col: 2 }, style: { bold: true, fill: '#ffff00' } },
+      { pos: { sheet, row: 9, col: 1 }, input: '追加した行' },
+      { pos: { sheet, row: 9, col: 4 }, input: '=D6*2' },
+    ]);
+    await s.setColWidths([{ sheet, col: 2, width: 12 }]);
+    await s.setRowHeights([{ sheet, row: 3, height: 30 }]);
+    await s.setMerges([{ sheet, range: 'A11:B11', on: true }]);
+    const shapes = s.workbook.sheet(sheet).shapes as any[];
+    const rect = shapes.find((x) => x.kind === 'rect');
+    if (!rect) return { error: '四角が読めていない: ' + JSON.stringify(shapes.map((x) => x.kind)) };
+    const moved = { ...rect, from: { ...rect.from, row: rect.from.row + 1 }, to: { ...rect.to, row: rect.to.row + 1 } };
+    const added = { ...rect, id: 'c123456789', raw: undefined, rawSig: undefined, text: '足した', from: { ...rect.from, row: 16 }, to: { ...rect.to, row: 18 } };
+    await s.setShapes([
+      { sheet, id: rect.id, shape: moved },
+      { sheet, id: added.id, shape: added },
+    ]);
+    return { save: await s.save(), kinds: shapes.map((x) => x.kind) };
+  });
+  expect(res.error).toBeUndefined();
+  expect(res.save.ok, JSON.stringify(res.save)).toBe(true);
+
+  const b64 = await page.evaluate(
+    async ({ folder, file }) => {
+      const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle(folder);
+      const bytes = new Uint8Array(await (await (await dir.getFileHandle(file)).getFile()).arrayBuffer());
+      let s = '';
+      for (const x of bytes) s += String.fromCharCode(x);
+      return btoa(s);
+    },
+    { folder, file: FILE },
+  );
+  writeFileSync(out, Buffer.from(b64, 'base64'));
+  const after = dump(out, join(DIR, 'saved.json'));
+
+  const diffs = diffDumps(before, after) as { path: string; before: unknown; after: unknown }[];
+  // 足した図形（名前はツールが付けるので、元に無い名前の図形）
+  const srcShapes = new Set(before.sheets.flatMap((s: any) => (s.shapes ?? []).map((x: any) => `sheets[${s.name}].shapes[${x.name}]`)));
+  const isAdded = (p: string) => /^sheets\[[^\]]+\]\.shapes\[[^\]]+\]/.test(p) && !srcShapes.has(p.match(/^sheets\[[^\]]+\]\.shapes\[[^\]]+\]/)![0]) && diffs.find((d) => d.path === p)?.before === undefined;
+  const kind = (p: string) =>
+    EDITED.some((e) => p.startsWith(e)) || isAdded(p) ? '編集した所' : ALLOWED.find((a) => p.startsWith(a.path))?.why ?? '★想定外';
+  const lines = [
+    '# Excel 互換チェックの結果',
+    '',
+    `- 保存後のファイルを Excel で開けた: ${after.open ? 'はい' : `いいえ（${after.error}）`}`,
+    `- ツールが編集できる図形として読んだもの: ${res.kinds.join(', ')}`,
+    '',
+    '| 区分 | 場所 | 元 | 保存後 |',
+    '|---|---|---|---|',
+    ...diffs.map((d) => `| ${kind(d.path)} | ${d.path} | ${JSON.stringify(d.before) ?? ''} | ${JSON.stringify(d.after) ?? ''} |`),
+  ];
+  writeFileSync(join(DIR, 'report.md'), lines.join('\n') + '\n');
+
+  expect(after.open, after.error).toBe(true);
+  const unexpected = diffs.filter((d) => kind(d.path) === '★想定外').map((d) => d.path);
+  expect(unexpected, `想定外の違い（${DIR}/report.md）`).toEqual([]);
+});

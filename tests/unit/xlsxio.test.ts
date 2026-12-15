@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import ExcelJS from 'exceljs';
+import JSZip from 'jszip';
 import { Engine } from '../../src/core/formula';
 import { dateToSerial } from '../../src/core/format';
 import { parseInput } from '../../src/core/model';
@@ -219,5 +220,27 @@ describe('列の書式のあるファイルへの書き戻し', () => {
     a3 = await save();
     expect(a3.font?.bold).toBeFalsy();
     expect((a3.fill as ExcelJS.FillPattern).fgColor?.argb).toBe('FFFFFF00');
+  });
+});
+
+describe('空の行の書き戻し', () => {
+  it('セルも高さも無い非表示の行（Excel が書く形）は、保存しても非表示のまま残る', async () => {
+    const book = new ExcelJS.Workbook();
+    const ws = book.addWorksheet('S');
+    ws.getCell('A1').value = 'a';
+    ws.getCell('A5').value = 'b';
+    const zip = await JSZip.loadAsync(await book.xlsx.writeBuffer());
+    const part = 'xl/worksheets/sheet1.xml';
+    const xml = await zip.file(part)!.async('string');
+    // 3行目だけ、セルも高さも無い非表示の行にする
+    zip.file(part, xml.replace(/(<row r="5")/, '<row r="3" hidden="1"/>$1'));
+    const bytes = new Uint8Array(await zip.generateAsync({ type: 'uint8array' }));
+    const loaded = await readXlsx('e.xlsx', bytes);
+    const back = new ExcelJS.Workbook();
+    await back.xlsx.load((await writeXlsx(loaded)).slice().buffer as ArrayBuffer);
+    const bs = back.getWorksheet('S')!;
+    expect(bs.getRow(3).hidden).toBe(true);
+    expect(bs.getRow(2).hidden).toBe(false);
+    expect(bs.getCell('A5').value).toBe('b');
   });
 });

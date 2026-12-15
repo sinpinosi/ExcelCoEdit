@@ -2,6 +2,7 @@
  * ブック・シート・セルの持ち方と、入力文字列の解釈。
  * 編集の記録（ops）には入力した文字列そのものを残し、当てるときにここで解釈する。
  */
+import type { KeptDrawing, Shape } from './drawing';
 import { dateToSerial } from './format';
 import { type CellStyle, type DefaultFont, type StylePatch, BASE_FONT, patchStyle } from './style';
 
@@ -33,6 +34,10 @@ export class Sheet {
   rowHeights = new Map<number, number>();
   /** セルの書式（値の編集では変わらない。ツールバーで変える） */
   styles = new Map<number, CellStyle>();
+  /** 図形（四角・吹き出しなど、画面に出して編集できるもの） */
+  shapes: Shape[] = [];
+  /** 編集できない図形（元の XML のまま、保存のときに書き戻す） */
+  keptDrawing?: KeptDrawing;
   maxRow = 0;
   maxCol = 0;
   hidden = false;

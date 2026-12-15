@@ -4,7 +4,7 @@
  */
 import { type Browser, type Page, expect, test } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
-import { FILE, SHOTS, cell, checkXlsx, makeXlsx, setupFolder, typeInto } from './helpers';
+import { FILE, SHOTS, cell, checkXlsx, makeXlsx, readXlsxB64, setupFolder, typeInto } from './helpers';
 
 async function join(page: Page, folder: string, name: string) {
   await page.evaluate(
@@ -237,4 +237,120 @@ test('B が表の中のセルを編集中なら、A の並べ替えは止まる'
   await expect(cell(a, 'A2')).toHaveText('りんご');
   await expect(cell(a, 'A3')).toHaveText('みかん');
   await expect(cell(b, 'A2')).toHaveText('りんご');
+});
+
+test('図形を描いて文字を入れ、動かす・元に戻す・消すが B に届き、保存で .xlsx に残る', async () => {
+  // 挿入の一覧から四角形を選び、C6 から E9 までドラッグして描く
+  await a.locator('[data-test=fmt-shape]').click();
+  await a.locator('[data-test=shape-rect]').click();
+  const from = (await cell(a, 'C6').boundingBox())!;
+  const to = (await cell(a, 'E9').boundingBox())!;
+  await a.mouse.move(from.x + 5, from.y + 5);
+  await a.mouse.down();
+  await a.mouse.move(to.x + 20, to.y + 10, { steps: 5 });
+  await a.mouse.up();
+  const sa = a.locator('.shape');
+  const sb = b.locator('.shape');
+  await expect(sa).toHaveCount(1);
+  await expect(sa).toHaveClass(/\bon\b/);
+  await expect(sb).toHaveCount(1, { timeout: 4000 });
+
+  // 選んだまま文字を打つと、図形の文字になる
+  // （Playwright の type は日本語を keydown なしで送るので英字で打つ。実際の IME は Process の keydown で始まる）
+  await a.keyboard.type('Memo');
+  await expect(a.locator('[data-test=shape-edit]')).toBeVisible();
+  await a.keyboard.press('Escape');
+  await expect(sb.locator('.shape-text')).toHaveText('Memo', { timeout: 4000 });
+
+  // ドラッグで右下へ動かす
+  const before = (await sb.boundingBox())!;
+  const box = (await sa.boundingBox())!;
+  await a.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await a.mouse.down();
+  await a.mouse.move(box.x + box.width / 2 + 60, box.y + box.height / 2 + 40, { steps: 5 });
+  await a.mouse.up();
+  await expect.poll(async () => Math.round((await sb.boundingBox())!.x - before.x), { timeout: 4000 }).toBeGreaterThan(40);
+
+  // Ctrl+Z で動かす前の位置に戻る
+  await a.keyboard.press('Control+z');
+  await expect.poll(async () => Math.round((await sb.boundingBox())!.x - before.x), { timeout: 4000 }).toBe(0);
+
+  // 保存すると drawing の XML に図形と文字が入る
+  await a.locator('[data-test=save]').click();
+  await expect(a.locator('[data-test=toast]')).toContainText('保存しました', { timeout: 10000 });
+  const x = checkXlsx(await readXlsxB64(a, folder));
+  expect(x.drawings.length).toBe(1);
+  expect(x.drawings[0]).toContain('prst="rect"');
+  expect(x.drawings[0]).toContain('Memo');
+  await a.screenshot({ path: `${SHOTS}/図形.png` });
+
+  // Delete で消すと B からも消える
+  await sa.click();
+  await a.keyboard.press('Delete');
+  await expect(sa).toHaveCount(0);
+  await expect(sb).toHaveCount(0, { timeout: 4000 });
+});
+
+test('図形をコピー・貼り付け・Ctrl+D・Ctrl+ドラッグで複製し、Ctrl+X で切り取れる', async () => {
+  await a.locator('[data-test=fmt-shape]').click();
+  await a.locator('[data-test=shape-rect]').click();
+  const c = (await cell(a, 'C6').boundingBox())!;
+  await a.mouse.click(c.x + 5, c.y + 5);
+  const sa = a.locator('.shape');
+  const sb = b.locator('.shape');
+  await expect(sa).toHaveCount(1);
+  await a.keyboard.type('Dup');
+  await a.keyboard.press('Escape');
+  await expect(sa.locator('.shape-text')).toHaveText('Dup');
+  const box0 = (await sa.first().boundingBox())!;
+
+  // Ctrl+C → Ctrl+V：同じ位置に重ねて貼られ、貼った方が選ばれる
+  await a.keyboard.press('Control+c');
+  await a.keyboard.press('Control+v');
+  await expect(sa).toHaveCount(2);
+  const pasted = a.locator('.shape.on');
+  expect(await pasted.boundingBox()).toEqual(box0);
+  await expect(pasted.locator('.shape-text')).toHaveText('Dup');
+
+  // Ctrl+D：少しずらして複製する
+  await a.keyboard.press('Control+d');
+  await expect(sa).toHaveCount(3);
+  const d = (await a.locator('.shape.on').boundingBox())!;
+  expect(Math.round(d.x - box0.x)).toBe(16);
+  expect(Math.round(d.y - box0.y)).toBe(16);
+
+  // Ctrl を押しながらドラッグ：元の図形は残り、離した所に複製される
+  await a.mouse.move(d.x + d.width / 2, d.y + d.height / 2);
+  await a.keyboard.down('Control');
+  await a.mouse.down();
+  await a.mouse.move(d.x + d.width / 2 + 150, d.y + d.height / 2, { steps: 5 });
+  await a.mouse.up();
+  await a.keyboard.up('Control');
+  await expect(sa).toHaveCount(4);
+  const g = (await a.locator('.shape.on').boundingBox())!;
+  expect(Math.round(g.x - d.x)).toBe(150);
+  expect(Math.round(g.y - d.y)).toBe(0);
+  await expect(sb).toHaveCount(4, { timeout: 4000 });
+
+  // Ctrl+X：選んでいる図形を消す。貼るとまた出る
+  await a.keyboard.press('Control+x');
+  await expect(sa).toHaveCount(3);
+  await expect(sb).toHaveCount(3, { timeout: 4000 });
+  await a.keyboard.press('Control+v');
+  await expect(sa).toHaveCount(4);
+
+  // セルを選んで貼ると、そのセルの左上に貼られる
+  await cell(a, 'E10').click();
+  await a.keyboard.press('Control+v');
+  await expect(sa).toHaveCount(5);
+  const e10 = (await cell(a, 'E10').boundingBox())!;
+  const p = (await a.locator('.shape.on').boundingBox())!;
+  expect(Math.abs(p.x - e10.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(p.y - e10.y)).toBeLessThanOrEqual(1);
+
+  // 貼り付けは Ctrl+Z で戻せる
+  await a.keyboard.press('Control+z');
+  await expect(sa).toHaveCount(4);
+  await a.keyboard.press('Control+z');
+  await expect(sa).toHaveCount(3);
 });

@@ -816,7 +816,7 @@ button:disabled {
   text-align: center;
   border-right: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
-  z-index: 3;
+  z-index: 5;
 }
 .ch {
   height: 22px;
@@ -834,12 +834,12 @@ button:disabled {
   position: absolute;
   width: 0;
   border-left: 1px dashed var(--accent);
-  z-index: 6;
+  z-index: 8;
   pointer-events: none;
 }
 .col-tip {
   position: absolute;
-  z-index: 6;
+  z-index: 8;
   pointer-events: none;
   padding: 2px 6px;
   font-size: 12px;
@@ -858,7 +858,7 @@ body.col-resizing * {
   position: absolute;
   height: 0;
   border-top: 1px dashed var(--accent);
-  z-index: 6;
+  z-index: 8;
   pointer-events: none;
 }
 body.row-resizing,
@@ -873,7 +873,121 @@ body.row-resizing * {
 .corner {
   width: 46px;
   height: 22px;
+  z-index: 6;
+}
+/* 図形（Excel と同じく、セル・選択枠・フィルターの ▼ より上、見出しより下に浮かせる） */
+.shape {
+  pointer-events: none;
   z-index: 4;
+}
+/* 描いた部分（塗り・枠線）だけクリックを受ける。塗りの無い図形の内側は下のセルへ通す */
+.shape-svg path {
+  pointer-events: visiblePainted;
+}
+.shape-frame {
+  position: absolute;
+  inset: -1px;
+  border: 1px solid #5b8bd6;
+  pointer-events: none;
+}
+.shape-handle {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  margin: -4px 0 0 -4px;
+  background: #fff;
+  border: 1px solid #5b8bd6;
+  border-radius: 50%;
+  pointer-events: auto;
+}
+.shape-handle.h0-0,
+.shape-handle.h100-100 {
+  cursor: nwse-resize;
+}
+.shape-handle.h100-0,
+.shape-handle.h0-100 {
+  cursor: nesw-resize;
+}
+.shape-handle.h50-0,
+.shape-handle.h50-100 {
+  cursor: ns-resize;
+}
+.shape-handle.h0-50,
+.shape-handle.h100-50 {
+  cursor: ew-resize;
+}
+.shape-svg path {
+  cursor: move;
+}
+.shape.editing .shape-text {
+  visibility: hidden;
+}
+.shape-edit {
+  position: absolute;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  padding: 4px 7px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  line-height: 1.25;
+}
+.shape-edit-text {
+  outline: none;
+  min-height: 1.25em;
+}
+.inserting,
+.inserting * {
+  cursor: crosshair !important;
+}
+.split[hidden] {
+  display: none;
+}
+.shape-menu {
+  position: absolute;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  background: #fff;
+  border: 1px solid #c8c8c8;
+  border-radius: 4px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+  font-size: 12px;
+}
+.shape-menu[hidden] {
+  display: none;
+}
+.shape-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 8px 3px 4px;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+}
+.shape-menu button:hover {
+  background: #e8eef7;
+}
+.shape-svg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  overflow: visible;
+}
+.shape-text {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 4px 7px;
+  overflow: hidden;
+  white-space: pre-wrap;
+  word-break: break-all;
+  line-height: 1.25;
 }
 .my-sel {
   border: 2px solid var(--accent);
@@ -899,7 +1013,7 @@ body.row-resizing * {
 }
 .cell-input {
   position: absolute;
-  z-index: 5;
+  z-index: 7;
   font: inherit;
   padding: 2px 4px;
   border: 2px solid var(--accent);
@@ -1062,7 +1176,7 @@ body.row-resizing * {
 }
 .ref-hl {
   position: absolute;
-  z-index: 6;
+  z-index: 8;
   display: flex;
   align-items: center;
   overflow: hidden;

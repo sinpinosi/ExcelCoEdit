@@ -10,11 +10,13 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:e2e": "playwright test",
-    "trial": "vite build && node scripts/make-trial.mjs"
+    "trial": "vite build && node scripts/make-trial.mjs",
+    "test:excel": "vite build && playwright test -c playwright.excel.config.ts"
   },
   "dependencies": {
     "exceljs": "^4.4.0",
-    "fast-formula-parser": "^1.0.19"
+    "fast-formula-parser": "^1.0.19",
+    "jszip": "^3.10.2"
   },
   "devDependencies": {
     "@playwright/test": "^1.66.0",

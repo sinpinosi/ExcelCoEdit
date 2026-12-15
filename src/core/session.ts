@@ -15,6 +15,7 @@ import type { Dir, FileInfo } from './fs';
 import { toBytes, toText } from './fs';
 import { type Value, Sheet, Workbook, parseInput } from './model';
 import { normRange, resolveMerges } from './cellMerge';
+import { type Shape, cleanShape, shapeForOp } from './drawing';
 import { contentHash } from './merge';
 import { type StylePatch, cleanPatch } from './style';
 import { type Loaded, applyCells, applyCols, applyMerges, applyRows, readXlsx, refreshResults, writeXlsx } from './xlsxio';
@@ -97,6 +98,24 @@ export interface MergeChange {
   sheet: string;
   range: string;
   on: boolean;
+}
+
+/** 図形を足す・変える・消す記録（row・col・range を持たないので、図形を知らない古い版は読み飛ばす） */
+export interface ShapeOp {
+  sheet: string;
+  id: string;
+  /** 図形の中身（元の XML は含めない）。null は消す */
+  shape: Omit<Shape, 'raw' | 'rawSig'> | null;
+  ts: number;
+  user: string;
+  seq: number;
+}
+
+/** 図形の変更の1つ分。shape が null なら消す */
+export interface ShapeChange {
+  sheet: string;
+  id: string;
+  shape: Shape | null;
 }
 
 /** まとめて書くときの1セル分。input が無ければ値はそのまま */
@@ -199,11 +218,37 @@ const rowKey = (p: { sheet: string; row: number }) => `${p.sheet.toLowerCase()}\
 /** 結合の記録のキー（範囲ごと） */
 const mergeKey = (sheet: string, range: string) => `${sheet.toLowerCase()}\u0000m\u0000${range}`;
 
+/** 図形の記録のキー（図形ごと） */
+const shapeKey = (sheet: string, id: string) => `${sheet.toLowerCase()}\u0000s\u0000${id}`;
+const isShapeId = (id: unknown): id is string => typeof id === 'string' && /^[\w-]{1,40}$/.test(id);
+
 /** 後勝ちの順番（時刻 → 参加ID → 連番） */
 function later(a: Pick<Op, 'ts' | 'user' | 'seq'>, b: Pick<Op, 'ts' | 'user' | 'seq'>): boolean {
   if (a.ts !== b.ts) return a.ts > b.ts;
   if (a.user !== b.user) return a.user > b.user;
   return a.seq > b.seq;
+}
+
+/**
+ * 図形の一覧の id の図形を置き換える（無ければ末尾に足す、shape が null なら消す）。
+ * 置き換えるときは元の XML を引き継ぐ（中身が元に戻ったら元の XML のまま書ける）
+ */
+export function putShape(list: Shape[], id: string, shape: Shape | null) {
+  const i = list.findIndex((x) => x.id === id);
+  if (!shape) {
+    if (i >= 0) list.splice(i, 1);
+    return;
+  }
+  const old = list[i];
+  const next: Shape = { ...shape, id };
+  delete next.raw;
+  delete next.rawSig;
+  if (old?.raw !== undefined) {
+    next.raw = old.raw;
+    next.rawSig = old.rawSig;
+  }
+  if (i >= 0) list[i] = next;
+  else list.push(next);
 }
 
 /**
@@ -282,6 +327,30 @@ function validRowOp(o: any, now: number): o is RowOp {
     isInt(o.seq, 0, Number.MAX_SAFE_INTEGER) &&
     (o.height === null || (typeof o.height === 'number' && o.height > 0 && o.height <= MAX_ROW_HEIGHT))
   );
+}
+function validShapeOp(o: any, now: number): o is ShapeOp {
+  if (
+    !(
+      !!o &&
+      typeof o === 'object' &&
+      o.row === undefined &&
+      o.col === undefined &&
+      o.range === undefined &&
+      typeof o.sheet === 'string' &&
+      isShapeId(o.id) &&
+      Number.isFinite(o.ts) &&
+      o.ts > 0 &&
+      o.ts <= now + DAY &&
+      typeof o.user === 'string' &&
+      isInt(o.seq, 0, Number.MAX_SAFE_INTEGER)
+    )
+  )
+    return false;
+  if (o.shape === null) return true;
+  const sh = cleanShape(o.shape, o.id);
+  if (!sh) return false;
+  o.shape = sh;
+  return true;
 }
 function validMergeOp(o: any, now: number): o is MergeOp {
   return (
@@ -432,6 +501,8 @@ export class Session {
   onRows: () => void = () => {};
   /** セルの結合が変わった（画面は結合を取り直す） */
   onMerges: () => void = () => {};
+  /** 図形が変わった（画面は図形を描き直す） */
+  onShapes: () => void = () => {};
 
   /** 'save' 方式（MergeSession）は他の人の位置・鍵を扱わない */
   readonly mode: 'realtime' | 'save' = 'realtime';
@@ -776,6 +847,42 @@ export class Session {
     if (hit) this.onMerges();
   }
 
+  /** 図形の記録を当てる（図形ごとに後勝ち）。当てたら true */
+  private applyShapeOp(op: ShapeOp): boolean {
+    const sh = this.loaded.wb.sheet(op.sheet);
+    if (!sh) return false;
+    const k = shapeKey(sh.name, op.id);
+    const cur = this.stamps.get(k);
+    if (cur && !later(op, cur)) return false;
+    this.stamps.set(k, { ts: op.ts, user: op.user, seq: op.seq });
+    putShape(sh.shapes, op.id, op.shape ? ({ ...op.shape, id: op.id } as Shape) : null);
+    return true;
+  }
+
+  /** 図形を足す・変える・消す（移動・大きさ・文字・色・削除、元に戻す） */
+  async setShapes(items: ShapeChange[]) {
+    const ok = items.flatMap((it) => {
+      if (typeof it.sheet !== 'string' || !isShapeId(it.id)) return [];
+      const shape = it.shape ? cleanShape(it.shape, it.id) : null;
+      if (it.shape && !shape) return [];
+      return [{ sheet: it.sheet, id: it.id, shape }];
+    });
+    if (!ok.length) return;
+    let hit = false;
+    await this.serial(async () => {
+      const now = this.serverNow();
+      let text = '';
+      for (const it of ok) {
+        const cur = this.stamps.get(shapeKey(it.sheet, it.id));
+        const op: ShapeOp = { sheet: it.sheet, id: it.id, shape: it.shape ? shapeForOp(it.shape) : null, ts: Math.max(now, cur ? cur.ts + 1 : 0), user: this.id, seq: ++this.seq };
+        if (this.applyShapeOp(op)) hit = true;
+        text += JSON.stringify(op) + '\n';
+      }
+      await this.appendOps(text);
+    });
+    if (hit) this.onShapes();
+  }
+
   /** 自分の記録ファイルに行を足す */
   private async appendOps(text: string) {
     const name = this.id + '.jsonl';
@@ -866,6 +973,7 @@ export class Session {
     let cols = false;
     let rows = false;
     let merges = false;
+    let shapes = false;
     const nowS = this.serverNow();
     for (const ent of await this.opsDir.list()) {
       if (ent.kind !== 'file' || !ent.name.endsWith('.jsonl')) continue;
@@ -902,6 +1010,11 @@ export class Session {
             if (this.applyRowOp(op)) rows = true;
             continue;
           }
+          if (validShapeOp(op, nowS)) {
+            if (op.user === this.id && op.seq > this.seq) this.seq = op.seq;
+            if (this.applyShapeOp(op)) shapes = true;
+            continue;
+          }
           if (validMergeOp(op, nowS)) {
             if (op.user === this.id && op.seq > this.seq) this.seq = op.seq;
             if (this.applyMergeOp(op)) merges = true;
@@ -922,6 +1035,7 @@ export class Session {
     if (cols) this.onCols();
     if (rows) this.onRows();
     if (merges) this.onMerges();
+    if (shapes) this.onShapes();
   }
 
   /** 書き戻されていない編集があるか */
