@@ -266,3 +266,50 @@ describe('参照・エラー・循環', () => {
     expect(displayText({ error: '#N/A' }, undefined)).toBe('#N/A');
   });
 });
+
+describe('IF のいろいろな書き方', () => {
+  const { val, calc } = book(
+    {
+      A1: '75',
+      A2: '',
+      A3: 'abc',
+      A4: '0',
+      B1: '=IF(A1>=80,"A",IF(A1>=60,"B","C"))',
+      B2: '=IF(AND(A1>50,A1<100),"範囲内","範囲外")',
+      B3: '=IF(OR(A1<0,A3="abc"),1,0)',
+      B4: '=IF(A2="","空","入力あり")',
+      B5: '=IF(A1>100,"大")',
+      B6: '=IFERROR(1/A4,"ゼロ割り")',
+      B7: '=IFS(A1>=80,"A",A1>=60,"B",TRUE,"C")',
+      B8: '=IF(マスタ!A1="有効",マスタ!B1*2,0)',
+      B9: '=IF(A1,"真","偽")',
+      B10: '=IF(A4,"真","偽")',
+      B11: '=SUM(IF(A1>50,A1,0),5)',
+      B12: '=IF(NOT(ISBLANK(A2)),"x","blank")',
+    },
+    { マスタ: { A1: '有効', B1: '21' } },
+  );
+  it('入れ子・AND・OR・空欄の判定', () => {
+    expect(val('B1')).toBe('B');
+    expect(val('B2')).toBe('範囲内');
+    expect(val('B3')).toBe(1);
+    expect(val('B4')).toBe('空');
+  });
+  it('偽の値を省くと FALSE', () => {
+    expect(val('B5')).toBe(false);
+  });
+  it('IFERROR・IFS・別シートの参照・数値を条件にする', () => {
+    expect(val('B6')).toBe('ゼロ割り');
+    expect(val('B7')).toBe('B');
+    expect(val('B8')).toBe(42);
+    expect(val('B9')).toBe('真');
+    expect(val('B10')).toBe('偽');
+    expect(val('B11')).toBe(80);
+    expect(val('B12')).toBe('blank');
+  });
+  it('文字列の比較は大文字・小文字を区別しない（Excel と同じ）', () => {
+    expect(calc('IF("ABC"="abc",1,0)')).toBe(1);
+    expect(calc('IF(TRUE,Z99)')).toBe(0);
+    expect(calc('IF(1/0,1,2)')).toEqual({ error: "#DIV/0!" });
+  });
+});

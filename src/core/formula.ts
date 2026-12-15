@@ -275,6 +275,24 @@ function customFunctions(hooks: EvalHooks): Record<string, (...a: Arg[]) => any>
       return c;
     },
     COUNTBLANK: (range) => flat(range).filter(isBlank).length,
+    // 部品の IF は条件のセル参照を値に直さずに受け取るため、IF(A1,…) が A1 の値に関係なく真になる。そこで自前で持つ
+    IF: (test, ifTrue, ifFalse) => {
+      const t = scalar(test);
+      if (isFErr(t)) return t;
+      let ok: boolean;
+      if (t == null) ok = false;
+      else if (typeof t === 'boolean') ok = t;
+      else if (typeof t === 'number') ok = t !== 0;
+      else {
+        const u = String(t).toUpperCase();
+        if (u !== 'TRUE' && u !== 'FALSE') return FormulaError.VALUE;
+        ok = u === 'TRUE';
+      }
+      const pick = ok ? ifTrue : ifFalse;
+      // 偽の値を省いたら FALSE。空のセルを返すときは 0（Excel と同じ）
+      if (!pick) return ok ? 0 : false;
+      return pick.value ?? 0;
+    },
     HYPERLINK: (link, name) => {
       const url = str(scalar(link));
       hooks.onLink(url);
@@ -550,8 +568,8 @@ export class Engine {
         },
       }),
     });
-    // 部品は SUMIF・AVERAGEIF・CHOOSE を特別扱いし、上書きした関数に違う形の引数を渡すので外す
-    const own = ['SUMIF', 'AVERAGEIF', 'CHOOSE'];
+    // 部品は SUMIF・AVERAGEIF・CHOOSE・IF を特別扱いし、上書きした関数に違う形の引数を渡すので外す
+    const own = ['SUMIF', 'AVERAGEIF', 'CHOOSE', 'IF'];
     this.parser.funsNeedContextAndNoDataRetrieve = this.parser.funsNeedContextAndNoDataRetrieve.filter((n: string) => !own.includes(n));
     this.parser.funsNeedContext = this.parser.funsNeedContext.filter((n: string) => !own.includes(n));
     this.depParser = new (FormulaParser as any).DepParser({});
