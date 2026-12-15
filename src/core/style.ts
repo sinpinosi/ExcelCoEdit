@@ -1,9 +1,10 @@
 /**
- * セルの書式（文字色・塗り・フォント・太字・斜体・下線・取り消し線・寄せ・折り返し）。
+ * セルの書式（文字色・塗り・フォント・太字・斜体・下線・取り消し線・寄せ・折り返し・罫線）。
  * ファイルから読み、ツールバーで変えたものは共同編集の記録（ops）に項目ごとに入れる。
  * ファイルへ書き戻すときは、読んだときと違う項目だけを ExcelJS のブックに書く（変えていない模様などを残すため）。
  */
 import type ExcelJS from 'exceljs';
+import { BORDER_RE, BORDER_STYLES } from './border';
 
 export interface CellStyle {
   /** 文字色（#rrggbb） */
@@ -20,6 +21,11 @@ export interface CellStyle {
   h?: 'left' | 'center' | 'right' | 'justify';
   v?: 'top' | 'middle' | 'bottom';
   wrap?: boolean;
+  /** 罫線（上・下・左・右）。「線の種類 #rrggbb」（例: "thin #000000"） */
+  bt?: string;
+  bb?: string;
+  bl?: string;
+  br?: string;
 }
 
 /** 既定の Office テーマの色（テーマの番号の順：背景1・文字1・背景2・文字2・アクセント1〜6・リンク・表示済みリンク） */
@@ -137,6 +143,15 @@ export function readStyle(cell: ExcelJS.Cell, theme: string[]): CellStyle | unde
     else if (a.vertical === 'middle' || a.vertical === 'distributed' || a.vertical === 'justify') out.v = 'middle';
     if (a.wrapText) out.wrap = true;
   }
+  const b = cell.border;
+  if (b) {
+    for (const [k, side] of [['bt', 'top'], ['bb', 'bottom'], ['bl', 'left'], ['br', 'right']] as const) {
+      const e = b[side];
+      if (!e?.style || !(BORDER_STYLES as readonly string[]).includes(e.style)) continue;
+      // 色が無い・自動の線は黒
+      out[k] = `${e.style} ${resolveColor(e.color as any, theme) ?? '#000000'}`;
+    }
+  }
   return Object.keys(out).length ? out : undefined;
 }
 
@@ -151,7 +166,7 @@ const BASE_PX = 13;
 /** 書式の一部を変える指示。null はその項目を消す（自動・既定に戻す） */
 export type StylePatch = { [K in keyof CellStyle]?: CellStyle[K] | null };
 
-export const STYLE_KEYS = ['color', 'fill', 'font', 'size', 'bold', 'italic', 'underline', 'strike', 'h', 'v', 'wrap'] as const satisfies readonly (keyof CellStyle)[];
+export const STYLE_KEYS = ['color', 'fill', 'font', 'size', 'bold', 'italic', 'underline', 'strike', 'h', 'v', 'wrap', 'bt', 'bb', 'bl', 'br'] as const satisfies readonly (keyof CellStyle)[];
 
 const HEX = /^#[0-9a-f]{6}$/;
 /** 他の人が書いた記録の書式を確かめる（壊れた・細工した値は捨てる）。正しければ整えたものを返す */
@@ -179,7 +194,9 @@ export function cleanPatch(p: unknown): StylePatch | null {
                 ? v === 'left' || v === 'center' || v === 'right' || v === 'justify'
                 : k === 'v'
                   ? v === 'top' || v === 'middle' || v === 'bottom'
-                  : typeof v === 'boolean';
+                  : k === 'bt' || k === 'bb' || k === 'bl' || k === 'br'
+                    ? typeof v === 'string' && BORDER_RE.test(v)
+                    : typeof v === 'boolean';
     if (!ok) return null;
     out[k] = v;
   }

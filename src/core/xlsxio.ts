@@ -13,6 +13,7 @@ import { readDrawings, writeDrawings } from './drawing';
 import { readTables, restoreTables } from './tables';
 import { type Cell, type Value, Sheet, Workbook, addXlfn, isError } from './model';
 import { type CellStyle, type DefaultFont, diffStyle, readStyle, themeColors } from './style';
+import { parseBorder } from './border';
 
 export interface Loaded {
   wb: Workbook;
@@ -146,7 +147,7 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
         if (!cell) return;
         const c = Number(cell.col);
         if (cell.isMerged && cell.master !== cell) return;
-        const st = readStyle(cell, theme);
+        const st = readCellStyle(cell, theme);
         if (st) sh.styles.set(Sheet.key(r, c), st);
         if (cell.type === ExcelJS.ValueType.Null) return;
         const raw = cell.value as any;
@@ -207,9 +208,42 @@ function dropDefaultFont(wb: Workbook) {
     }
 }
 
+/** 結合の左上のセルなら、その結合の範囲 */
+function mergeOf(xc: ExcelJS.Cell): { top: number; left: number; bottom: number; right: number } | undefined {
+  return ((xc.worksheet as any)._merges?.[xc.address] as { model: { top: number; left: number; bottom: number; right: number } } | undefined)?.model;
+}
+
+const SIDE_NAMES = [
+  ['bt', 'top'],
+  ['bb', 'bottom'],
+  ['bl', 'left'],
+  ['br', 'right'],
+] as const;
+
+/**
+ * セルの書式を読む。結合セルは左上のセルが外周の罫線を持つものとして、
+ * 下の線は左下のセル、右の線は右上のセルから読む（Excel は外周のセルそれぞれに線を書く）
+ */
+function readCellStyle(xc: ExcelJS.Cell, theme: string[]): CellStyle | undefined {
+  const st = readStyle(xc, theme) ?? {};
+  const m = mergeOf(xc);
+  if (m) {
+    const ws = xc.worksheet;
+    const from = (r: number, c: number, k: 'bb' | 'br') => {
+      const cell = ws.findCell(r, c);
+      const v = cell ? readStyle(cell, theme)?.[k] : undefined;
+      if (v) st[k] = v;
+      else delete st[k];
+    };
+    if (m.bottom > m.top) from(m.bottom, m.left, 'bb');
+    if (m.right > m.left) from(m.top, m.right, 'br');
+  }
+  return Object.keys(st).length ? st : undefined;
+}
+
 /** 画面の書式（既定のフォントは持たない）と比べられるよう、ファイルのセルの書式を読む */
 function fileStyle(xc: ExcelJS.Cell, theme: string[], def: DefaultFont): CellStyle | undefined {
-  const st = readStyle(xc, theme);
+  const st = readCellStyle(xc, theme);
   if (!st) return undefined;
   if (st.font === def.name) delete st.font;
   if (st.size === def.size) delete st.size;
@@ -275,6 +309,35 @@ function writeStyle(xc: ExcelJS.Cell, want: CellStyle | undefined, theme: string
     else delete style.alignment;
   }
   xc.style = style as ExcelJS.Style;
+  const sides = SIDE_NAMES.filter(([k]) => k in d);
+  if (!sides.length) return;
+  // 罫線。結合セルは外周のセルそれぞれに書く（左上のセルには、そのセルが外周に掛かる辺だけ）
+  const m = mergeOf(xc);
+  const r1 = Number(xc.row);
+  const c1 = Number(xc.col);
+  const { top, left, bottom, right } = m ?? { top: r1, left: c1, bottom: r1, right: c1 };
+  const ws = xc.worksheet;
+  const edge = { top: [top, top, left, right], bottom: [bottom, bottom, left, right], left: [top, bottom, left, left], right: [top, bottom, right, right] } as const;
+  const touched = new Map<string, { cell: ExcelJS.Cell; border: Partial<ExcelJS.Borders> }>();
+  for (const [k, side] of sides) {
+    const b = parseBorder(d[k] ?? undefined);
+    const [ra, rb, ca, cb] = edge[side];
+    for (let r = ra; r <= rb; r++)
+      for (let c = ca; c <= cb; c++) {
+        const cell = ws.getCell(r, c);
+        let e = touched.get(cell.address);
+        if (!e) touched.set(cell.address, (e = { cell, border: { ...(cell.style?.border ?? {}) } }));
+        if (b) e.border[side] = { style: b.style, color: argb(b.color) as ExcelJS.Color };
+        else delete e.border[side];
+      }
+  }
+  // ExcelJS は同じ書式のセルで style を共有しているので、丸ごと差し替える
+  for (const { cell, border } of touched.values()) {
+    const st: Partial<ExcelJS.Style> = { ...cell.style };
+    if (Object.keys(border).length) st.border = border as ExcelJS.Borders;
+    else delete st.border;
+    cell.style = st as ExcelJS.Style;
+  }
 }
 
 /* ---------- 書き戻し ---------- */

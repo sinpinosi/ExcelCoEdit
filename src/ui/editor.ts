@@ -21,6 +21,7 @@ import {
   sortOrder,
 } from '../core/filter';
 import { type Shape, type ShapeAnchor, type ShapeKind, EMU_PER_PX, cleanShape, newShapeId, shapeForOp, shapeSig } from '../core/drawing';
+import { type BorderKind, type Side, BORDER_KINDS, borderCss, borderPatches, splitMergeBorders } from '../core/border';
 import { formatNumber } from '../core/format';
 import { shapePath } from './shapeSvg';
 import { displayText, unsupportedIn } from '../core/formula';
@@ -41,6 +42,29 @@ const MAX_ROW = 1048576;
 const MAX_COL = 16384;
 /** 1つの値を範囲に貼るとき、これより多いセルには貼らない（列全体などを選んだまま貼ったとき） */
 const FILL_LIMIT = 10000;
+
+/** 罫線の種類のアイコン（14×14） */
+function borderIcon(kind: BorderKind): string {
+  const L = 2, R = 14, T = 2, B = 14, M = 8;
+  const seg = (x1: number, y1: number, x2: number, y2: number, w = 1.4) => `<path d="M${x1} ${y1}H${x2}V${y2}" stroke="currentColor" stroke-width="${w}" fill="none"/>`;
+  const h = (y: number, w?: number) => seg(L, y, R, y, w);
+  const v = (x: number, w?: number) => `<path d="M${x} ${T}V${B}" stroke="currentColor" stroke-width="${w ?? 1.4}"/>`;
+  const grid = `<path d="M${L} ${T}H${R}V${B}H${L}zM${M} ${T}V${B}M${L} ${M}H${R}" fill="none" stroke="#aaa" stroke-width="1" stroke-dasharray="1 1"/>`;
+  const box = (w: number) => `<rect x="${L}" y="${T}" width="${R - L}" height="${B - T}" fill="none" stroke="currentColor" stroke-width="${w}"/>`;
+  const body = {
+    bottom: h(B),
+    top: h(T),
+    left: v(L),
+    right: v(R),
+    none: '',
+    all: box(1.4) + v(M) + h(M),
+    outside: box(1.4),
+    thickOutside: box(2.6),
+    doubleBottom: h(B - 2.5, 1) + h(B, 1),
+    thickBottom: h(B - 0.5, 2.6),
+  }[kind];
+  return `<svg viewBox="0 0 16 16" width="14" height="14">${grid}${body}</svg>`;
+}
 /** 元に戻せる操作の数 */
 const UNDO_LIMIT = 100;
 /** セルの中身を書き戻せる形で取ったもの（入力・表示形式・書式） */
@@ -91,12 +115,19 @@ interface ColStep {
 interface RowStep {
   rows: { sheet: string; row: number; before: number | undefined; after: number | undefined }[];
 }
-/** セルの結合・解除1回分。on は結合した範囲、off は解除した範囲、cells は結合で消した値 */
+/** 結合を解除したときに配り直した罫線（merged は結合していたときの辺、split は解除後の辺）。結合した側は書式を変えないので持たない */
+interface MergeDist {
+  pos: CellPos;
+  merged: StylePatch;
+  split: StylePatch;
+}
+/** セルの結合・解除1回分。on は結合した範囲、off は解除した範囲、cells は結合で消した値、dist は解除で配り直した罫線 */
 interface MergeStep {
   merge: string;
   on: string[];
   off: string[];
   cells: Change[];
+  dist?: MergeDist[];
 }
 /** フィルターの変更1回分（自分の画面だけ）。null はフィルター無し */
 interface FilterStep {
@@ -253,6 +284,9 @@ export class Editor {
   private palette!: HTMLElement;
   /** 挿入する図形の一覧 */
   private shapeMenu!: HTMLElement;
+  private borderMenu!: HTMLElement;
+  /** 罫線のボタンの主ボタンで引く種類（最後に一覧から選んだもの） */
+  private lastBorder: BorderKind = 'bottom';
   /** フィルターの値の一覧 */
   private fltMenu!: HTMLElement;
   /** ■をドラッグしている間の、埋める先の範囲（点線で見せる） */
@@ -349,6 +383,7 @@ export class Editor {
     const t = e.target as HTMLElement;
     if (this.fltMenu && !this.fltMenu.hidden && !this.fltMenu.contains(t) && !t.classList?.contains('flt-btn')) this.fltMenu.hidden = true;
     if (this.shapeMenu && !this.shapeMenu.hidden && !this.shapeMenu.contains(t) && !t.closest?.('.shape-insert')) this.shapeMenu.hidden = true;
+    if (this.borderMenu && !this.borderMenu.hidden && !this.borderMenu.contains(t) && !t.closest?.('.border-split .drop')) this.borderMenu.hidden = true;
     if (!this.palette || this.palette.hidden) return;
     if (this.palette.contains(t) || t.closest?.('.split .drop')) return;
     this.palette.hidden = true;
@@ -424,6 +459,7 @@ export class Editor {
           <span class="split" data-kind="fill"><button class="tb main" data-test="fmt-fill" title="塗りつぶしの色"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M3 7l5-5 5 5-5 5z" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M13.5 9.5c0 1 .7 1.6.7 2.3a.7.7 0 0 1-1.4 0c0-.7.7-1.3.7-2.3z" fill="currentColor"/></svg><span class="swatch"></span></button><button class="tb drop" data-test="fmt-fill-menu" title="塗りつぶしの色を選ぶ">▾</button></span>
           <span class="split" data-kind="color"><button class="tb main" data-test="fmt-color" title="フォントの色"><span class="glyph">A</span><span class="swatch"></span></button><button class="tb drop" data-test="fmt-color-menu" title="フォントの色を選ぶ">▾</button></span>
           <span class="split" data-kind="line" hidden><button class="tb main" data-test="fmt-line" title="図形の枠線の色"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="2.5" y="2.5" width="11" height="9" fill="none" stroke="currentColor" stroke-width="1.6"/></svg><span class="swatch"></span></button><button class="tb drop" data-test="fmt-line-menu" title="図形の枠線の色を選ぶ">▾</button></span>
+          <span class="border-split"><button class="tb main" data-test="fmt-border" title="罫線"></button><button class="tb drop" data-test="fmt-border-menu" title="罫線の種類を選ぶ">▾</button></span>
           <span class="sep"></span>
           <button class="tb" data-h="left" data-test="fmt-left" title="左揃え"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M2 6.5h8M2 10h12M2 13.5h8" stroke="currentColor" stroke-width="1.4"/></svg></button>
           <button class="tb" data-h="center" data-test="fmt-center" title="中央揃え"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M4 6.5h8M2 10h12M4 13.5h8" stroke="currentColor" stroke-width="1.4"/></svg></button>
@@ -438,6 +474,7 @@ export class Editor {
         </div>
         <div class="palette" data-test="palette" hidden></div>
         <div class="shape-menu" data-test="shape-menu" hidden></div>
+        <div class="border-menu" data-test="border-menu" hidden></div>
         <div class="flt-menu" data-test="flt-menu" hidden></div>
         <div class="banner" data-test="banner" hidden></div>
         <div class="formula-bar">
@@ -471,6 +508,7 @@ export class Editor {
     this.fmtBar = q('.fmtbar');
     this.palette = q('.palette');
     this.shapeMenu = q('.shape-menu');
+    this.borderMenu = q('.border-menu');
     this.fltMenu = q('.flt-menu');
     this.buildFmtBar();
 
@@ -616,6 +654,36 @@ export class Editor {
     return lo;
   }
 
+  /** セルの辺の罫線（結合セルは左上のセルが外周の線を持つ。結合の中の辺は線なし） */
+  private sideBorder(row: number, col: number, side: Side): string | undefined {
+    if (row < 1 || col < 1) return undefined;
+    const m = this.mergeAt(row, col);
+    if (!m) return this.sheet.style(row, col)?.[side];
+    const edge = side === 'bt' ? row === m.r1 : side === 'bb' ? row === m.r2 : side === 'bl' ? col === m.c1 : col === m.c2;
+    return edge ? this.sheet.style(m.r1, m.c1)?.[side] : undefined;
+  }
+
+  /**
+   * セルの罫線の CSS。下と右は、自分の線が無ければ隣のセルの上・左の線を引く（セルの枠線の位置に描く）。
+   * 上と左は、表の端（1行目・A列）だけ自分で描く（ほかは上・左のセルの下・右として描かれる）
+   */
+  private borderStyle(row: number, col: number, m: Merge | undefined, own: CellStyle | undefined): string {
+    const rb = m ? m.r2 : row;
+    const cr = m ? m.c2 : col;
+    let css = '';
+    const bottom = borderCss(own?.bb ?? this.sideBorder(rb + 1, col, 'bt'));
+    if (bottom) css += `border-bottom:${bottom.css};`;
+    const right = borderCss(own?.br ?? this.sideBorder(row, cr + 1, 'bl'));
+    if (right) css += `border-right:${right.css};`;
+    const shadows: string[] = [];
+    const top = row === 1 ? borderCss(own?.bt) : undefined;
+    if (top) shadows.push(`inset 0 ${top.w}px 0 ${top.color}`);
+    const left = col === 1 ? borderCss(own?.bl) : undefined;
+    if (left) shadows.push(`inset ${left.w}px 0 0 ${left.color}`);
+    if (shadows.length) css += `box-shadow:${shadows.join(',')};`;
+    return css;
+  }
+
   private mergeAt(row: number, col: number): Merge | undefined {
     return this.merges.find((m) => row >= m.r1 && row <= m.r2 && col >= m.c1 && col <= m.c2);
   }
@@ -674,7 +742,8 @@ export class Editor {
         if (ev.link) title = `${ev.link}（Ctrl+クリックで開く）`;
       }
       const lock = lockAt.get(`${row},${col}`);
-      let style = `left:${x}px;top:${y}px;width:${wpx}px;height:${hpx}px;` + styleCss(sh.style(row, col), !!m, this.session.workbook.defaultFont);
+      const own = sh.style(row, col);
+      let style = `left:${x}px;top:${y}px;width:${wpx}px;height:${hpx}px;` + styleCss(own, !!m, this.session.workbook.defaultFont) + this.borderStyle(row, col, m, own);
       const attrs: Record<string, string> = { 'data-addr': toAddr(row, col) };
       if (lock) {
         cls += ' locked';
@@ -1793,8 +1862,9 @@ export class Editor {
         void this.toggleFilter();
         break;
       case 'Escape':
-        if (!this.painter && this.palette.hidden && this.fltMenu.hidden) return;
+        if (!this.painter && this.palette.hidden && this.fltMenu.hidden && this.borderMenu.hidden) return;
         this.palette.hidden = true;
+        this.borderMenu.hidden = true;
         this.fltMenu.hidden = true;
         this.setPainter(null);
         break;
@@ -2132,7 +2202,8 @@ export class Editor {
 
   /**
    * 結合・解除を元に戻す・やり直す。自分の後に他の人が結合を変えていたら戻さない。
-   * 戻すときは「解除 → 消した値を戻す → 解除していた結合を戻す」、やり直すときは「値を消す → 結合」の順
+   * 戻すときは「解除 → 消した値を戻す → 解除していた結合を戻す」、やり直すときは「値を消す → 結合」の順。
+   * 罫線は、解除したときに配った分だけを、結合し直す前に左上へ戻す・解除し直した後に配り直す
    */
   private async undoMerge(step: MergeStep, redo: boolean, from: Step[], to: Step[]) {
     const sh = this.session.workbook.sheet(step.merge);
@@ -2161,24 +2232,68 @@ export class Editor {
     }
     const sheet = sh.name;
     const gen = this.recordGen;
+    let dist = step.dist;
     try {
       if (redo) {
         if (writes.length) await this.session.commitMany(writes);
+        if (step.off.length) dist = this.borderDist(sheet, step.off);
         await this.session.setMerges([...step.off.map((range) => ({ sheet, range, on: false })), ...step.on.map((range) => ({ sheet, range, on: true }))]);
+        if (step.off.length && dist) await this.writeDist(dist, true);
       } else {
+        // 結合では書式を変えていないので、結合を戻すときは解除するだけで元の罫線になる
         if (step.on.length) await this.session.setMerges(step.on.map((range) => ({ sheet, range, on: false })));
         if (writes.length) await this.session.commitMany(writes);
-        if (step.off.length) await this.session.setMerges(step.off.map((range) => ({ sheet, range, on: true })));
+        if (step.off.length) {
+          if (dist) await this.writeDist(dist, false);
+          await this.session.setMerges(step.off.map((range) => ({ sheet, range, on: true })));
+        }
       }
     } catch (e) {
       from.push(step);
       this.toast(`${redo ? 'やり直せ' : '元に戻せ'}ませんでした: ${e instanceof Error ? e.message : String(e)}`, 5000);
       return;
     }
-    if (redo || gen === this.recordGen) to.push({ ...step, cells: done });
+    if (redo || gen === this.recordGen) to.push({ ...step, cells: done, dist });
     if (!this.edit) this.refreshBar();
     this.render();
     if (skipped) this.toast(`他の人が後から変更したセル・編集中のセル（${skipped} 個）の値は${what}ませんでした`, 5000);
+  }
+
+  /** 結合を解除する前に、左上のセルが持つ外周の罫線を外周の各セルへ配る予定を立てる */
+  private borderDist(sheet: string, ranges: string[]): MergeDist[] {
+    const sh = this.session.workbook.sheet(sheet);
+    if (!sh) return [];
+    return ranges.flatMap((text) => {
+      const m = parseRange(text);
+      if (!m) return [];
+      return splitMergeBorders(m, (r, c) => sh.style(r, c)).map((p) => {
+        const cur = sh.style(p.row, p.col);
+        const merged: StylePatch = {};
+        for (const k of Object.keys(p.patch) as Side[]) merged[k] = cur?.[k] ?? null;
+        return { pos: { sheet: sh.name, row: p.row, col: p.col }, merged, split: p.patch };
+      });
+    });
+  }
+
+  /**
+   * 配る予定の罫線を書く（toSplit なら解除後の形、そうでなければ結合していたときの形）。今の値が予定どおりの辺だけ書く。
+   * 結合の変更と履歴を食い違わせないため、書けなくても例外にせず知らせるだけにする
+   */
+  private async writeDist(dist: MergeDist[], toSplit: boolean) {
+    const items: CellInput[] = [];
+    for (const d of dist) {
+      const [from, to] = toSplit ? [d.merged, d.split] : [d.split, d.merged];
+      const cur = this.session.workbook.sheet(d.pos.sheet)?.style(d.pos.row, d.pos.col);
+      const style: StylePatch = {};
+      for (const k of Object.keys(to) as Side[]) if ((cur?.[k] ?? null) === (from[k] ?? null)) style[k] = to[k];
+      if (Object.keys(style).length && !this.session.lockedBy(d.pos)) items.push({ pos: d.pos, style });
+    }
+    if (!items.length) return;
+    try {
+      await this.session.commitMany(items);
+    } catch (e) {
+      this.toast(`結合の罫線を配り直せませんでした: ${e instanceof Error ? e.message : String(e)}`, 5000);
+    }
   }
 
   /** ツールバーの結合ボタン。選んだ範囲が結合に触れていれば解除し、触れていなければ結合する */
@@ -2192,8 +2307,10 @@ export class Editor {
     if (touching.length) {
       const off = touching.map(rangeText);
       await this.track(async () => {
+        const dist = this.borderDist(sheet, off);
         await this.session.setMerges(off.map((range) => ({ sheet, range, on: false })));
-        this.recordStep({ merge: sheet, on: [], off, cells: [] });
+        await this.writeDist(dist, true);
+        this.recordStep({ merge: sheet, on: [], off, cells: [], dist });
       });
       this.refreshTools();
       return;
@@ -3099,8 +3216,55 @@ export class Editor {
         this.toast('表の上をドラッグして図形を描きます（クリックだけなら標準の大きさ。Esc でやめる）', 4000);
         this.wrap.focus();
       });
+    // 罫線：主ボタンは最後に選んだ種類を引き、▾ で一覧を開く
+    const bsp = bar.querySelector<HTMLElement>('.border-split')!;
+    const bmain = bsp.querySelector<HTMLButtonElement>('.main')!;
+    const paintBorderBtn = () => {
+      bmain.innerHTML = borderIcon(this.lastBorder);
+      bmain.title = `罫線：${BORDER_KINDS.find(([k]) => k === this.lastBorder)![1]}`;
+    };
+    paintBorderBtn();
+    bmain.addEventListener('click', () => void this.applyBorder(this.lastBorder));
+    this.borderMenu.innerHTML = BORDER_KINDS.map(([k, name]) => `<button data-kind="${k}" data-test="border-${k}">${borderIcon(k)}<span>${esc(name)}</span></button>`).join('');
+    bsp.querySelector('.drop')!.addEventListener('click', () => {
+      const m = this.borderMenu;
+      if (!m.hidden) {
+        m.hidden = true;
+        return;
+      }
+      const r = bsp.getBoundingClientRect();
+      const host = (m.parentElement ?? this.el).getBoundingClientRect();
+      m.style.left = `${Math.max(4, r.left - host.left)}px`;
+      m.style.top = `${r.bottom - host.top + 2}px`;
+      m.hidden = false;
+    });
+    this.borderMenu.addEventListener('mousedown', (e) => e.preventDefault());
+    for (const b of this.borderMenu.querySelectorAll<HTMLButtonElement>('button[data-kind]'))
+      b.addEventListener('click', () => {
+        this.borderMenu.hidden = true;
+        this.lastBorder = b.dataset.kind as BorderKind;
+        paintBorderBtn();
+        void this.applyBorder(this.lastBorder);
+      });
     document.addEventListener('mousedown', this.onDocDown, true);
     this.paintSwatches();
+  }
+
+  /** 選んでいる範囲に罫線を引く（消す）。図形を選んでいるときは何もしない */
+  private async applyBorder(kind: BorderKind) {
+    if (this.selShape) return;
+    if (this.edit) await this.finishEdit(true);
+    const g = this.usedRange();
+    if ((g.r2 - g.r1 + 1) * (g.c2 - g.c1 + 1) > FILL_LIMIT) {
+      this.toast(`選んでいる範囲が広すぎるため罫線を引きませんでした（${FILL_LIMIT.toLocaleString()} セルまで）`, 5000);
+      return;
+    }
+    const sel = this.range();
+    const open = { bottom: g.r2 < sel.r2, right: g.c2 < sel.c2 };
+    const patches = borderPatches(g, kind, (r, c) => this.sheet.style(r, c), '#000000', { row: MAX_ROW, col: MAX_COL }, (r, c) => this.mergeAt(r, c), open);
+    const skipped = await this.quickSetMany(patches.map((p) => ({ pos: this.pos(p.row, p.col), style: p.patch })));
+    this.render();
+    if (skipped) this.toast(`編集中のセル ${skipped} 個は罫線を変えませんでした`);
   }
 
   /** アクティブセルの書式 */

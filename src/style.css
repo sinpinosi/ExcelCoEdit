@@ -372,8 +372,18 @@ button:disabled {
   background: #cfdcf0;
   border-color: #8eaad6;
 }
-.split {
+.split,
+.border-split {
   display: inline-flex;
+}
+.border-split .main {
+  border-radius: 3px 0 0 3px;
+}
+.border-split .drop {
+  min-width: 16px;
+  padding: 0 2px;
+  font-size: 10px;
+  border-radius: 0 3px 3px 0;
 }
 .split .main {
   flex-direction: column;
@@ -943,7 +953,8 @@ body.row-resizing * {
 .split[hidden] {
   display: none;
 }
-.shape-menu {
+.shape-menu,
+.border-menu {
   position: absolute;
   z-index: 50;
   display: flex;
@@ -955,10 +966,12 @@ body.row-resizing * {
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
   font-size: 12px;
 }
-.shape-menu[hidden] {
+.shape-menu[hidden],
+.border-menu[hidden] {
   display: none;
 }
-.shape-menu button {
+.shape-menu button,
+.border-menu button {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -969,7 +982,8 @@ body.row-resizing * {
   text-align: left;
   white-space: nowrap;
 }
-.shape-menu button:hover {
+.shape-menu button:hover,
+.border-menu button:hover {
   background: #e8eef7;
 }
 .shape-svg {

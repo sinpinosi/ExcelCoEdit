@@ -354,3 +354,52 @@ test('図形をコピー・貼り付け・Ctrl+D・Ctrl+ドラッグで複製し
   await a.keyboard.press('Control+z');
   await expect(sa).toHaveCount(3);
 });
+
+test('罫線のボタンで格子・枠なしを引くと B の画面にも出て、Ctrl+Z で戻る', async () => {
+  await cell(a, 'B2').click();
+  await cell(a, 'C3').click({ modifiers: ['Shift'] });
+  await a.locator('[data-test=fmt-border-menu]').click();
+  await a.locator('[data-test=border-all]').click();
+  const bottomOf = (p: Page, addr: string) => cell(p, addr).evaluate((e) => getComputedStyle(e).borderBottomStyle + ' ' + getComputedStyle(e).borderBottomColor);
+  await expect.poll(() => bottomOf(b, 'C3'), { timeout: 4000 }).toBe('solid rgb(0, 0, 0)');
+  // 上の行（B1）の下の辺にも線が出る
+  await expect.poll(() => bottomOf(b, 'B1'), { timeout: 4000 }).toBe('solid rgb(0, 0, 0)');
+  // 主ボタンは最後に選んだ格子になっている
+  await expect(a.locator('[data-test=fmt-border]')).toHaveAttribute('title', '罫線：格子');
+  await cell(a, 'F6').click();
+  await a.screenshot({ path: `${SHOTS}/罫線_格子.png` });
+  await cell(a, 'B2').click();
+  await cell(a, 'C3').click({ modifiers: ['Shift'] });
+  await a.keyboard.press('Control+z');
+  await expect.poll(() => bottomOf(b, 'C3'), { timeout: 4000 }).not.toBe('solid rgb(0, 0, 0)');
+  await a.locator('[data-test=fmt-border]').click();
+  await expect.poll(() => bottomOf(b, 'C3'), { timeout: 4000 }).toBe('solid rgb(0, 0, 0)');
+  await a.locator('[data-test=fmt-border-menu]').click();
+  await a.locator('[data-test=border-none]').click();
+  await expect.poll(() => bottomOf(b, 'C3'), { timeout: 4000 }).not.toBe('solid rgb(0, 0, 0)');
+});
+
+test('結合セルに外枠を引いて解除しても、外周の線が残り、Ctrl+Z で結合に戻る', async () => {
+  await cell(a, 'H2').click();
+  await cell(a, 'I3').click({ modifiers: ['Shift'] });
+  await a.locator('[data-test=fmt-merge]').click();
+  await a.locator('[data-test=fmt-border-menu]').click();
+  await a.locator('[data-test=border-outside]').click();
+  // 解除する
+  await a.locator('[data-test=fmt-merge]').click();
+  const K = 'solid rgb(0, 0, 0)';
+  const side = (p: Page, addr: string, s: 'Bottom' | 'Right') => cell(p, addr).evaluate((e, s) => {
+      const cs = getComputedStyle(e);
+      return cs[`border${s}Style` as 'borderBottomStyle'] + ' ' + cs[`border${s}Color` as 'borderBottomColor'];
+    }, s);
+  await expect.poll(() => side(b, 'I3', 'Bottom'), { timeout: 4000 }).toBe(K);
+  await expect.poll(() => side(b, 'H3', 'Bottom'), { timeout: 4000 }).toBe(K);
+  await expect.poll(() => side(b, 'I2', 'Right'), { timeout: 4000 }).toBe(K);
+  // 左上のセルの下の辺には線が無い
+  await expect.poll(() => side(b, 'H2', 'Bottom'), { timeout: 4000 }).not.toBe(K);
+  // 元に戻すと結合に戻り、やり直すとまた外周に線が付く
+  await a.keyboard.press('Control+z');
+  await expect(a.locator('[data-test=fmt-merge]')).toHaveClass(/on/);
+  await a.keyboard.press('Control+y');
+  await expect.poll(() => side(b, 'I3', 'Bottom'), { timeout: 4000 }).toBe(K);
+});
