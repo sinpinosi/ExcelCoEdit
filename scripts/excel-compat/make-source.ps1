@@ -58,6 +58,8 @@ try {
   $fc = $s1.Range('D2:D5').FormatConditions.Add(1, 5, '=500'); $fc.Interior.Color = 0x9CC7FF
   $v = $s1.Range('B2:B5').Validation; $v.Add(1, 1, 1, '1', '100')
   $v2 = $s1.Range('G2').Validation; $v2.Add(3, 1, 1, 'はい,いいえ')
+  # 別シート（単価表）の範囲をマスタにしたプルダウン
+  $v3 = $s1.Range('G4').Validation; $v3.Add(3, 1, 1, '=単価表!$A$1:$A$4')
   [void]$s1.Range('A2').AddComment('メモです')
   [void]$wb.Names.Add('合計金額', '=データ!$D$6')
   [void]$s1.Hyperlinks.Add($s1.Range('A12'), 'https://example.com/', '', '', 'リンク')

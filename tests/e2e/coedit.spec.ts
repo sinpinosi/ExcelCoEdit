@@ -403,3 +403,63 @@ test('結合セルに外枠を引いて解除しても、外周の線が残り�
   await a.keyboard.press('Control+y');
   await expect.poll(() => side(b, 'I3', 'Bottom'), { timeout: 4000 }).toBe(K);
 });
+
+test('入力規則：別シートの範囲を一覧にすると B の画面にも ▼ が出て、選んだ値が入り、一覧に無い値は止まり、保存される', async () => {
+  // 「メモ」シートの A1:A2（担当・結合したセル）をマスタにする
+  await cell(a, 'B6').click();
+  await cell(a, 'B8').click({ modifiers: ['Shift'] });
+  await a.locator('[data-test=fmt-valid]').click();
+  const dlg = a.locator('[data-test=dv-dialog]');
+  await expect(dlg).toBeVisible();
+  await dlg.locator('[data-test=dv-sheet]').selectOption('メモ');
+  await dlg.locator('[data-test=dv-range]').fill('A1:A2');
+  await dlg.locator('[data-test=dv-ok]').click();
+  await expect(dlg).toBeHidden();
+  await expect(a.locator('[data-test=fmt-valid]')).toHaveClass(/on/);
+
+  // B の画面：B7 を選ぶと ▼ が出て、Alt+↓ で一覧が開く
+  await cell(b, 'B7').click();
+  await expect(b.locator('.dv-btn')).toBeVisible({ timeout: 4000 });
+  await b.keyboard.press('Alt+ArrowDown');
+  const items = b.locator('[data-test=dv-item]');
+  await expect(items).toHaveText(['担当', '結合したセル']);
+  await b.keyboard.press('ArrowDown');
+  await b.keyboard.press('Enter');
+  await expect(cell(a, 'B7')).toHaveText('結合したセル', { timeout: 4000 });
+
+  // ▼ を押して選ぶ
+  await cell(a, 'B6').click();
+  await a.locator('.dv-btn').click();
+  await a.locator('[data-test=dv-item]', { hasText: '担当' }).click();
+  await expect(cell(b, 'B6')).toHaveText('担当', { timeout: 4000 });
+  await a.screenshot({ path: `${SHOTS}/入力規則_一覧.png` });
+
+  // 一覧に無い値は入らない
+  await cell(a, 'B8').click();
+  await a.keyboard.type('xyz');
+  await a.keyboard.press('Enter');
+  await expect(a.locator('[data-test=toast]').last()).toContainText('一覧にありません');
+  await a.keyboard.press('Escape');
+  await expect(cell(b, 'B8')).toHaveText('');
+
+  // 選んでいない範囲（D7）には ▼ が出ない
+  await cell(a, 'D7').click();
+  await expect(a.locator('.dv-btn')).toHaveCount(0);
+
+  // 保存すると、別シート参照の規則が書かれる
+  await a.locator('[data-test=save]').click();
+  await expect(a.locator('[data-test=toast]').last()).toContainText('保存しました', { timeout: 10000 });
+  const x = checkXlsx(await readXlsxB64(a, folder));
+  expect(x.validations.join('\n')).toContain('B6:B8');
+  expect(x.validations.join('\n')).toMatch(/メモ!\$A\$1:\$A\$2/);
+
+  // 規則を外すのも Ctrl+Z で戻せる
+  await cell(a, 'B6').click();
+  await a.locator('[data-test=fmt-valid]').click();
+  await a.locator('[data-test=dv-clear]').click();
+  await expect(a.locator('.dv-btn')).toHaveCount(0);
+  await cell(b, 'B6').click();
+  await expect(b.locator('.dv-btn')).toHaveCount(0, { timeout: 4000 });
+  await a.keyboard.press('Control+z');
+  await expect(a.locator('.dv-btn')).toBeVisible();
+});

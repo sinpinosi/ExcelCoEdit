@@ -15,7 +15,8 @@ import { formatNumber } from './format';
 import { type Change, type Choice, type Choices, cellKey, changedCells, contentHash, keepMineCell, mergeStyle, planMerge } from './merge';
 import { type Sheet, cellToInput } from './model';
 import { type Shape, cleanShape, shapeSig } from './drawing';
-import { type CellInput, type CellPos, type ColWidth, MAX_COL_WIDTH, MAX_ROW_HEIGHT, type MergeChange, type RowHeight, type SaveResult, Session, type SessionOptions, type ShapeChange, applyInput, putShape, validPos } from './session';
+import { type Validation, cleanRule, isRuleId, putRule, ruleFullSig } from './validation';
+import { type CellInput, type CellPos, type ColWidth, MAX_COL_WIDTH, MAX_ROW_HEIGHT, type MergeChange, type RowHeight, type SaveResult, Session, type SessionOptions, type RuleChange, type ShapeChange, applyInput, putShape, validPos } from './session';
 import { type CellStyle, type StylePatch, patchStyle, sameStyle } from './style';
 import { BrokenXlsxError, readXlsx } from './xlsxio';
 
@@ -48,6 +49,8 @@ const mergeEditKey = (sheet: string, range: string) => `${sheet.toLowerCase()}\u
 const shapeEditKey = (sheet: string, id: string) => `${sheet.toLowerCase()}\u0000s\u0000${id}`;
 const findShape = (sh: Sheet | undefined, id: string) => sh?.shapes.find((x) => x.id === id) ?? null;
 const sigOf = (s: Shape | null) => (s ? shapeSig(s) : '');
+const ruleEditKey = (sheet: string, id: string) => `${sheet.toLowerCase()}\u0000v\u0000${id}`;
+const findRule = (sh: Sheet | undefined, id: string) => sh?.validations.find((x) => x.id === id) ?? null;
 
 const hasMerge = (sh: Sheet, range: string) => sh.merges.some((m) => normRange(m) === range);
 /** シートの結合を1範囲分変える。結合するときは、重なる結合を外す */
@@ -77,6 +80,8 @@ export class MergeSession extends Session {
   private mergeEdits = new Map<string, { sheet: string; range: string; on: boolean; base: boolean }>();
   /** 自分が変えた図形と、最初に変える前の中身（null は無かった） */
   private shapeEdits = new Map<string, { sheet: string; id: string; base: Shape | null }>();
+  /** 自分が変えた入力規則と、最初に変える前の中身（null は無かった） */
+  private ruleEdits = new Map<string, { sheet: string; id: string; base: Validation | null }>();
   private workReady = false;
   /** 実行中の保存（保存の途中や、ぶつかったセルを選んでいる間は次の保存を待たせる） */
   private running: Promise<SaveResult> | null = null;
@@ -238,9 +243,29 @@ export class MergeSession extends Session {
     if (hit) this.onShapes();
   }
 
-  /** まだ書いていない変更（セル・列・行・結合・図形）の数 */
+  /** 入力規則を手元のブックに当てて、変更の一覧を更新する（保存のときに書く） */
+  override async setValidations(items: RuleChange[]) {
+    let hit = false;
+    for (const it of items) {
+      const sh = typeof it.sheet === 'string' ? this.loaded.wb.sheet(it.sheet) : undefined;
+      if (!sh || !isRuleId(it.vid)) continue;
+      const rule = it.rule ? (cleanRule(it.rule, it.vid) ?? null) : null;
+      if (it.rule && !rule) continue;
+      const k = ruleEditKey(sh.name, it.vid);
+      const cur = findRule(sh, it.vid);
+      const base = this.ruleEdits.has(k) ? this.ruleEdits.get(k)!.base : cur && { ...cur };
+      if (ruleFullSig(cur) !== ruleFullSig(rule)) hit = true;
+      putRule(sh.validations, it.vid, rule, sh.name);
+      // 元の中身に戻したら、変更なしとして扱う
+      if (ruleFullSig(findRule(sh, it.vid)) === ruleFullSig(base)) this.ruleEdits.delete(k);
+      else this.ruleEdits.set(k, { sheet: sh.name, id: it.vid, base });
+    }
+    if (hit) this.onRules();
+  }
+
+  /** まだ書いていない変更（セル・列・行・結合・図形・入力規則）の数 */
   private get unsavedTotal() {
-    return this.edits.size + this.colEdits.size + this.rowEdits.size + this.mergeEdits.size + this.shapeEdits.size;
+    return this.edits.size + this.colEdits.size + this.rowEdits.size + this.mergeEdits.size + this.shapeEdits.size + this.ruleEdits.size;
   }
 
   override async hasUnsaved(): Promise<boolean> {
@@ -391,6 +416,17 @@ export class MergeSession extends Session {
       putShape(ns.shapes, e.id, mine);
       this.shapeEdits.set(shapeEditKey(ns.name, e.id), { sheet: ns.name, id: e.id, base: theirs && { ...theirs } });
     }
+    // 入力規則も、自分の中身を新しい .xlsx に当て直す（同じ規則を相手も変えていたら、後から保存する自分の中身にする）
+    for (const [k, e] of [...this.ruleEdits]) {
+      const ns = next.wb.sheet(e.sheet);
+      this.ruleEdits.delete(k);
+      if (!ns) continue;
+      const mine = findRule(old.sheet(e.sheet), e.id);
+      const theirs = findRule(ns, e.id);
+      if (ruleFullSig(mine) === ruleFullSig(theirs)) continue;
+      putRule(ns.validations, e.id, mine, ns.name);
+      this.ruleEdits.set(ruleEditKey(ns.name, e.id), { sheet: ns.name, id: e.id, base: theirs && { ...theirs } });
+    }
     this.loaded = next;
     this.engine = new Engine(next.wb);
     this.fileHash = contentHash(file.bytes);
@@ -489,6 +525,10 @@ export class MergeSession extends Session {
             const cur = findShape(this.loaded.wb.sheet(e.sheet), e.id);
             return { k, sheet: e.sheet, id: e.id, shape: cur && { ...cur } };
           });
+          const snapRules = [...this.ruleEdits].map(([k, e]) => {
+            const cur = findRule(this.loaded.wb.sheet(e.sheet), e.id);
+            return { k, sheet: e.sheet, id: e.id, rule: cur && { ...cur } };
+          });
           const written = new Map(this.loaded.written);
           try {
             await this.writeBook(
@@ -528,6 +568,11 @@ export class MergeSession extends Session {
             const cur = findShape(this.loaded.wb.sheet(x.sheet), x.id);
             if (sigOf(cur) === sigOf(x.shape) && !cur === !x.shape) this.shapeEdits.delete(x.k);
             else this.shapeEdits.set(x.k, { sheet: x.sheet, id: x.id, base: x.shape });
+          }
+          for (const x of snapRules) {
+            const cur = findRule(this.loaded.wb.sheet(x.sheet), x.id);
+            if (ruleFullSig(cur) === ruleFullSig(x.rule)) this.ruleEdits.delete(x.k);
+            else this.ruleEdits.set(x.k, { sheet: x.sheet, id: x.id, base: x.rule });
           }
           this.needsMerge = false;
           return { ok: true, backup, pulled, lost };

@@ -4,6 +4,7 @@
  */
 import type { KeptDrawing, Shape } from './drawing';
 import { dateToSerial } from './format';
+import type { Validation } from './validation';
 import { type CellStyle, type DefaultFont, type StylePatch, BASE_FONT, patchStyle } from './style';
 
 export interface ErrorValue {
@@ -38,6 +39,8 @@ export class Sheet {
   shapes: Shape[] = [];
   /** 編集できない図形（元の XML のまま、保存のときに書き戻す） */
   keptDrawing?: KeptDrawing;
+  /** 入力規則（プルダウンなど） */
+  validations: Validation[] = [];
   maxRow = 0;
   maxCol = 0;
   hidden = false;

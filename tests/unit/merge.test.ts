@@ -809,3 +809,44 @@ describe('セルの結合（save 方式）', () => {
     expect(await b.hasUnsaved()).toBe(false);
   });
 });
+
+describe('入力規則（save 方式）', () => {
+  const R1 = '{11111111-1111-4111-8111-111111111111}';
+  const R2 = '{22222222-2222-4222-8222-222222222222}';
+  const fileRules = async (root: MemDir) => {
+    const f = await root.read('売上.xlsx');
+    return (await readXlsx('売上.xlsx', f!.bytes)).wb.sheet('S')!.validations.map((v) => [v.id, v.sqref, v.formula]);
+  };
+
+  it('規則だけでも未保存になり、保存すると書く。元に戻したら未保存でなくなる', async () => {
+    const { root, sessions: [a] } = await setupSave(1);
+    await a.setValidations([{ sheet: 'S', vid: R1, rule: { id: R1, sqref: 'A5', type: 'list', formula: '"a"' } }]);
+    expect(a.unsavedCount).toBe(1);
+    await a.setValidations([{ sheet: 'S', vid: R1, rule: null }]);
+    expect(await a.hasUnsaved()).toBe(false);
+    await a.setValidations([{ sheet: 'S', vid: R1, rule: { id: R1, sqref: 'A5', type: 'list', formula: '"a"' } }]);
+    expect(await a.save()).toMatchObject({ ok: true });
+    expect(await fileRules(root)).toEqual([[R1, 'A5', '"a"']]);
+    expect(await a.hasUnsaved()).toBe(false);
+  });
+
+  it('別の規則は両方残り、同じ規則は後から保存した人の中身になる', async () => {
+    const { root, sessions: [a, b], later } = await setupSave();
+    await a.setValidations([{ sheet: 'S', vid: R1, rule: { id: R1, sqref: 'A5', type: 'list', formula: '"a"' } }]);
+    expect(await a.save()).toMatchObject({ ok: true });
+    later();
+    b.resolveConflicts = async () => {
+      throw new Error('聞かないはず');
+    };
+    await b.setValidations([{ sheet: 'S', vid: R2, rule: { id: R2, sqref: 'B5', type: 'list', formula: '"b"' } }]);
+    await b.commit(P(2, 1), '20');
+    expect(await b.save()).toMatchObject({ ok: true });
+    expect(await fileRules(root)).toEqual([[R1, 'A5', '"a"'], [R2, 'B5', '"b"']]);
+    expect(await fileVal(root, 'A2')).toBe(20);
+    later();
+    await a.setValidations([{ sheet: 'S', vid: R2, rule: { id: R2, sqref: 'B6', type: 'list', formula: '"c"' } }]);
+    expect(await a.save()).toMatchObject({ ok: true });
+    expect(await fileRules(root)).toEqual([[R1, 'A5', '"a"'], [R2, 'B6', '"c"']]);
+    expect(await a.hasUnsaved()).toBe(false);
+  });
+});

@@ -10,6 +10,7 @@ import { jsDateToSerial } from './format';
 import { normRange } from './cellMerge';
 import { fixWorkbookNames } from './definedNames';
 import { readDrawings, writeDrawings } from './drawing';
+import { readBookValidations, writeValidations } from './validation';
 import { readTables, restoreTables } from './tables';
 import { type Cell, type Value, Sheet, Workbook, addXlfn, isError } from './model';
 import { type CellStyle, type DefaultFont, diffStyle, readStyle, themeColors } from './style';
@@ -139,6 +140,8 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
     const sh = new Sheet(ws.name);
     sh.hidden = ws.state !== 'visible';
     sh.merges = [...((ws.model as any).merges ?? [])];
+    // 入力規則は validation.ts で .xlsx から直接読み書きする（ExcelJS は別シート参照のリストを落とすため、ExcelJS には書かせない）
+    (ws as any).dataValidations.model = {};
     // 書式だけの空のセルも読むため、ExcelJS の行・セルの配列を直接たどる（eachCell の includeEmpty は空のセルを作ってしまう）
     ((ws as any)._rows as (ExcelJS.Row | undefined)[]).forEach((row) => {
       if (!row) return;
@@ -179,6 +182,8 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
     sh.shapes = d.shapes;
     if (d.kept) sh.keptDrawing = d.kept;
   }
+  const rules = await readBookValidations(bytes);
+  for (const sh of wb.sheets) sh.validations = rules.get(sh.name) ?? [];
   const tables = zipEntryNames(bytes).some((n) => /^xl\/tables\//i.test(n)) ? await readTables(bytes) : undefined;
   return { wb, book, readOnlyReasons: [...check.readOnlyReasons, ...drawings.readOnly], written: new Map(), tables };
 }
@@ -487,5 +492,6 @@ export async function writeXlsx(loaded: Loaded): Promise<Uint8Array> {
   };
   const withTables = await restoreTables(await fixWorkbookNames(new Uint8Array(buf as ArrayBuffer)), loaded.tables, headerText);
   const drawings = new Map(loaded.wb.sheets.map((sh) => [sh.name, { shapes: sh.shapes, kept: sh.keptDrawing }]));
-  return writeDrawings(withTables, drawings);
+  const withDrawings = await writeDrawings(withTables, drawings);
+  return writeValidations(withDrawings, new Map(loaded.wb.sheets.map((sh) => [sh.name, sh.validations])));
 }

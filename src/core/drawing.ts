@@ -365,7 +365,7 @@ async function readRels(zip: JSZip, part: string): Promise<{ id: string; type: s
 }
 
 /** シート名 → シートの XML のパス */
-async function sheetPaths(zip: JSZip): Promise<Map<string, string>> {
+export async function sheetPaths(zip: JSZip): Promise<Map<string, string>> {
   const wbXml = await zip.file('xl/workbook.xml')?.async('string');
   const out = new Map<string, string>();
   if (!wbXml) return out;

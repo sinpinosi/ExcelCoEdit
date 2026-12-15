@@ -38,6 +38,7 @@ const EDITED = [
   'sheets[データ].rowHeights', // 3 行目の高さ
   'sheets[データ].merges', // A11:B11 を結合
   'sheets[データ].shapes[四角1]', // 動かした
+  'sheets[データ].validations', // G5 にプルダウンを足した（下で中身を確かめる）
 ];
 /** 編集していないのに変わるが、許すもの（理由も書く） */
 const MOVED_BY_SIZE = 'B 列の幅・3 行目の高さを変えたため。セル基準の位置（anchor）は元のままで、Excel で同じ操作をしても同じく動く';
@@ -89,6 +90,8 @@ test('Excel で作ったファイルをツールで編集・保存しても Exce
     await s.setColWidths([{ sheet, col: 2, width: 12 }]);
     await s.setRowHeights([{ sheet, row: 3, height: 30 }]);
     await s.setMerges([{ sheet, range: 'A11:B11', on: true }]);
+    // 別シート（単価表）をマスタにしたプルダウンを、ツールで作る
+    await s.setValidations([{ sheet, vid: '{12345678-1234-1234-1234-123456789ABC}', rule: { id: '{12345678-1234-1234-1234-123456789ABC}', sqref: 'G5', type: 'list', formula: '単価表!$A$1:$A$4', strict: true } }]);
     const shapes = s.workbook.sheet(sheet).shapes as any[];
     const rect = shapes.find((x) => x.kind === 'rect');
     if (!rect) return { error: '四角が読めていない: ' + JSON.stringify(shapes.map((x) => x.kind)) };
@@ -137,4 +140,10 @@ test('Excel で作ったファイルをツールで編集・保存しても Exce
   expect(after.open, after.error).toBe(true);
   const unexpected = diffs.filter((d) => kind(d.path) === '★想定外').map((d) => d.path);
   expect(unexpected, `想定外の違い（${DIR}/report.md）`).toEqual([]);
+  // 入力規則：元の規則はそのまま残り、足した G5 は別シートを参照するリストとして Excel に読める
+  const vBefore: string[] = before.sheets.find((s: any) => s.name === 'データ').validations;
+  const vAfter: string[] = after.sheets.find((s: any) => s.name === 'データ').validations;
+  expect(vBefore.some((v) => v.startsWith('G4:3:=単価表!'))).toBe(true);
+  expect(vAfter).toEqual(expect.arrayContaining(vBefore));
+  expect(vAfter).toContain('G5:3:=単価表!$A$1:$A$4');
 });

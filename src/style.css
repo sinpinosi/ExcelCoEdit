@@ -1203,3 +1203,86 @@ body.row-resizing * {
 .ref-hl[hidden] {
   display: none;
 }
+
+/* 入力規則（プルダウン） */
+.dv-btn {
+  position: absolute;
+  z-index: 3;
+  width: 16px;
+  height: 16px;
+  line-height: 14px;
+  font-size: 9px;
+  text-align: center;
+  color: #555;
+  background: #f4f4f4;
+  border: 1px solid #b8b8b8;
+  border-radius: 2px;
+  cursor: pointer;
+  user-select: none;
+}
+.dv-btn:hover {
+  background: #e8eef7;
+}
+.dv-menu {
+  position: absolute;
+  z-index: 50;
+  max-width: 360px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 2px 0;
+  background: #fff;
+  border: 1px solid #c8c8c8;
+  border-radius: 3px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+  font-size: 13px;
+  outline: none;
+}
+.dv-menu[hidden] {
+  display: none;
+}
+.dv-item {
+  padding: 3px 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.dv-item:hover {
+  background: #eef3fb;
+}
+.dv-item.on {
+  background: #1a5fb4;
+  color: #fff;
+}
+.dv-dialog {
+  width: min(520px, 100%);
+}
+.dv-dialog .dv-opt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.dv-dialog .dv-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-left: 22px;
+}
+.dv-dialog .dv-sub.off {
+  opacity: 0.5;
+}
+.dv-dialog .dv-sub > input[type='text'] {
+  flex: 1;
+  min-width: 0;
+}
+.dv-dialog .dv-sub .hint {
+  flex-basis: 100%;
+}
+.dv-dialog .hint.err {
+  color: #c01c28;
+}
+.dv-dialog .hint.warn {
+  color: #9a6700;
+}

@@ -16,6 +16,7 @@ import { toBytes, toText } from './fs';
 import { type Value, Sheet, Workbook, parseInput } from './model';
 import { normRange, resolveMerges } from './cellMerge';
 import { type Shape, cleanShape, shapeForOp } from './drawing';
+import { type RuleData, type Validation, cleanRule, isRuleId, putRule, ruleForOp } from './validation';
 import { contentHash } from './merge';
 import { type StylePatch, cleanPatch } from './style';
 import { type Loaded, applyCells, applyCols, applyMerges, applyRows, readXlsx, refreshResults, writeXlsx } from './xlsxio';
@@ -109,6 +110,24 @@ export interface ShapeOp {
   ts: number;
   user: string;
   seq: number;
+}
+
+/** 入力規則を足す・変える・消す記録（id・row・col・range を持たないので、規則を知らない古い版は読み飛ばす） */
+export interface ValidationOp {
+  sheet: string;
+  vid: string;
+  /** 規則の中身（元の XML は含めない）。null は消す */
+  rule: RuleData | null;
+  ts: number;
+  user: string;
+  seq: number;
+}
+
+/** 入力規則の変更の1つ分。rule が null なら消す */
+export interface RuleChange {
+  sheet: string;
+  vid: string;
+  rule: Validation | null;
 }
 
 /** 図形の変更の1つ分。shape が null なら消す */
@@ -220,6 +239,7 @@ const mergeKey = (sheet: string, range: string) => `${sheet.toLowerCase()}\u0000
 
 /** 図形の記録のキー（図形ごと） */
 const shapeKey = (sheet: string, id: string) => `${sheet.toLowerCase()}\u0000s\u0000${id}`;
+const ruleKey = (sheet: string, id: string) => `${sheet.toLowerCase()}\u0000v\u0000${id}`;
 const isShapeId = (id: unknown): id is string => typeof id === 'string' && /^[\w-]{1,40}$/.test(id);
 
 /** 後勝ちの順番（時刻 → 参加ID → 連番） */
@@ -350,6 +370,31 @@ function validShapeOp(o: any, now: number): o is ShapeOp {
   const sh = cleanShape(o.shape, o.id);
   if (!sh) return false;
   o.shape = sh;
+  return true;
+}
+function validRuleOp(o: any, now: number): o is ValidationOp {
+  if (
+    !(
+      !!o &&
+      typeof o === 'object' &&
+      o.id === undefined &&
+      o.row === undefined &&
+      o.col === undefined &&
+      o.range === undefined &&
+      typeof o.sheet === 'string' &&
+      isRuleId(o.vid) &&
+      Number.isFinite(o.ts) &&
+      o.ts > 0 &&
+      o.ts <= now + DAY &&
+      typeof o.user === 'string' &&
+      isInt(o.seq, 0, Number.MAX_SAFE_INTEGER)
+    )
+  )
+    return false;
+  if (o.rule === null) return true;
+  const r = cleanRule(o.rule, o.vid);
+  if (!r) return false;
+  o.rule = ruleForOp(r);
   return true;
 }
 function validMergeOp(o: any, now: number): o is MergeOp {
@@ -503,6 +548,8 @@ export class Session {
   onMerges: () => void = () => {};
   /** 図形が変わった（画面は図形を描き直す） */
   onShapes: () => void = () => {};
+  /** 入力規則が変わった（画面は ▼ を描き直す） */
+  onRules: () => void = () => {};
 
   /** 'save' 方式（MergeSession）は他の人の位置・鍵を扱わない */
   readonly mode: 'realtime' | 'save' = 'realtime';
@@ -883,6 +930,42 @@ export class Session {
     if (hit) this.onShapes();
   }
 
+  /** 入力規則の記録を当てる（規則ごとに後勝ち）。当てたら true */
+  private applyRuleOp(op: ValidationOp): boolean {
+    const sh = this.loaded.wb.sheet(op.sheet);
+    if (!sh) return false;
+    const k = ruleKey(sh.name, op.vid);
+    const cur = this.stamps.get(k);
+    if (cur && !later(op, cur)) return false;
+    this.stamps.set(k, { ts: op.ts, user: op.user, seq: op.seq });
+    putRule(sh.validations, op.vid, op.rule ? { ...op.rule, id: op.vid } : null, sh.name);
+    return true;
+  }
+
+  /** 入力規則を足す・変える・消す（作成ダイアログ・解除・元に戻す） */
+  async setValidations(items: RuleChange[]) {
+    const ok = items.flatMap((it) => {
+      if (typeof it.sheet !== 'string' || !isRuleId(it.vid)) return [];
+      const rule = it.rule ? cleanRule(it.rule, it.vid) : null;
+      if (it.rule && !rule) return [];
+      return [{ sheet: it.sheet, vid: it.vid, rule }];
+    });
+    if (!ok.length) return;
+    let hit = false;
+    await this.serial(async () => {
+      const now = this.serverNow();
+      let text = '';
+      for (const it of ok) {
+        const cur = this.stamps.get(ruleKey(it.sheet, it.vid));
+        const op: ValidationOp = { sheet: it.sheet, vid: it.vid, rule: it.rule ? ruleForOp(it.rule) : null, ts: Math.max(now, cur ? cur.ts + 1 : 0), user: this.id, seq: ++this.seq };
+        if (this.applyRuleOp(op)) hit = true;
+        text += JSON.stringify(op) + '\n';
+      }
+      await this.appendOps(text);
+    });
+    if (hit) this.onRules();
+  }
+
   /** 自分の記録ファイルに行を足す */
   private async appendOps(text: string) {
     const name = this.id + '.jsonl';
@@ -974,6 +1057,7 @@ export class Session {
     let rows = false;
     let merges = false;
     let shapes = false;
+    let rules = false;
     const nowS = this.serverNow();
     for (const ent of await this.opsDir.list()) {
       if (ent.kind !== 'file' || !ent.name.endsWith('.jsonl')) continue;
@@ -1020,6 +1104,11 @@ export class Session {
             if (this.applyMergeOp(op)) merges = true;
             continue;
           }
+          if (validRuleOp(op, nowS)) {
+            if (op.user === this.id && op.seq > this.seq) this.seq = op.seq;
+            if (this.applyRuleOp(op)) rules = true;
+            continue;
+          }
           if (!validOp(op, nowS)) continue;
           if (op.user === this.id && op.seq > this.seq) this.seq = op.seq;
           this.applyOp(op, changed);
@@ -1036,6 +1125,7 @@ export class Session {
     if (rows) this.onRows();
     if (merges) this.onMerges();
     if (shapes) this.onShapes();
+    if (rules) this.onRules();
   }
 
   /** 書き戻されていない編集があるか */

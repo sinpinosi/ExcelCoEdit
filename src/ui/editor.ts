@@ -33,6 +33,8 @@ import { type FormulaRef, type PointedRef, REF_COLORS, findRefs, pointSpan, refC
 import { parseTsv, toTsv } from '../core/tsv';
 import { type CellStyle, type StylePatch, STYLE_KEYS, diffStyle, patchStyle, resolveColor, sameStyle, styleCss } from '../core/style';
 import { chooseConflicts } from './mergeDialog';
+import { editRule } from './validationDialog';
+import { type Validation, listItems, ruleAt, ruleFullSig, ruleIn, rulesForRange } from '../core/validation';
 
 const ROW_H = 22;
 const HEAD_H = 22;
@@ -140,8 +142,14 @@ interface ShapeStep {
   shapeSheet: string;
   shapes: { id: string; before: Shape | null; after: Shape | null }[];
 }
+/** 入力規則の変更1回分。null は規則が無い */
+interface RuleStep {
+  ruleSheet: string;
+  rules: { id: string; before: Validation | null; after: Validation | null }[];
+}
 /** 元に戻す・やり直すの1回分 */
-type Step = Change[] | ColStep | RowStep | MergeStep | FilterStep | ShapeStep;
+type Step = Change[] | ColStep | RowStep | MergeStep | FilterStep | ShapeStep | RuleStep;
+const cloneRule = (v: Validation | null | undefined): Validation | null => (v ? { ...v } : null);
 /** 図形の中身を比べるための文字列（無い図形は空） */
 const shapeKeyOf = (s: Shape | null | undefined) => (s ? shapeSig(s) : '');
 /** 図形の写し（記録が後の変更で書き換わらないように） */
@@ -289,6 +297,8 @@ export class Editor {
   private lastBorder: BorderKind = 'bottom';
   /** フィルターの値の一覧 */
   private fltMenu!: HTMLElement;
+  /** 入力規則のプルダウンの一覧 */
+  private dvMenu!: HTMLElement;
   /** ■をドラッグしている間の、埋める先の範囲（点線で見せる） */
   private fillPreview: Merge | null = null;
   /** 確定したが、まだ書いていない入力（realtime で他の人と重なっていないかの確認を待つ間、先に表に出す） */
@@ -354,6 +364,14 @@ export class Editor {
       else this.render();
       this.refreshStatus();
     };
+    session.onRules = () => {
+      if (session instanceof MergeSession) this.unsaved = session.unsavedCount > 0;
+      else this.unsaved = true;
+      this.dvMenu.hidden = true;
+      this.render();
+      this.refreshTools();
+      this.refreshStatus();
+    };
     if (session instanceof MergeSession) {
       session.resolveConflicts = (c) => chooseConflicts(c);
       session.confirmBroken = async (detail) =>
@@ -382,6 +400,7 @@ export class Editor {
   private onDocDown = (e: MouseEvent) => {
     const t = e.target as HTMLElement;
     if (this.fltMenu && !this.fltMenu.hidden && !this.fltMenu.contains(t) && !t.classList?.contains('flt-btn')) this.fltMenu.hidden = true;
+    if (this.dvMenu && !this.dvMenu.hidden && !this.dvMenu.contains(t) && !t.classList?.contains('dv-btn')) this.dvMenu.hidden = true;
     if (this.shapeMenu && !this.shapeMenu.hidden && !this.shapeMenu.contains(t) && !t.closest?.('.shape-insert')) this.shapeMenu.hidden = true;
     if (this.borderMenu && !this.borderMenu.hidden && !this.borderMenu.contains(t) && !t.closest?.('.border-split .drop')) this.borderMenu.hidden = true;
     if (!this.palette || this.palette.hidden) return;
@@ -468,6 +487,7 @@ export class Editor {
           <span class="sep"></span>
           <button class="tb merge" data-test="fmt-merge" title="セルの結合：選んだ範囲を1つのセルにする（結合したセルを選んで押すと解除）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="1.5" y="2.5" width="13" height="11" rx="1" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M3.5 8h9M3.5 8l2-2M3.5 8l2 2M12.5 8l-2-2M12.5 8l-2 2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></button>
           <button class="tb filter" data-test="fmt-filter" title="フィルター (Ctrl+Shift+L)：見出しの ▼ で、表示する行を絞り込む（自分の画面だけ。ファイルと他の人の画面は変わらない）"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12l-4.5 5.5V13l-3 1.5v-6z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg></button>
+          <button class="tb dv" data-test="fmt-valid" title="入力規則（プルダウン）：選んだ範囲のセルに、一覧から選んで入力できる ▼ を付ける（別シートのマスタの範囲か、直接入力した項目）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="1.5" y="3" width="13" height="10" rx="1" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10 3v10" stroke="currentColor" stroke-width="1.2"/><path d="M11 7l1.3 1.6L13.6 7" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></button>
           <button class="tb painter" data-test="fmt-painter" title="書式のコピー/貼り付け：押してから、書式を貼るセルを選ぶ（ダブルクリックすると続けて貼れる。Esc でやめる）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="2" y="1.5" width="10" height="4" rx="1" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M12 3.5h2v4H7.5v2" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="6.2" y="9.5" width="2.6" height="5" rx=".8" fill="currentColor"/></svg></button>
           <span class="sep"></span>
           <button class="tb shape-insert" data-test="fmt-shape" title="図形の挿入：一覧から選んで、表の上をドラッグして描く（クリックだけなら標準の大きさ。Esc でやめる）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="1.5" y="1.5" width="8" height="7" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="10.5" cy="10.5" r="4" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>図形 ▾</button>
@@ -476,6 +496,7 @@ export class Editor {
         <div class="shape-menu" data-test="shape-menu" hidden></div>
         <div class="border-menu" data-test="border-menu" hidden></div>
         <div class="flt-menu" data-test="flt-menu" hidden></div>
+        <div class="dv-menu" data-test="dv-menu" tabindex="-1" hidden></div>
         <div class="banner" data-test="banner" hidden></div>
         <div class="formula-bar">
           <span class="addr" data-test="addr"></span>
@@ -510,6 +531,7 @@ export class Editor {
     this.shapeMenu = q('.shape-menu');
     this.borderMenu = q('.border-menu');
     this.fltMenu = q('.flt-menu');
+    this.dvMenu = q('.dv-menu');
     this.buildFmtBar();
 
     this.wrap.addEventListener('scroll', () => this.render());
@@ -572,6 +594,7 @@ export class Editor {
     this.selShape = null;
     this.setInserting(null);
     if (this.fltMenu) this.fltMenu.hidden = true;
+    if (this.dvMenu) this.dvMenu.hidden = true;
     this.sheet = sh;
     this.merges = readMerges(sh);
     this.nRows = Math.max(sh.maxRow + 100, 200);
@@ -904,6 +927,16 @@ export class Editor {
       const wpx = (m ? this.colX[m.c2] : this.colX[col]) - this.colX[col - 1];
       const hpx = this.yOf((m ? m.r2 : row) + 1) - this.yOf(row);
       parts.push({ key: 'me', cls: 'my-sel', style: `left:${x}px;top:${y}px;width:${wpx}px;height:${hpx}px` });
+      // 入力規則のリストのセルなら、右に ▼ を出す（Excel と同じく、選んでいるセルだけ）
+      if (!this.edit && !this.selShape && this.listRule()) {
+        parts.push({
+          key: 'dv',
+          cls: 'dv-btn',
+          style: `left:${x + wpx + 1}px;top:${y + Math.max(0, hpx - 17)}px`,
+          attrs: { title: '一覧から選ぶ (Alt+↓)' },
+          text: '▼',
+        });
+      }
       if (this.edit && !this.input.hidden) {
         Object.assign(this.input.style, { left: x + 'px', top: y + 'px', width: Math.max(wpx, 120) + 'px', height: hpx + 'px' });
       }
@@ -1612,6 +1645,11 @@ export class Editor {
       this.openFilterMenu(Number(fb.dataset.col), fb);
       return;
     }
+    if (fb.classList?.contains('dv-btn')) {
+      e.preventDefault();
+      this.openListMenu();
+      return;
+    }
     // 挿入する図形を選んでいたら、押した所から図形を描く（見出しの上でも、表の左上の角から描く）
     if (this.inserting) {
       e.preventDefault();
@@ -1792,6 +1830,11 @@ export class Editor {
         arrow(-1, 0);
         break;
       case 'ArrowDown':
+        // Alt+↓：入力規則のリストを開く
+        if (e.altKey && !ctrl) {
+          this.openListMenu();
+          break;
+        }
         arrow(1, 0);
         break;
       case 'ArrowLeft':
@@ -1862,7 +1905,8 @@ export class Editor {
         void this.toggleFilter();
         break;
       case 'Escape':
-        if (!this.painter && this.palette.hidden && this.fltMenu.hidden && this.borderMenu.hidden) return;
+        if (!this.painter && this.palette.hidden && this.fltMenu.hidden && this.borderMenu.hidden && this.dvMenu.hidden) return;
+        this.dvMenu.hidden = true;
         this.palette.hidden = true;
         this.borderMenu.hidden = true;
         this.fltMenu.hidden = true;
@@ -1964,6 +2008,15 @@ export class Editor {
     const ed = this.edit;
     if (!ed) return;
     const value = (ed.via === 'bar' ? this.bar : this.input).value;
+    // 一覧に無い値を止める規則なら、書かずに入力に戻す（Enter・Tab のとき。ほかの操作で確定したときは入力を取り消す）
+    // 今の値のまま確定するときは判定しない（規則を付ける前の値が入っているセルでも、Enter で抜けられるように）
+    const unchanged = () => value === cellToInput(this.session.workbook.sheet(ed.pos.sheet)?.get(ed.pos.row, ed.pos.col), (v, f) => formatNumber(v, f));
+    if (commit && !this.listAllows(ed.pos, value) && !unchanged()) {
+      this.toast('入力した値は、このセルの一覧にありません（入力規則）。▼ か Alt+↓ で一覧から選べます', 5000);
+      if (dRow || dCol) return;
+      this.cancelEdit();
+      return;
+    }
     this.closeEditor();
     if (dRow || dCol) {
       // 範囲を選んだまま入力したときは、範囲の中を回る
@@ -2129,6 +2182,7 @@ export class Editor {
     }
     if ('fltSheet' in c) return this.undoFilter(c, redo, to);
     if ('shapeSheet' in c) return this.undoShapes(c, redo, from, to);
+    if ('ruleSheet' in c) return this.undoRules(c, redo, from, to);
     if ('merge' in c) return this.undoMerge(c, redo, from, to);
     if ('cols' in c) return this.undoCols(c, redo, from, to);
     if ('rows' in c) return this.undoRows(c, redo, from, to);
@@ -2865,6 +2919,184 @@ export class Editor {
     else if (!done.length) this.toast(`${redo ? 'やり直せる' : '元に戻せる'}図形はありませんでした`, 3000);
   }
 
+  /** 入力規則の変更を元に戻す・やり直す。自分の後に他の人が変えた規則は戻さない */
+  private async undoRules(step: RuleStep, redo: boolean, from: Step[], to: Step[]) {
+    const sheet = step.ruleSheet;
+    const list = this.session.workbook.sheet(sheet)?.validations ?? [];
+    const now = (id: string) => list.find((v) => v.id === id) ?? null;
+    const done: RuleStep['rules'] = [];
+    let changed = 0;
+    for (const x of step.rules) {
+      if (ruleFullSig(now(x.id)) === ruleFullSig(redo ? x.before : x.after)) done.push(x);
+      else changed++;
+    }
+    if (done.length) {
+      const gen = this.recordGen;
+      try {
+        await this.session.setValidations(done.map((x) => ({ sheet, vid: x.id, rule: cloneRule(redo ? x.after : x.before) })));
+      } catch (e) {
+        from.push(step);
+        this.toast(`${redo ? 'やり直せ' : '元に戻せ'}ませんでした: ${e instanceof Error ? e.message : String(e)}`, 5000);
+        return;
+      }
+      if (redo || gen === this.recordGen) to.push({ ruleSheet: sheet, rules: done });
+    }
+    if (changed) this.toast(`他の人が後から変えた入力規則（${changed} 個）は${redo ? 'やり直し' : '元に戻し'}ませんでした`, 5000);
+    else if (!done.length) this.toast(`${redo ? 'やり直せる' : '元に戻せる'}入力規則はありませんでした`, 3000);
+  }
+
+  /* ---------- 入力規則（プルダウン） ---------- */
+
+  /** セルにかかっているリストの規則（無ければ undefined） */
+  private listRule(row = this.sel.row, col = this.sel.col, sheet: Sheet = this.sheet): Validation | undefined {
+    if (!sheet.validations.length) return undefined;
+    const v = ruleAt(sheet.validations, row, col);
+    return v?.type === 'list' ? v : undefined;
+  }
+
+  /** リストの項目（式で決まるリストなど、読めなければ null） */
+  private listOf(v: Validation, sheet: Sheet, limit?: number): string[] | null {
+    const wb = this.session.workbook;
+    const engine = this.session.engine;
+    return listItems(
+      v,
+      sheet.name,
+      (name, r, c) => {
+        const sh = wb.sheet(name);
+        const cell = sh?.get(r, c);
+        return sh && cell ? displayText(engine.value(sh, r, c).value, cell.fmt) : '';
+      },
+      (name) => {
+        const sh = wb.sheet(name);
+        return sh ? { maxRow: sh.maxRow, maxCol: sh.maxCol } : undefined;
+      },
+      limit,
+    );
+  }
+
+  /** 一覧に無い値を止める規則のセルに、この値を書けるか（空・数式・読めないリストは通す） */
+  private listAllows(pos: CellPos, value: string): boolean {
+    const sh = this.session.workbook.sheet(pos.sheet);
+    const v = sh && this.listRule(pos.row, pos.col, sh);
+    if (!sh || !v?.strict || value.trim() === '' || value.startsWith('=')) return true;
+    // 判定では一覧の表示の上限を付けない（マスタが多くても後ろの値を入力できるように）
+    const items = this.listOf(v, sh, Infinity);
+    if (!items) return true;
+    const t = value.startsWith("'") ? value.slice(1) : value;
+    const low = t.trim().toLowerCase();
+    // 大文字・小文字は区別しない（私の推論：Excel の確かめはしていない）。数は値で比べる（「1,000」と「1000」）
+    const num = (s: string) => {
+      const p = parseInput(s);
+      return typeof p.v === 'number' ? p.v : null;
+    };
+    const n = value.startsWith("'") ? null : num(t);
+    return items.some((it) => it.trim().toLowerCase() === low || (n !== null && num(it) === n));
+  }
+
+  /** 選んでいるセルのリストを開く（もう一度押したら閉じる） */
+  private openListMenu() {
+    const m = this.dvMenu;
+    if (!m.hidden) {
+      m.hidden = true;
+      this.wrap.focus();
+      return;
+    }
+    if (this.edit || this.selShape) return;
+    const v = this.listRule();
+    if (!v) return;
+    const items = this.listOf(v, this.sheet);
+    if (!items) {
+      this.toast('この一覧は式で決まるため、ここでは表示できません', 4000);
+      return;
+    }
+    if (!items.length) {
+      this.toast('一覧の項目がありません（元の範囲が空です）', 4000);
+      return;
+    }
+    const pos = this.pos();
+    const cur = this.shownText(pos.row, pos.col);
+    let at = Math.max(0, items.indexOf(cur));
+    m.innerHTML = items.map((it, i) => `<div class="dv-item${i === at ? ' on' : ''}" data-i="${i}" data-test="dv-item">${it === '' ? '&nbsp;' : esc(it)}</div>`).join('');
+    const close = () => {
+      m.hidden = true;
+      this.wrap.focus();
+    };
+    const pick = (i: number) => {
+      close();
+      const it = items[i];
+      if (it === undefined) return;
+      // 「=」「'」で始まる項目は文字として入れる
+      void this.quickSet(pos, /^[='']/.test(it) ? `'${it}` : it).then(() => this.render());
+    };
+    const mark = (i: number) => {
+      at = Math.max(0, Math.min(items.length - 1, i));
+      for (const d of m.querySelectorAll<HTMLElement>('.dv-item')) d.classList.toggle('on', Number(d.dataset.i) === at);
+      m.querySelector<HTMLElement>(`.dv-item[data-i="${at}"]`)?.scrollIntoView({ block: 'nearest' });
+    };
+    m.onmousedown = (e) => e.preventDefault();
+    m.onclick = (e) => {
+      const d = (e.target as HTMLElement).closest<HTMLElement>('.dv-item');
+      if (d) pick(Number(d.dataset.i));
+    };
+    m.onkeydown = (e) => {
+      e.stopPropagation();
+      if (e.key === 'Escape' || e.key === 'Tab') close();
+      else if (e.key === 'Enter') pick(at);
+      else if (e.key === 'ArrowDown') mark(at + 1);
+      else if (e.key === 'ArrowUp') {
+        if (e.altKey) close();
+        else mark(at - 1);
+      } else if (e.key === 'PageDown') mark(at + 10);
+      else if (e.key === 'PageUp') mark(at - 10);
+      else if (e.key === 'Home') mark(0);
+      else if (e.key === 'End') mark(items.length - 1);
+      else return;
+      e.preventDefault();
+    };
+    // セルの下に、セルの左端に揃えて出す
+    const mg = this.mergeAt(pos.row, pos.col);
+    const host = (m.parentElement ?? this.el).getBoundingClientRect();
+    const wr = this.wrap.getBoundingClientRect();
+    const col = mg?.c1 ?? pos.col;
+    const x = wr.left - host.left + HEAD_W + this.colX[col - 1] - this.wrap.scrollLeft;
+    const y = wr.top - host.top + HEAD_H + this.yOf((mg?.r2 ?? pos.row) + 1) - this.wrap.scrollTop;
+    const w = (mg ? this.colX[mg.c2] : this.colX[col]) - this.colX[col - 1];
+    m.style.minWidth = `${Math.max(80, w + 18)}px`;
+    m.hidden = false;
+    m.style.left = `${Math.max(4, Math.min(x, host.width - m.offsetWidth - 4))}px`;
+    m.style.top = `${y + 1}px`;
+    m.focus();
+    mark(at);
+  }
+
+  /** 選んでいる範囲に入力規則（リスト）を付ける・外すダイアログ */
+  private async editValidation() {
+    if (this.selShape) return;
+    if (this.edit) await this.finishEdit(true);
+    const g = this.range();
+    const sheet = this.sheet;
+    const cur = ruleIn(sheet.validations, g);
+    const target = rangeText(g);
+    const ans = await editRule(target, cur, this.session.workbook.sheets.map((s) => s.name), sheet.name);
+    this.wrap.focus();
+    if (!ans || this.sheet !== sheet) return;
+    const changes = rulesForRange(sheet.validations, g, ans === 'clear' ? null : ans);
+    const rules = changes
+      .map((c) => ({ id: c.id, before: cloneRule(sheet.validations.find((v) => v.id === c.id)), after: cloneRule(c.rule) }))
+      .filter((x) => ruleFullSig(x.before) !== ruleFullSig(x.after));
+    if (!rules.length) return;
+    try {
+      await this.track(async () => {
+        await this.session.setValidations(rules.map((x) => ({ sheet: sheet.name, vid: x.id, rule: cloneRule(x.after) })));
+        this.recordStep({ ruleSheet: sheet.name, rules });
+      });
+    } catch (e) {
+      this.toast(`入力規則を変えられませんでした: ${e instanceof Error ? e.message : String(e)}`, 5000);
+      return;
+    }
+    this.toast(ans === 'clear' ? `${target} の入力規則を外しました` : `${target} に入力規則を付けました`, 3000);
+  }
+
   /** 範囲の中身を消す（表示形式は残す。Excel の Delete と同じ） */
   private async clearRange() {
     if (!this.isMulti()) {
@@ -3176,6 +3408,7 @@ export class Editor {
     }
     bar.querySelector('.merge')!.addEventListener('click', () => void this.toggleMerge());
     bar.querySelector('.filter')!.addEventListener('click', () => void this.toggleFilter());
+    bar.querySelector('.dv')!.addEventListener('click', () => void this.editValidation());
     const painter = bar.querySelector<HTMLButtonElement>('.painter')!;
     painter.addEventListener('click', (e) => {
       // 2回目のクリック（ダブルクリック）なら続けて貼る形にする
@@ -3300,6 +3533,7 @@ export class Editor {
     const g = this.range();
     this.fmtBar.querySelector('.merge')!.classList.toggle('on', this.merges.some((m) => overlaps(m, g)));
     this.fmtBar.querySelector('.filter')!.classList.toggle('on', !!this.flt());
+    this.fmtBar.querySelector('.dv')!.classList.toggle('on', !!this.sheet.validations.length && !!ruleIn(this.sheet.validations, g));
     // 図形を選んでいる間は、枠線の色を出し、文字の大きさ・横の配置を図形に合わせる
     const shape = this.selShape ? this.findShape(this.selShape) : undefined;
     this.fmtBar.querySelector<HTMLElement>('.split[data-kind="line"]')!.hidden = !shape;

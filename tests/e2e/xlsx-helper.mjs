@@ -29,6 +29,9 @@ if (cmd === 'make') {
   // 図形は ExcelJS が読まないので、drawing の XML をそのまま返す
   const zip = await JSZip.loadAsync(readFileSync(path));
   const drawings = await Promise.all(Object.keys(zip.files).filter((n) => /^xl\/drawings\/drawing\d+\.xml$/.test(n)).sort().map((n) => zip.file(n).async('string')));
+  // 入力規則は ExcelJS 経由だと別シート参照（x14）が読めないので、シート1の XML から抜き出す
+  const sheet1 = await zip.file('xl/worksheets/sheet1.xml').async('string');
+  const validations = [...sheet1.matchAll(/<(?:x14:)?dataValidation[\s>][\s\S]*?<\/(?:x14:)?dataValidation>/g)].map((m) => m[0]);
   console.log(
     JSON.stringify({
       C2: ws.getCell('C2').value,
@@ -40,6 +43,7 @@ if (cmd === 'make') {
       merges: ws.model.merges ?? [],
       vals: ['A2', 'B2', 'A3', 'B3'].map((a) => ws.getCell(a).value ?? null),
       drawings,
+      validations,
     }),
   );
 }

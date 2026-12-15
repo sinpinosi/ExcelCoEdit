@@ -8,7 +8,8 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join as pjoin } from 'node:path';
 
-export const SHOTS = 'testimage/excel-coedit';
+// E2E の画面写真（流すたびに書き直す）。ユーザーに見せる物だけ testimage/ へコピーする
+export const SHOTS = 'tests/output/e2e-shots';
 export const FILE = '売上.xlsx';
 
 const HELPER = 'tests/e2e/xlsx-helper.mjs';

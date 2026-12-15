@@ -804,3 +804,51 @@ describe('セルの結合（realtime 方式）', () => {
     expect(val(b, 1, 3)).toBe('見出し');
   });
 });
+
+describe('入力規則（realtime 方式）', () => {
+  const rules = (s: Session) => s.workbook.sheet('S')!.validations.map((v) => [v.id, v.sqref, v.formula, !!v.strict]);
+  const R1 = '{11111111-1111-4111-8111-111111111111}';
+
+  it('規則の追加・変更・削除が相手に届き、保存すると .xlsx に残る', async () => {
+    const { root, t, sessions: [a, b] } = await setup(['a', 'b']);
+    let n = 0;
+    b.onRules = () => n++;
+    await a.setValidations([{ sheet: 'S', vid: R1, rule: { id: R1, sqref: 'd2:d5', type: 'list', formula: '"はい,いいえ"', strict: true } }]);
+    expect(rules(a)).toEqual([[R1, 'D2:D5', '"はい,いいえ"', true]]);
+    await b.tick();
+    expect(rules(b)).toEqual([[R1, 'D2:D5', '"はい,いいえ"', true]]);
+    expect(n).toBe(1);
+    expect((await a.save()).ok).toBe(true);
+    let sh = (await readXlsx('売上.xlsx', (await root.read('売上.xlsx'))!.bytes)).wb.sheet('S')!;
+    expect(sh.validations.map((v) => v.sqref)).toEqual(['D2:D5']);
+    t.now += 1000;
+    await b.setValidations([{ sheet: 'S', vid: R1, rule: null }]);
+    await a.tick();
+    expect(rules(a)).toEqual([]);
+    expect((await b.save()).ok).toBe(true);
+    sh = (await readXlsx('売上.xlsx', (await root.read('売上.xlsx'))!.bytes)).wb.sheet('S')!;
+    expect(sh.validations).toEqual([]);
+  });
+
+  it('同じ規則は後から変えた人の中身になる。壊れた規則は書かず、記録はセルの記録として読まれない', async () => {
+    const { root, t, sessions: [a, b] } = await setup(['a', 'b']);
+    await a.setValidations([{ sheet: 'S', vid: R1, rule: { id: R1, sqref: 'A5', type: 'list', formula: '"a"' } }]);
+    t.now += 1000;
+    await b.setValidations([{ sheet: 'S', vid: R1, rule: { id: R1, sqref: 'A6', type: 'list', formula: '"b"' } }]);
+    await a.tick();
+    await b.tick();
+    expect(rules(a)).toEqual([[R1, 'A6', '"b"', false]]);
+    expect(rules(b)).toEqual([[R1, 'A6', '"b"', false]]);
+    await b.setValidations([
+      { sheet: 'S', vid: 'bad id', rule: null },
+      { sheet: 'S', vid: 'n1', rule: { id: 'n1', sqref: '', type: 'list' } },
+    ]);
+    const ops = await (await (await root.getDir('売上.xlsx.coedit')).getDir('ops')).read('b.jsonl');
+    const lines = new TextDecoder().decode(ops!.bytes).trim().split('\n').map((l) => JSON.parse(l));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({ sheet: 'S', vid: R1, rule: { sqref: 'A6', type: 'list', formula: '"b"' } });
+    expect(lines[0].id).toBeUndefined();
+    expect(lines[0].row).toBeUndefined();
+    expect(val(b, 1, 3)).toBe('見出し');
+  });
+});
