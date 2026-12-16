@@ -51,7 +51,11 @@ const ALLOWED: { path: string; why: string }[] = [
   { path: 'sheets[データ].shapes[楕円1].h', why: `${MOVED_BY_SIZE}（3 行目をまたぐので高さが伸びる）` },
   { path: 'sheets[データ].shapes[画像1].left', why: MOVED_BY_SIZE },
   { path: 'sheets[データ].shapes[画像1].top', why: MOVED_BY_SIZE },
-  { path: 'sheets[データ].shapes[Comment 1]', why: 'ExcelJS がコメントの吹き出し（vml）を書き直すため、マウスを載せたときの枠の位置・大きさが変わる。文字は残る（軽微）' },
+  // メモの吹き出し（vml）は元のまま書き戻す。A2 のメモは B 列・3 行目をまたぐので大きさが、J15 のメモは右下にあるので位置が変わる
+  { path: 'sheets[データ].shapes[Comment 1].w', why: `${MOVED_BY_SIZE}（メモの吹き出しが B 列をまたぐ）` },
+  { path: 'sheets[データ].shapes[Comment 1].h', why: `${MOVED_BY_SIZE}（メモの吹き出しが 3 行目をまたぐ）` },
+  { path: 'sheets[データ].shapes[Comment 2].left', why: MOVED_BY_SIZE },
+  { path: 'sheets[データ].shapes[Comment 2].top', why: MOVED_BY_SIZE },
 ];
 
 test('Excel で作ったファイルをツールで編集・保存しても Excel で開け、機能が残る', async ({ page }) => {
@@ -229,5 +233,4 @@ test('行・列の挿入・削除が Excel で同じ操作をした結果と同�
 
 /** Excel と違うが許すもの（理由も書く） */
 const STRUCT_ALLOWED: { path: string; why: string }[] = [
-  { path: 'sheets[データ].shapes[Comment 1]', why: 'ExcelJS がコメントの吹き出し（vml）を書き直すため（上の互換チェックと同じ）' },
 ];

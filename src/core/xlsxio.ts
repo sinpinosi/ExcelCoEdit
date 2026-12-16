@@ -12,6 +12,7 @@ import { fixWorkbookNames } from './definedNames';
 import { readDrawings, writeDrawings } from './drawing';
 import { readBookValidations, writeValidations } from './validation';
 import { readTables, restoreTables } from './tables';
+import { type KeptComments, readComments, restoreComments } from './comments';
 import { type Cell, type Value, Sheet, Workbook, addXlfn, isError } from './model';
 import { type CellStyle, type DefaultFont, diffStyle, readStyle, themeColors } from './style';
 import { parseBorder } from './border';
@@ -29,6 +30,8 @@ export interface Loaded {
   written?: Map<string, CellStyle | undefined>;
   /** 元のファイルのテーブル（名前 → XML）。ExcelJS が壊して書くので、保存のときに元の XML に差し替える */
   tables?: Map<string, string>;
+  /** 元のファイルのメモ（コメント）の部品。ExcelJS が崩して書くので、保存のときに元の部品に差し替える */
+  comments?: KeptComments;
 }
 
 /* ---------- ZIP の中のファイル名（中央ディレクトリだけを読む） ---------- */
@@ -184,8 +187,10 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
   }
   const rules = await readBookValidations(bytes);
   for (const sh of wb.sheets) sh.validations = rules.get(sh.name) ?? [];
-  const tables = zipEntryNames(bytes).some((n) => /^xl\/tables\//i.test(n)) ? await readTables(bytes) : undefined;
-  return { wb, book, readOnlyReasons: [...check.readOnlyReasons, ...drawings.readOnly], written: new Map(), tables };
+  const names = zipEntryNames(bytes);
+  const tables = names.some((n) => /^xl\/tables\//i.test(n)) ? await readTables(bytes) : undefined;
+  const comments = names.some((n) => /^xl\/(comments|threadedComments\/)/i.test(n)) ? await readComments(bytes) : undefined;
+  return { wb, book, readOnlyReasons: [...check.readOnlyReasons, ...drawings.readOnly], written: new Map(), tables, comments };
 }
 
 /**
@@ -490,7 +495,8 @@ export async function writeXlsx(loaded: Loaded): Promise<Uint8Array> {
     if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE'; // Excel の表示と同じ
     return v == null || typeof v === 'object' ? null : String(v);
   };
-  const withTables = await restoreTables(await fixWorkbookNames(new Uint8Array(buf as ArrayBuffer)), loaded.tables, headerText);
+  const withComments = await restoreComments(await fixWorkbookNames(new Uint8Array(buf as ArrayBuffer)), loaded.comments);
+  const withTables = await restoreTables(withComments, loaded.tables, headerText);
   const drawings = new Map(loaded.wb.sheets.map((sh) => [sh.name, { shapes: sh.shapes, kept: sh.keptDrawing }]));
   const withDrawings = await writeDrawings(withTables, drawings);
   return writeValidations(withDrawings, new Map(loaded.wb.sheets.map((sh) => [sh.name, sh.validations])));

@@ -61,6 +61,8 @@ try {
   # 別シート（単価表）の範囲をマスタにしたプルダウン
   $v3 = $s1.Range('G4').Validation; $v3.Add(3, 1, 1, '=単価表!$A$1:$A$4')
   [void]$s1.Range('A2').AddComment('メモです')
+  # 値の無いセルのメモ（ExcelJS は読み込みで捨てる）
+  [void]$s1.Range('J15').AddComment('空のセルのメモ')
   [void]$wb.Names.Add('合計金額', '=データ!$D$6')
   [void]$s1.Hyperlinks.Add($s1.Range('A12'), 'https://example.com/', '', '', 'リンク')
   $s1.Tab.Color = 0x50B000
