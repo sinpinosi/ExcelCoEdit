@@ -13,6 +13,7 @@ import { readDrawings, writeDrawings } from './drawing';
 import { readBookValidations, writeValidations } from './validation';
 import { readTables, restoreTables } from './tables';
 import { type KeptComments, readComments, restoreComments } from './comments';
+import { type KeptExternalLinks, readExternalLinks, restoreExternalLinks } from './externalLinks';
 import { type Cell, type Value, Sheet, Workbook, addXlfn, isError } from './model';
 import { type CellStyle, type DefaultFont, diffStyle, readStyle, themeColors } from './style';
 import { parseBorder } from './border';
@@ -32,6 +33,8 @@ export interface Loaded {
   tables?: Map<string, string>;
   /** 元のファイルのメモ（コメント）の部品。ExcelJS が崩して書くので、保存のときに元の部品に差し替える */
   comments?: KeptComments;
+  /** 元のファイルの他のブックへのリンクの部品。ExcelJS が捨てるので、保存のときに書き戻す */
+  externalLinks?: KeptExternalLinks;
 }
 
 /* ---------- ZIP の中のファイル名（中央ディレクトリだけを読む） ---------- */
@@ -80,7 +83,6 @@ export function inspect(fileName: string, bytes: Uint8Array): { error?: string; 
   if (has(/^xl\/charts\//i)) reasons.push('グラフがあり、書き戻すとグラフが消えます');
   if (has(/^xl\/pivotTables\//i)) reasons.push('ピボットテーブルがあり、書き戻すと壊れるおそれがあります');
   if (has(/^xl\/slicers\//i) || has(/^xl\/timelines\//i)) reasons.push('スライサーがあり、書き戻すと消えます');
-  if (has(/^xl\/externalLinks\//i)) reasons.push('他のブックへのリンクがあり、書き戻すと壊れるおそれがあります');
   // テーブルに結び付いた外部データの取り込み（クエリ）。ExcelJS は queryTable と接続を書き戻さない
   if (has(/^xl\/queryTables\//i) || has(/^xl\/connections\.xml$/i)) reasons.push('外部データの取り込み（クエリ・接続）があり、書き戻すと消えるおそれがあります');
   return { readOnlyReasons: reasons };
@@ -190,7 +192,12 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
   const names = zipEntryNames(bytes);
   const tables = names.some((n) => /^xl\/tables\//i.test(n)) ? await readTables(bytes) : undefined;
   const comments = names.some((n) => /^xl\/(comments|threadedComments\/)/i.test(n)) ? await readComments(bytes) : undefined;
-  return { wb, book, readOnlyReasons: [...check.readOnlyReasons, ...drawings.readOnly], written: new Map(), tables, comments };
+  // 部品の場所や有無ではなく workbook.xml の <externalReferences> で決める（部品が丸ごと無ければ broken）
+  const externalLinks = await readExternalLinks(bytes);
+  if (externalLinks) wb.externals = externalLinks.books;
+  const reasons = [...check.readOnlyReasons, ...drawings.readOnly];
+  if (externalLinks?.broken) reasons.push('他のブックへのリンクの部品が欠けていて、書き戻すと壊れるおそれがあります');
+  return { wb, book, readOnlyReasons: reasons, written: new Map(), tables, comments, externalLinks };
 }
 
 /**
@@ -495,7 +502,8 @@ export async function writeXlsx(loaded: Loaded): Promise<Uint8Array> {
     if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE'; // Excel の表示と同じ
     return v == null || typeof v === 'object' ? null : String(v);
   };
-  const withComments = await restoreComments(await fixWorkbookNames(new Uint8Array(buf as ArrayBuffer)), loaded.comments);
+  const withLinks = await restoreExternalLinks(await fixWorkbookNames(new Uint8Array(buf as ArrayBuffer)), loaded.externalLinks);
+  const withComments = await restoreComments(withLinks, loaded.comments);
   const withTables = await restoreTables(withComments, loaded.tables, headerText);
   const drawings = new Map(loaded.wb.sheets.map((sh) => [sh.name, { shapes: sh.shapes, kept: sh.keptDrawing }]));
   const withDrawings = await writeDrawings(withTables, drawings);

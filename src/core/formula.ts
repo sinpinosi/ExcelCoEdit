@@ -9,6 +9,7 @@ import FormulaParser from 'fast-formula-parser';
 import operators from 'fast-formula-parser/formulas/operators.js';
 import { formatGeneral, formatNumber } from './format';
 import { type Cell, type Value, Sheet, Workbook, functionNames, isError, parseDate, parseNumber, stripXlfn } from './model';
+import { externalize, parseExternalSheet } from './externalLinks';
 
 const FormulaError: any = (FormulaParser as any).FormulaError;
 
@@ -530,8 +531,18 @@ export class Engine {
   private depParser: any;
   private link: string | undefined;
   private circularHit = false;
+  /** 他のブックの控えが無いシートを参照した（保存されていた値を出す） */
+  private externalMiss = false;
 
   constructor(private wb: Workbook) {
+    /** 他のブックのシートの控え。控えが無ければ undefined（externalMiss を立てる） */
+    const external = (name: string) => {
+      const ext = parseExternalSheet(name);
+      if (!ext) return undefined;
+      const sh = this.wb.externals?.get(ext.book)?.get(ext.sheet.toLowerCase());
+      if (!sh) this.externalMiss = true;
+      return sh ?? null;
+    };
     const read = (sh: Sheet, r: number, c: number) => {
       const cell = sh.get(r, c);
       if (!cell) return null;
@@ -544,11 +555,33 @@ export class Engine {
     };
     this.parser = new (FormulaParser as any)({
       onCell: (ref: { sheet: string; row: number; col: number }) => {
+        const ext = external(ref.sheet);
+        if (ext !== undefined) {
+          if (!ext) return FormulaError.REF;
+          // 控えに無いセル（リンク先を読んだ後に足した式など）は、保存されていた値にする
+          const key = `${ref.row},${ref.col}`;
+          if (!ext.cells.has(key)) this.externalMiss = true;
+          return toParserValue(ext.cells.get(key) ?? null);
+        }
         const sh = this.wb.sheet(ref.sheet);
         if (!sh) return FormulaError.REF;
         return read(sh, ref.row, ref.col);
       },
       onRange: (ref: { sheet: string; from: { row: number; col: number }; to: { row: number; col: number } }) => {
+        const ext = external(ref.sheet);
+        if (ext !== undefined) {
+          if (!ext) return FormulaError.REF;
+          const out: any[][] = [];
+          // 切り詰めるのは列全体・行全体の指定だけ（A1:A10 は ROWS・COUNTBLANK・INDEX のため形を保つ）
+          const toRow = ref.to.row >= 1048576 ? Math.max(ref.from.row, Math.min(ref.to.row, ext.maxRow)) : ref.to.row;
+          const toCol = ref.to.col >= 16384 ? Math.max(ref.from.col, Math.min(ref.to.col, ext.maxCol)) : ref.to.col;
+          for (let r = ref.from.row; r <= toRow; r++) {
+            const row: any[] = [];
+            for (let c = ref.from.col; c <= toCol; c++) row.push(toParserValue(ext.cells.get(`${r},${c}`) ?? null));
+            out.push(row);
+          }
+          return out;
+        }
         const sh = this.wb.sheet(ref.sheet);
         if (!sh) return FormulaError.REF;
         // A:A のような列全体の指定は、使っている範囲まで縮める
@@ -629,8 +662,8 @@ export class Engine {
 
   /** 数式が参照しているセルのうち、数式が入っているもの */
   private formulaDeps(t: Node): Node[] {
-    const formula = stripXlfn(t.cell.f!);
-    if (unsupportedIn(formula).length) return [];
+    const { formula, unresolved } = externalize(stripXlfn(t.cell.f!));
+    if (unresolved || unsupportedIn(formula).length) return [];
     let refs: Ref[];
     try {
       refs = this.depParser.parse(formula, { sheet: t.sheet.name, row: t.row, col: t.col });
@@ -673,13 +706,17 @@ export class Engine {
   }
 
   private compute(t: Node): Evaluated {
-    const formula = stripXlfn(t.cell.f!);
+    const { formula, unresolved } = externalize(stripXlfn(t.cell.f!));
     const unsupported = unsupportedIn(formula);
     if (unsupported.length) return { value: t.cell.v, unsupported };
+    // 他のブックの控えから引けない形（[1]!名前など）は、保存されていた値
+    if (unresolved) return { value: t.cell.v };
     this.link = undefined;
     this.circularHit = false;
+    this.externalMiss = false;
     try {
       const raw = this.parser.parse(formula, { sheet: t.sheet.name, row: t.row, col: t.col });
+      if (this.externalMiss) return { value: t.cell.v };
       let value = toModelValue(raw);
       // =A1 で A1 が空白のときは 0
       if (value === null) value = 0;

@@ -136,8 +136,17 @@ export class Sheet {
 const MAX_ROW = 1048576;
 const MAX_COL = 16384;
 
+/** 他のブックのシートの値の控え（externalLink の sheetDataSet）。鍵は "行,列" */
+export interface ExternalSheet {
+  cells: Map<string, Value>;
+  maxRow: number;
+  maxCol: number;
+}
+
 export class Workbook {
   sheets: Sheet[] = [];
+  /** 他のブック（数式の [1] の番号）→ シート名の小文字 → 値の控え */
+  externals?: Map<number, Map<string, ExternalSheet>>;
   /** ブックの既定のフォント（一番多く使われているもの） */
   defaultFont: DefaultFont = { ...BASE_FONT };
   sheet(name: string): Sheet | undefined {

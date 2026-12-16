@@ -34,6 +34,7 @@ const EDITED = [
   'sheets[データ].cells.B3', // 太字・塗り
   'sheets[データ].cells.A9', // 新しい文字
   'sheets[データ].cells.D9', // 新しい数式
+  'sheets[データ].cells.I3', // 他のブックの値の控え＋B2（下で値を確かめる）
   'sheets[データ].colWidths', // B 列の幅
   'sheets[データ].rowHeights', // 3 行目の高さ
   'sheets[データ].merges', // A11:B11 を結合
@@ -150,6 +151,12 @@ test('Excel で作ったファイルをツールで編集・保存しても Exce
   expect(vBefore.some((v) => v.startsWith('G4:3:=単価表!'))).toBe(true);
   expect(vAfter).toEqual(expect.arrayContaining(vBefore));
   expect(vAfter).toContain('G5:3:=単価表!$A$1:$A$4');
+  // 他のブックへのリンク：リンク元が無くても保存でき、リンク・名前の定義が残り、控えの値で計算し直す
+  expect(before.links).toEqual(['リンク元.xlsx']);
+  expect(after.links).toEqual(before.links);
+  expect(after.names.filter((n: any) => n.name.startsWith('外部'))).toEqual(before.names.filter((n: any) => n.name.startsWith('外部')));
+  const i3 = after.sheets.find((s: any) => s.name === 'データ').cells.I3;
+  expect(i3.text).toBe(String(100 + 200 + Number(after.sheets.find((s: any) => s.name === 'データ').cells.B2.text)));
 });
 
 /**

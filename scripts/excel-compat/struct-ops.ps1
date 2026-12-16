@@ -15,7 +15,8 @@ if (Test-Path $Out) { Remove-Item $Out }
 $x = New-Object -ComObject Excel.Application
 $x.DisplayAlerts = $false
 try {
-  $wb = $x.Workbooks.Open($Path)
+  # 他のブックへのリンクは読み直さない（リンク元は消してある）
+  $wb = $x.Workbooks.Open($Path, 0)
   $s = $wb.Worksheets.Item('単価表')
   foreach ($op in $Ops.Split(',')) {
     $axis, $at, $n = $op.Split(':')

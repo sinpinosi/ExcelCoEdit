@@ -15,6 +15,8 @@ $png = Join-Path (Split-Path $Out) 'compat-pic.png'
 $bmp = New-Object Drawing.Bitmap 40, 30
 $g = [Drawing.Graphics]::FromImage($bmp); $g.Clear([Drawing.Color]::SteelBlue); $g.Dispose()
 $bmp.Save($png, [Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+$linkSrc = Join-Path (Split-Path $Out) 'リンク元.xlsx'
+if (Test-Path $linkSrc) { Remove-Item $linkSrc }
 
 $x = New-Object -ComObject Excel.Application
 $x.DisplayAlerts = $false
@@ -83,6 +85,20 @@ try {
   $ov = $s1.Shapes.AddShape(9, 520, 30, 60, 40); $ov.Name = '楕円1'
   $pic = $s1.Shapes.AddPicture($png, 0, 1, 520, 100, 40, 30); $pic.Name = '画像1'
 
+  # --- 他のブックへのリンク（保存後にリンク元を消し、つながっていない状態にする） ---
+  $lb = $x.Workbooks.Add()
+  $l1 = $lb.Worksheets.Item(1); $l1.Name = 'Price'
+  $l1.Range('A1').Formula = '100'; $l1.Range('A2').Formula = '200'
+  $l2 = $lb.Worksheets.Add([Type]::Missing, $l1); $l2.Name = 'My Sheet'; $l2.Range('B3').Formula = '7'
+  $lb.SaveAs($linkSrc, 51)
+  $s1.Range('I2').Formula = '=[リンク元.xlsx]Price!$A$1*2'
+  $s1.Range('I3').Formula = '=SUM([リンク元.xlsx]Price!$A$1:$A$2)+B2'
+  $s1.Range('I4').Formula = "='[リンク元.xlsx]My Sheet'!`$B`$3+1"
+  $s2.Range('G1').Formula = '=[リンク元.xlsx]Price!$A$2+B1'
+  [void]$wb.Names.Add('外部単価', '=[リンク元.xlsx]Price!$A$2')
+  [void]$wb.Names.Add('外部空白', "='[リンク元.xlsx]My Sheet'!`$B`$3")
+  $lb.Close($false)
+
   $s1.Activate(); $s1.Range('A1').Select()
   $wb.SaveAs($Out, 51)
   $wb.Close($false)
@@ -90,4 +106,5 @@ try {
 } finally {
   $x.Quit(); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($x)
   Remove-Item $png -ErrorAction SilentlyContinue
+  Remove-Item $linkSrc -ErrorAction SilentlyContinue
 }

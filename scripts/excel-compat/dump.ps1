@@ -22,6 +22,8 @@ try {
   if ($wb) {
     $res.open = $true
     $res.names = @(foreach ($n in $wb.Names) { [ordered]@{ name = $n.Name; ref = $n.RefersTo } })
+    # 他のブックへのリンク（1 = xlExcelLinks）。ファイル名だけ比べる
+    $res.links = @(foreach ($l in @(Safe { $wb.LinkSources(1) })) { if ($l) { Split-Path $l -Leaf } })
     $sheets = @()
     foreach ($s in $wb.Worksheets) {
       $sh = [ordered]@{ name = $s.Name }

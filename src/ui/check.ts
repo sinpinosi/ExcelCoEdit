@@ -15,7 +15,8 @@ export interface FunctionUsage {
 export async function checkFunctions(fileName: string, bytes: Uint8Array) {
   const info = inspect(fileName, bytes);
   if (info.error) return { error: info.error, readOnlyReasons: [], usages: [] as FunctionUsage[], formulaCells: 0 };
-  const { wb } = await readXlsx(fileName, bytes);
+  // 外部リンクの部品の欠けなどは開いて初めて分かるので、readXlsx の理由を出す（開いたときと同じにする）
+  const { wb, readOnlyReasons } = await readXlsx(fileName, bytes);
   const supported = supportedFunctions();
   const map = new Map<string, FunctionUsage>();
   let formulaCells = 0;
@@ -32,7 +33,7 @@ export async function checkFunctions(fileName: string, bytes: Uint8Array) {
     }
   }
   const usages = [...map.values()].sort((a, b) => Number(a.supported) - Number(b.supported) || b.count - a.count);
-  return { readOnlyReasons: info.readOnlyReasons, usages, formulaCells };
+  return { readOnlyReasons, usages, formulaCells };
 }
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);

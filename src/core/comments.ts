@@ -8,101 +8,17 @@
  */
 import JSZip from 'jszip';
 import { parseXml, relsPathOf, sheetPaths } from './drawing';
+import { CtEditor, type Part, capture, escAttr, isType, place, rawRels, readCt, relTag, relative, relsXml, resolve } from './parts';
 
-const REL_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
 const NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
-const isType = (t: string, kind: string) => t.endsWith(`/relationships/${kind}`);
 const COMMENT_KINDS = ['comments', 'threadedComment'];
 const PERSON_KIND = 'person';
-
-/** 取っておく部品1つ（子の部品があれば一緒に） */
-interface Part {
-  path: string;
-  data: Uint8Array;
-  /** Override の ContentType（無ければ拡張子の Default に任せる） */
-  ct?: string;
-  /** 拡張子の Default の ContentType（書き戻す先に無ければ足す） */
-  defaultCt?: string;
-  rels: { id: string; type: string; external?: string; part?: Part }[];
-}
 
 export interface KeptComments {
   /** シート名 → メモの部品（rel の種類と部品）。vml は legacyDrawing が指すものだけ */
   sheets: Map<string, { type: string; part: Part; legacy?: boolean }[]>;
   /** ブックの persons（スレッド形式のコメントの作者） */
   persons?: { type: string; part: Part };
-}
-
-interface Rel {
-  id: string;
-  type: string;
-  target: string;
-  external: boolean;
-}
-
-async function rawRels(zip: JSZip, part: string): Promise<Rel[]> {
-  const xml = await zip.file(relsPathOf(part))?.async('string');
-  if (!xml) return [];
-  return parseXml(xml)
-    .children.flatMap((r) => r.children)
-    .filter((r) => r.local === 'Relationship')
-    .map((r) => ({ id: r.attrs.Id ?? '', type: r.attrs.Type ?? '', target: r.attrs.Target ?? '', external: r.attrs.TargetMode === 'External' }));
-}
-
-function resolve(base: string, target: string): string {
-  if (target.startsWith('/')) return target.slice(1);
-  const parts = base.split('/').slice(0, -1);
-  for (const p of target.split('/')) {
-    if (p === '..') parts.pop();
-    else if (p !== '.' && p !== '') parts.push(p);
-  }
-  return parts.join('/');
-}
-
-/** from の部品から to の部品への相対パス */
-function relative(from: string, to: string): string {
-  const a = from.split('/').slice(0, -1);
-  const b = to.split('/');
-  let i = 0;
-  while (i < a.length && i < b.length - 1 && a[i] === b[i]) i++;
-  return [...a.slice(i).map(() => '..'), ...b.slice(i)].join('/');
-}
-
-interface ContentTypes {
-  overrides: Map<string, string>;
-  defaults: Map<string, string>;
-}
-async function readCt(zip: JSZip): Promise<ContentTypes> {
-  const xml = (await zip.file('[Content_Types].xml')?.async('string')) ?? '';
-  const overrides = new Map<string, string>();
-  const defaults = new Map<string, string>();
-  for (const n of parseXml(xml).children.flatMap((c) => c.children)) {
-    if (n.local === 'Override' && n.attrs.PartName) overrides.set(n.attrs.PartName.replace(/^\//, '').toLowerCase(), n.attrs.ContentType ?? '');
-    if (n.local === 'Default' && n.attrs.Extension) defaults.set(n.attrs.Extension.toLowerCase(), n.attrs.ContentType ?? '');
-  }
-  return { overrides, defaults };
-}
-const extOf = (path: string) => /\.([^./]+)$/.exec(path)?.[1].toLowerCase() ?? '';
-
-async function capture(zip: JSZip, path: string, ct: ContentTypes, seen: Set<string>): Promise<Part | undefined> {
-  const f = zip.file(path);
-  if (!f || seen.has(path)) return undefined;
-  seen.add(path);
-  const part: Part = {
-    path,
-    data: await f.async('uint8array'),
-    ct: ct.overrides.get(path.toLowerCase()),
-    defaultCt: ct.defaults.get(extOf(path)),
-    rels: [],
-  };
-  for (const r of await rawRels(zip, path)) {
-    if (r.external) part.rels.push({ id: r.id, type: r.type, external: r.target });
-    else {
-      const child = await capture(zip, resolve(path, r.target), ct, seen);
-      if (child) part.rels.push({ id: r.id, type: r.type, part: child });
-    }
-  }
-  return part;
 }
 
 /**
@@ -145,54 +61,6 @@ export async function readComments(bytes: Uint8Array): Promise<KeptComments | un
 }
 
 /* ---------- 書き戻し ---------- */
-
-const relsXml = (items: string[]) =>
-  `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="${REL_NS}">${items.join('')}</Relationships>`;
-const escAttr = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-const relTag = (id: string, type: string, target: string, external = false) =>
-  `<Relationship Id="${escAttr(id)}" Type="${escAttr(type)}" Target="${escAttr(target)}"${external ? ' TargetMode="External"' : ''}/>`;
-
-/** 同じフォルダで、同じ名前の付け方（comments1.xml なら comments2.xml…）の空いている名前 */
-function freePath(zip: JSZip, path: string): string {
-  if (!zip.file(path)) return path;
-  const m = /^(.*?)(\d*)(\.[^./]+)?$/.exec(path)!;
-  for (let n = 1; ; n++) {
-    const p = `${m[1]}${n}${m[3] ?? ''}`;
-    if (!zip.file(p)) return p;
-  }
-}
-
-class CtEditor {
-  constructor(public xml: string) {}
-  private add(tag: string) {
-    this.xml = this.xml.replace(/<\/Types>\s*$/, `${tag}</Types>`);
-  }
-  removeOverride(path: string) {
-    const esc = path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    this.xml = this.xml.replace(new RegExp(`<Override\\b[^>]*PartName="/${esc}"[^>]*/>`, 'gi'), '');
-  }
-  override(path: string, ct: string) {
-    this.removeOverride(path);
-    this.add(`<Override PartName="/${escAttr(path)}" ContentType="${escAttr(ct)}"/>`);
-  }
-  ensureDefault(ext: string, ct: string) {
-    if (new RegExp(`<Default\\b[^>]*Extension="${ext.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`, 'i').test(this.xml)) return;
-    this.add(`<Default Extension="${escAttr(ext)}" ContentType="${escAttr(ct)}"/>`);
-  }
-}
-
-/** 取っておいた部品を書き込み、書いたパスを返す（子の部品も新しいパスに置き、rels を付け直す） */
-function place(zip: JSZip, part: Part, ct: CtEditor): string {
-  const path = freePath(zip, part.path);
-  zip.file(path, part.data);
-  if (part.ct) ct.override(path, part.ct);
-  else if (part.defaultCt) ct.ensureDefault(extOf(path), part.defaultCt);
-  if (part.rels.length) {
-    const items = part.rels.map((r) => (r.part ? relTag(r.id, r.type, relative(path, place(zip, r.part, ct))) : relTag(r.id, r.type, r.external ?? '', true)));
-    zip.file(relsPathOf(path), relsXml(items));
-  }
-  return path;
-}
 
 /** 部品とその rels（とそこから指す部品）を消す */
 async function removePart(zip: JSZip, path: string, ct: CtEditor) {

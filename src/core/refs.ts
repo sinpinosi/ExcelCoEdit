@@ -46,12 +46,15 @@ export function findRefs(text: string): FormulaRef[] {
   // 文字列（"…"）の中は参照として見ない
   let i = 1;
   let seg = 1;
+  // 他のブックの参照（[1]Sheet!A1）の Sheet!A1 が始まる位置。自分のブックの参照ではないので返さない
+  const external = new Set<number>();
   const scan = (from: number, to: number) => {
     // 区切りの 1 文字（" か [）も含めて見る：REF の後ろの (?!…[) で表の名前を外すため（" や [ は参照の一部にならない）
     const part = text.slice(from, to + 1);
     REF.lastIndex = 0;
     for (let m = REF.exec(part); m; m = REF.exec(part)) {
       const sheet = m[1] !== undefined ? m[1].replace(/''/g, "'") : m[2];
+      if (external.has(from + m.index) || (m[1] !== undefined && /^\[[1-9]\d*\]/.test(sheet))) continue;
       let r1: number, c1: number, r2: number, c2: number;
       if (m[3]) {
         const a = cell(m[3]);
@@ -119,6 +122,11 @@ export function findRefs(text: string): FormulaRef[] {
         if (ch === '[') depth++;
         else if (ch === ']' && --depth === 0) break;
         j++;
+      }
+      if (/^\[[1-9]\d*\]$/.test(text.slice(i, j + 1)) && !/[A-Za-z0-9_.\u0080-￿]/.test(text[i - 1] ?? '')) {
+        // [1]Sheet1:Sheet3!A1 の 3D 参照では Sheet3!A1 からも当たるので、! までの位置をすべて外部とする
+        const s = /^[^\s'!()+\-*/^&=<>,;"{}[\]%]*!/.exec(text.slice(j + 1));
+        for (let k = j + 1; k <= j + 1 + (s ? s[0].length - 1 : 0); k++) external.add(k);
       }
       i = j + 1;
       seg = i;
