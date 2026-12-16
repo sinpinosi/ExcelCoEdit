@@ -304,20 +304,31 @@ test('図形をコピー・貼り付け・Ctrl+D・Ctrl+ドラッグで複製し
   await expect(sa.locator('.shape-text')).toHaveText('Dup');
   const box0 = (await sa.first().boundingBox())!;
 
-  // Ctrl+C → Ctrl+V：同じ位置に重ねて貼られ、貼った方が選ばれる
+  // Ctrl+C → Ctrl+V：Excel と同じく、コピー元から 16px（12pt）× 回数だけ右下に貼られ、貼った方が選ばれる
   await a.keyboard.press('Control+c');
   await a.keyboard.press('Control+v');
   await expect(sa).toHaveCount(2);
   const pasted = a.locator('.shape.on');
-  expect(await pasted.boundingBox()).toEqual(box0);
+  const p1 = (await pasted.boundingBox())!;
+  expect(Math.round(p1.x - box0.x)).toBe(16);
+  expect(Math.round(p1.y - box0.y)).toBe(16);
+  expect(Math.round(p1.width)).toBe(Math.round(box0.width));
   await expect(pasted.locator('.shape-text')).toHaveText('Dup');
-
-  // Ctrl+D：少しずらして複製する
-  await a.keyboard.press('Control+d');
+  // コピー元を選び直して貼っても、回数は続く
+  await sa.first().click({ position: { x: 5, y: 5 } });
+  expect(await a.locator('.shape.on').boundingBox()).toEqual(box0);
+  await a.keyboard.press('Control+v');
   await expect(sa).toHaveCount(3);
+  const p2 = (await a.locator('.shape.on').boundingBox())!;
+  expect(Math.round(p2.x - box0.x)).toBe(32);
+  expect(Math.round(p2.y - box0.y)).toBe(32);
+
+  // Ctrl+D：選んでいる図形から少しずらして複製する
+  await a.keyboard.press('Control+d');
+  await expect(sa).toHaveCount(4);
   const d = (await a.locator('.shape.on').boundingBox())!;
-  expect(Math.round(d.x - box0.x)).toBe(16);
-  expect(Math.round(d.y - box0.y)).toBe(16);
+  expect(Math.round(d.x - p2.x)).toBe(16);
+  expect(Math.round(d.y - p2.y)).toBe(16);
 
   // Ctrl を押しながらドラッグ：元の図形は残り、離した所に複製される
   await a.mouse.move(d.x + d.width / 2, d.y + d.height / 2);
@@ -326,23 +337,30 @@ test('図形をコピー・貼り付け・Ctrl+D・Ctrl+ドラッグで複製し
   await a.mouse.move(d.x + d.width / 2 + 150, d.y + d.height / 2, { steps: 5 });
   await a.mouse.up();
   await a.keyboard.up('Control');
-  await expect(sa).toHaveCount(4);
+  await expect(sa).toHaveCount(5);
   const g = (await a.locator('.shape.on').boundingBox())!;
   expect(Math.round(g.x - d.x)).toBe(150);
   expect(Math.round(g.y - d.y)).toBe(0);
-  await expect(sb).toHaveCount(4, { timeout: 4000 });
+  await expect(sb).toHaveCount(5, { timeout: 4000 });
+
+  // 関係ない図形（Ctrl+ドラッグで増やしたもの）を選んで貼ると、その図形の左上に貼られる
+  await a.keyboard.press('Control+v');
+  await expect(sa).toHaveCount(6);
+  const q = (await a.locator('.shape.on').boundingBox())!;
+  expect(Math.round(q.x - g.x)).toBe(0);
+  expect(Math.round(q.y - g.y)).toBe(0);
 
   // Ctrl+X：選んでいる図形を消す。貼るとまた出る
   await a.keyboard.press('Control+x');
-  await expect(sa).toHaveCount(3);
-  await expect(sb).toHaveCount(3, { timeout: 4000 });
+  await expect(sa).toHaveCount(5);
+  await expect(sb).toHaveCount(5, { timeout: 4000 });
   await a.keyboard.press('Control+v');
-  await expect(sa).toHaveCount(4);
+  await expect(sa).toHaveCount(6);
 
   // セルを選んで貼ると、そのセルの左上に貼られる
   await cell(a, 'E10').click();
   await a.keyboard.press('Control+v');
-  await expect(sa).toHaveCount(5);
+  await expect(sa).toHaveCount(7);
   const e10 = (await cell(a, 'E10').boundingBox())!;
   const p = (await a.locator('.shape.on').boundingBox())!;
   expect(Math.abs(p.x - e10.x)).toBeLessThanOrEqual(1);
@@ -350,9 +368,9 @@ test('図形をコピー・貼り付け・Ctrl+D・Ctrl+ドラッグで複製し
 
   // 貼り付けは Ctrl+Z で戻せる
   await a.keyboard.press('Control+z');
-  await expect(sa).toHaveCount(4);
+  await expect(sa).toHaveCount(6);
   await a.keyboard.press('Control+z');
-  await expect(sa).toHaveCount(3);
+  await expect(sa).toHaveCount(5);
 });
 
 test('罫線のボタンで格子・枠なしを引くと B の画面にも出て、Ctrl+Z で戻る', async () => {

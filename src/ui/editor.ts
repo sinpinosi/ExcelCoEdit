@@ -172,7 +172,7 @@ const SHAPE_MENU: [ShapeKind, string][] = [
 const SHAPE_DEFAULT_PX = 96;
 /** 図形をドラッグで小さくできる限度（ピクセル） */
 const SHAPE_MIN_PX = 2;
-/** Ctrl+D で複製するときのずれ（12pt = 16px。Office の Duplicate の既定のずれ。Excel の実際の値は未確認） */
+/** Ctrl+D で複製するとき・図形を選んで貼るときのずれ（12pt = 16px。12/16 に Excel で測った） */
 const SHAPE_DUP_PX = 16;
 /** Ctrl+ドラッグで複製している途中の図形の仮の id */
 const DUP_DRAFT_ID = '__dup';
@@ -234,6 +234,11 @@ export class Editor {
   private shapeDrag: { id: string; rect: { x: number; y: number; w: number; h: number }; draft?: Shape } | null = null;
   /** コピー（切り取り）した図形と、そのときクリップボードに入れた文字（他のアプリでコピーし直したかを見分ける） */
   private shapeClip: { text: string; data: ShapeClipData } | null = null;
+  /**
+   * 図形を選んだまま続けて貼った回数と、ずらして貼る相手（コピー元とそこから貼った図形）。
+   * Excel はこれらを選んで貼ると、コピー元から 12pt × 回数だけ右下へずらす（12/16 に Excel で測った）
+   */
+  private pasteRun: { sig: string; n: number; ids: Set<string> } | null = null;
   /** 文字を入力している図形と、その入力欄 */
   private shapeEdit: { id: string; sheet: string; el: HTMLElement; box: HTMLElement } | null = null;
   /** 挿入する図形を選んで、表の上で描く位置を待っている */
@@ -3048,10 +3053,19 @@ export class Editor {
     const x = Math.max(0, Math.round(rect.x));
     const y = Math.max(0, Math.round(rect.y));
     const shape = cleanShape({ ...src, from: this.toAnchor(x, y), to: this.toAnchor(x + rect.w, y + rect.h) }, id);
-    if (!shape) return;
+    if (!shape) return null;
     await this.changeShapes([{ before: null, after: shape }]);
-    if (this.findShape(id)) this.selectShape(id);
-    else this.render();
+    if (this.findShape(id)) {
+      this.selectShape(id);
+      return id;
+    }
+    this.render();
+    return null;
+  }
+
+  /** クリップボードの図形の見分け（JSON で受け取ったものと手元の記録が同じ形になるように、clipShape を通してから比べる） */
+  private clipSig(d: ShapeClipData) {
+    return JSON.stringify(this.clipShape(JSON.stringify(d), null));
   }
 
   /** 選んでいる図形をクリップボードへ入れる（文字は他のアプリへ貼れるように text/plain にも入れる） */
@@ -3063,6 +3077,7 @@ export class Editor {
     e.clipboardData?.setData('text/plain', s.text);
     e.clipboardData?.setData(SHAPE_MIME, JSON.stringify(data));
     this.shapeClip = { text: s.text, data };
+    this.pasteRun = { sig: this.clipSig(data), n: 0, ids: new Set([s.id]) };
     // セルのコピーの記録は捨てる（後で同じ文字を貼ったとき、セルの書式を付けないように）
     this.clip = null;
   }
@@ -3098,22 +3113,31 @@ export class Editor {
   }
 
   /**
-   * 図形を貼る。セルを選んでいれば、選んだ範囲の左上のセルの左上へ（Excel と同じ）。
-   * 図形を選んでいれば、元の位置が見えていればそこへ重ねて、見えていなければ見えている所の左上へ
+   * 図形を貼る。置き場所は Excel で測った決まりに合わせる（scripts/excel-compat/measure-shape-paste.ps1、12/16）。
+   * - セルを選んでいれば、選んだ範囲の左上のセルの左上へ（回数は数えない）
+   * - コピー元か、そこから貼った図形を選んでいれば、コピー元から 12pt（16px）× 貼った回数だけ右下へ（元が画面の外でも同じ）
+   * - 関係ない図形を選んでいれば、その図形の左上へ
    */
   private async pasteShape(c: ShapeClipData) {
-    if (!this.selShape) {
+    const sig = this.clipSig(c);
+    if (this.pasteRun?.sig !== sig) this.pasteRun = { sig, n: 0, ids: new Set() };
+    const run = this.pasteRun;
+    const sel = this.selShape ? this.findShape(this.selShape) : undefined;
+    if (!sel) {
       const g = this.range();
       await this.addShapeCopy(c.shape, { ...c.rect, x: this.xOf(g.c1), y: this.yOf(g.r1) });
       return;
     }
-    const left = this.wrap.scrollLeft;
-    const top = this.wrap.scrollTop;
-    const vw = this.wrap.clientWidth - HEAD_W;
-    const vh = this.wrap.clientHeight - HEAD_H;
-    const r = c.rect;
-    const seen = r.x < left + vw && r.y < top + vh && r.x + r.w > left && r.y + r.h > top;
-    await this.addShapeCopy(c.shape, seen ? r : { ...r, x: left + 8, y: top + 8 });
+    const sr = this.shapeRect(sel);
+    // 別のタブでコピーしたものは id を知らないので、コピー元と同じ位置の図形もコピー元とみなす
+    const own = run.ids.has(sel.id) || (sr.x === c.rect.x && sr.y === c.rect.y);
+    if (!own) {
+      await this.addShapeCopy(c.shape, { ...c.rect, x: sr.x, y: sr.y });
+      return;
+    }
+    run.n++;
+    const id = await this.addShapeCopy(c.shape, { ...c.rect, x: c.rect.x + SHAPE_DUP_PX * run.n, y: c.rect.y + SHAPE_DUP_PX * run.n });
+    if (id) run.ids.add(id);
   }
 
   /** 図形を選んでいるときのキー。処理したら true（セルへは渡さない） */
