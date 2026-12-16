@@ -8,6 +8,7 @@ import {
   moveRelative,
   moveRuleAnchors,
   shiftCell,
+  shiftChartRefs,
   shiftDrawingXml,
   shiftFormula,
   shiftIndex,
@@ -179,6 +180,24 @@ describe('シートの XML', () => {
     expect(x).toContain('<xdr:row>6</xdr:row><xdr:rowOff>5</xdr:rowOff></xdr:to>');
     expect(shiftDrawingXml(d, ins(1, 1, 'col'))).toContain('<xdr:col>2</xdr:col><xdr:colOff>10</xdr:colOff>');
   });
+  it('グラフの参照（c:f・c15:f）は、操作したシートを指す所だけずらす', () => {
+    const c =
+      '<c:ser><c:tx><c:strRef><c:f>S!$B$1</c:f></c:strRef></c:tx><c:val><c:numRef><c:f>S!$B$2:$B$5</c:f></c:numRef></c:val>' +
+      '<c:cat><c:strRef><c:f>他!$A$2:$A$5</c:f></c:strRef></c:cat><c15:f>\'S\'!$C$2</c15:f><c:f>&lt;x&gt;</c:f></c:ser>';
+    const x = shiftChartRefs(c, ins(2, 2));
+    expect(x).toContain('<c:f>S!$B$1</c:f>');
+    expect(x).toContain('<c:f>S!$B$4:$B$7</c:f>');
+    expect(x).toContain('<c:f>他!$A$2:$A$5</c:f>');
+    expect(x).toContain("<c15:f>'S'!$C$4</c15:f>");
+    expect(x).toContain('<c:f>&lt;x&gt;</c:f>');
+    // 開きと閉じの接頭辞が違うものは組にしない
+    expect(shiftChartRefs('<c:f>S!$A$3</c15:f>', ins(2))).toBe('<c:f>S!$A$3</c15:f>');
+  });
+  it('属性付きの cx:f（chartex）と c15:sqref もずらす', () => {
+    const x = shiftChartRefs('<cx:f dir="row">S!$A$2:$A$4</cx:f><c15:sqref>S!$B$2</c15:sqref>', ins(2, 2));
+    expect(x).toContain('<cx:f dir="row">S!$A$4:$A$6</cx:f>');
+    expect(x).toContain('<c15:sqref>S!$B$4</c15:sqref>');
+  });
 });
 
 async function book(fn: (b: ExcelJS.Workbook) => void): Promise<Uint8Array> {
@@ -190,6 +209,13 @@ async function book(fn: (b: ExcelJS.Workbook) => void): Promise<Uint8Array> {
 }
 
 describe('ブック全体', () => {
+  it('行を挿入すると、グラフの部品の参照もずれる', async () => {
+    const zip = await JSZip.loadAsync(await book((b) => void (b.addWorksheet('S').getCell('A1').value = 1)));
+    zip.file('xl/charts/chart1.xml', '<c:chartSpace xmlns:c="x"><c:f>S!$A$1:$A$3</c:f></c:chartSpace>');
+    const out = await applyStruct(new Uint8Array(await zip.generateAsync({ type: 'uint8array' })), ins(2));
+    expect(await (await JSZip.loadAsync(out)).file('xl/charts/chart1.xml')!.async('string')).toContain('<c:f>S!$A$1:$A$4</c:f>');
+  });
+
   it('行を挿入すると、値・数式・他のシートの参照・名前・結合がずれ、開き直せる', async () => {
     const bytes = await book((b) => {
       const s = b.addWorksheet('S');

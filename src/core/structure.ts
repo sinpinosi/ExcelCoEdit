@@ -581,6 +581,19 @@ export function shiftDrawingXml(xml: string, op: StructOp): string {
   });
 }
 
+/**
+ * グラフの XML の参照（c:f・c15:f・chartEx の cx:f dir="row"、フィルタで隠した系列の c15:sqref）を付け替える。
+ * 閉じタグは開きタグと同じ名前のときだけ（後方参照はエディタで化けるので、関数の中で比べる）
+ */
+export function shiftChartRefs(xml: string, op: StructOp): string {
+  return xml.replace(/<((?:[\w.-]+:)?(?:f|sqref))((?:\s[^>]*)?)>([^<]*)<\/((?:[\w.-]+:)?(?:f|sqref))>/g, (whole, open: string, attrs: string, body: string, close: string) => {
+    if (open !== close || attrs.trimEnd().endsWith('/')) return whole;
+    const f = unesc(body);
+    const next = shiftFormula(f, undefined, op);
+    return next === f ? whole : `<${open}${attrs}>${escText(next)}</${close}>`;
+  });
+}
+
 /* ---------- ブック ---------- */
 
 const isType = (t: string, kind: string) => new RegExp(`/relationships/${kind}$`).test(t);
@@ -652,6 +665,13 @@ export async function applyStruct(bytes: Uint8Array, op: StructOp): Promise<Uint
   for (const r of rels.filter((r) => isType(r.type, 'drawing'))) {
     const xml = await zip.file(r.path)?.async('string');
     if (xml) zip.file(r.path, shiftDrawingXml(xml, op));
+  }
+  // グラフの参照（c:f。シート名の付いた式なので、どのシートのグラフでもこのシートを指す所だけ変わる）
+  for (const f of Object.values(zip.files)) {
+    if (f.dir || !/^xl\/charts\/[^/]+\.xml$/i.test(f.name)) continue;
+    const xml = await f.async('string');
+    const next = shiftChartRefs(xml, op);
+    if (next !== xml) zip.file(f.name, next);
   }
   // テーブルの範囲（行の操作のみ。列はテーブルの外だけを許しているので、ずらすだけ）
   for (const t of tables) {

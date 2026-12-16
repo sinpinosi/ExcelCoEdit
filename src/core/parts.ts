@@ -45,6 +45,30 @@ export function resolve(base: string, target: string): string {
   return parts.join('/');
 }
 
+/** 関係（rels）を指す属性の名前空間（Transitional と Strict） */
+const REF_NS = ['http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'http://purl.oclc.org/ooxml/officeDocument/relationships'];
+/** グラフ（graphicData の uri）。部品ごと残して書き戻せるのはこれだけ（SmartArt などは部品の中にも rId があり、付け替えられない） */
+export const CHART_URIS = ['http://schemas.openxmlformats.org/drawingml/2006/chart', 'http://schemas.microsoft.com/office/drawing/2014/chartex'];
+
+/**
+ * 図形のアンカーの XML の中で、関係を指す属性（r:id・r:embed・r:link・r:dm など）の値。
+ * 関係の名前空間に結んだ接頭辞（外側の宣言 outer と、アンカーの中の宣言）の属性だけを見る。引用符は " と ' のどちらも
+ */
+export function relRefs(raw: string, outer: Record<string, string>): string[] {
+  const prefixes = new Set<string>();
+  for (const [k, v] of Object.entries(outer)) if (k.startsWith('xmlns:') && REF_NS.includes(v)) prefixes.add(k.slice(6));
+  for (const m of raw.matchAll(/\sxmlns:([\w.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) if (REF_NS.includes(m[2] ?? m[3])) prefixes.add(m[1]);
+  const out: string[] = [];
+  for (const m of raw.matchAll(/\s([\w.-]+):[\w.-]+\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) if (prefixes.has(m[1]) && m[1] !== 'xmlns') out.push(m[2] ?? m[3]);
+  return out;
+}
+
+/** 部品ごと残せない図形があるときの読み取り専用の理由（readonlyParts の linkedShape と同じ文。箇所付きの文に置き換わる） */
+export const LINKED_SHAPE_MESSAGE = '画像やリンクを含む図形があり、書き戻すと壊れるおそれがあります';
+
+/** 図形のアンカーの graphicData の uri（無ければ空の配列） */
+export const graphicUris = (raw: string) => [...raw.matchAll(/<(?:[\w.-]+:)?graphicData\b[^>]*?\suri\s*=\s*(?:"([^"]*)"|'([^']*)')/g)].map((m) => m[1] ?? m[2]);
+
 /** from の部品から to の部品への相対パス */
 export function relative(from: string, to: string): string {
   const a = from.split('/').slice(0, -1);

@@ -299,12 +299,12 @@ describe('save 方式（MergeSession）', () => {
     expect(await fileVal(root, 'A2')).toBe(20);
   });
 
-  it('外でグラフが足されたブックには書かない', async () => {
+  it('外でグラフシートが足されたブックには書かない', async () => {
     const { root, sessions: [a], later } = await setupSave(1);
     await a.commit(P(1, 1), '10');
     later();
     const zip = await JSZip.loadAsync(await sampleXlsx());
-    zip.file('xl/charts/chart1.xml', '<c:chartSpace/>');
+    zip.file('xl/chartsheets/sheet1.xml', '<chartsheet/>');
     const withChart = await zip.generateAsync({ type: 'uint8array' });
     await root.write('売上.xlsx', withChart);
     expect(await a.save()).toMatchObject({ ok: false, reason: 'readonly' });

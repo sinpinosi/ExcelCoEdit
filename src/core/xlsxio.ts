@@ -83,7 +83,8 @@ export function inspect(fileName: string, bytes: Uint8Array): { error?: string; 
   const has = (re: RegExp) => names.some((n) => re.test(n));
   const reasons: string[] = [];
   if (lower.endsWith('.xlsm') || has(/^xl\/vbaProject\.bin$/i)) reasons.push('マクロ付き（.xlsm）のため、書き戻すとマクロが消えるおそれがあります');
-  if (has(/^xl\/charts\//i)) reasons.push('グラフがあり、書き戻すとグラフが消えます');
+  // シートの上のグラフは図形として部品ごと書き戻す（drawing.ts）。グラフシートは ExcelJS がシートごと落とす
+  if (has(/^xl\/chartsheets\//i)) reasons.push('グラフシートがあり、書き戻すとグラフシートが消えます');
   if (has(/^xl\/pivotTables\//i)) reasons.push('ピボットテーブルがあり、書き戻すと壊れるおそれがあります');
   if (has(/^xl\/slicers\//i) || has(/^xl\/timelines\//i)) reasons.push('スライサーがあり、書き戻すと消えます');
   // テーブルに結び付いた外部データの取り込み（クエリ）。ExcelJS は queryTable と接続を書き戻さない

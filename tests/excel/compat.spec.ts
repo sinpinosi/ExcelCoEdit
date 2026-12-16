@@ -247,7 +247,6 @@ const STRUCT_ALLOWED: { path: string; why: string }[] = [
  * 作ったファイルが Excel で修復なしに開け、除いた部品のほかは元と変わらないかを確かめる
  */
 const REMOVED_ALLOWED: { path: string; why: string }[] = [
-  { path: 'sheets[データ].shapes[金額グラフ]', why: '除いたグラフ' },
 ];
 
 test('読み取り専用の部品を除いた別名のファイルが Excel で開け、ほかは元のまま', async ({ page }) => {
@@ -275,8 +274,9 @@ test('読み取り専用の部品を除いた別名のファイルが Excel で�
   await expect(page.locator('[data-test=grid]')).toBeVisible();
   // 帯に箇所（シート名と名前）が出る
   const banner = page.locator('[data-test=remove-parts]').locator('xpath=..');
-  await expect(banner).toContainText('シート「データ」のグラフ「金額グラフ」');
   await expect(banner).toContainText('グラフシート「数量グラフ」');
+  // シートの上のグラフは部品ごと書き戻せるので、読み取り専用の理由にならない
+  await expect(banner).not.toContainText('金額グラフ');
   await expect(banner).toContainText('シート「集計」のピボットテーブル「品名別」');
 
   page.once('dialog', (d) => void d.accept());
@@ -316,8 +316,8 @@ test('読み取り専用の部品を除いた別名のファイルが Excel で�
   );
   expect(after.open, after.error).toBe(true);
   expect(diffs.filter((d) => why(d.path) === '★想定外').map((d) => d.path), `想定外の違い（${DIR}/ro-report.md）`).toEqual([]);
-  // グラフは消え、ピボットが出していた値はセルとして残る
-  expect(after.sheets.find((s: any) => s.name === 'データ').shapes.some((x: any) => x.name === '金額グラフ')).toBe(false);
+  // シートの上のグラフは残り、ピボットが出していた値はセルとして残る
+  expect(after.sheets.find((s: any) => s.name === 'データ').shapes.some((x: any) => x.name === '金額グラフ')).toBe(true);
   expect(after.sheets.find((s: any) => s.name === '集計').cells).toEqual(before.sheets.find((s: any) => s.name === '集計').cells);
   expect(after.links).toEqual(before.links);
 });

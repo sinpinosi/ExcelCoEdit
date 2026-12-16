@@ -129,10 +129,16 @@ describe('図形（drawing）', () => {
     expect(await drawingXml(await writeXlsx(loaded))).toBe('');
   });
 
-  it('別の部品を参照する図形があるファイルは読み取り専用にする', async () => {
-    const withEmbed = ELLIPSE_ANCHOR.replace('<a:prstGeom', '<a:blipFill><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="rId9"/></a:blipFill><a:prstGeom');
-    const loaded = await readXlsx('a.xlsx', await withDrawing(newBook(), [withEmbed]));
-    expect(loaded.readOnlyReasons.join()).toContain('図形');
+  it('指す部品が見つからない rId を持つ図形は、書き戻せないので読み取り専用にする（接頭辞・引用符が違っても見つける）', async () => {
+    for (const blip of [
+      '<a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="rId9"/>',
+      "<a:blip xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' rel:embed='rId9'/>",
+    ]) {
+      const withEmbed = ELLIPSE_ANCHOR.replace('<a:prstGeom', `<a:blipFill>${blip}</a:blipFill><a:prstGeom`);
+      const loaded = await readXlsx('a.xlsx', await withDrawing(newBook(), [withEmbed]));
+      expect(loaded.readOnlyReasons, blip).toHaveLength(1);
+      expect(loaded.readOnlyReasons[0]).toContain('画像やリンクを含む図形');
+    }
   });
 });
 

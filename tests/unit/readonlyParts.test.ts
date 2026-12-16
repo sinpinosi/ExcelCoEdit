@@ -2,7 +2,7 @@ import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { describe, expect, it } from 'vitest';
 import { canRemoveAll, findIssues, issueText, removedName, removeIssues } from '../../src/core/readonlyParts';
-import { readXlsx } from '../../src/core/xlsxio';
+import { readXlsx, writeXlsx } from '../../src/core/xlsxio';
 
 const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
@@ -66,27 +66,119 @@ async function withChart(): Promise<Uint8Array> {
   return await p.bytes();
 }
 
-describe('findIssues / removeIssues', () => {
-  it('グラフ：どのシートのどのグラフかを出し、除くと図形は残ってグラフだけ消える', async () => {
-    const src = await withChart();
-    const issues = await findIssues('a.xlsx', src);
-    expect(issues.map((i) => i.kind)).toEqual(['chart']);
-    expect(issues[0].where).toEqual(['シート「売上」のグラフ「グラフ 1」']);
-    expect(issueText(issues[0])).toContain('（シート「売上」のグラフ「グラフ 1」）');
-    expect(canRemoveAll(issues)).toBe(true);
+/** 名前の付いたグラフを drawing から rels でたどり、グラフの部品の場所・中身・Content_Types を返す */
+async function chartOf(bytes: Uint8Array, name: string) {
+  const zip = await JSZip.loadAsync(bytes);
+  for (const dp of Object.keys(zip.files).filter((n) => /^xl\/drawings\/drawing\d+\.xml$/.test(n))) {
+    const dr = await zip.file(dp)!.async('string');
+    const frame = dr.split('<xdr:graphicFrame').find((s) => s.includes(`name="${name}"`));
+    if (!frame) continue;
+    const rid = /<c:chart [^>]*r:id="([^"]+)"/.exec(frame)![1];
+    const rels = await zip.file(dp.replace('drawings/', 'drawings/_rels/') + '.rels')!.async('string');
+    const target = new RegExp(`Id="${rid}"[^>]*Target="\\.\\./charts/([^"]+)"`).exec(rels)?.[1];
+    expect(target, rels).toBeTruthy();
+    const path = `xl/charts/${target}`;
+    const ct = (await zip.file('[Content_Types].xml')!.async('string')).match(new RegExp(`<Override PartName="/${path}" ContentType="([^"]+)"`))?.[1] ?? '';
+    return { path, xml: await zip.file(path)!.async('string'), ct };
+  }
+  throw new Error(`グラフ「${name}」が無い`);
+}
 
-    const out = await removeIssues('a.xlsx', src);
-    expect(await findIssues('a.xlsx', out)).toEqual([]);
-    const zip = await JSZip.loadAsync(out);
-    expect(zip.file('xl/charts/chart1.xml')).toBeNull();
-    expect(await zip.file('[Content_Types].xml')!.async('string')).not.toContain('chart1.xml');
-    const dr = await zip.file('xl/drawings/drawing9.xml')!.async('string');
-    expect(dr).toContain('四角形 1');
-    expect(dr).not.toContain('graphicFrame');
-    const loaded = await readXlsx('a.xlsx', out);
-    expect(loaded.readOnlyReasons, String(Object.keys(zip.files))).toEqual([]);
+describe('findIssues / removeIssues', () => {
+  it('シートの上のグラフは読み取り専用にせず、保存してもグラフとその部品が残る', async () => {
+    const p = new Pkg(await JSZip.loadAsync(await withChart()));
+    // グラフ自身の rels が指す部品（色の設定）も一緒に残る
+    await p.add('xl/charts/chart1.xml', 'rId1', 'chartColorStyle', 'colors1.xml', 'xl/charts/colors1.xml', `${HEAD}<cs:colorStyle xmlns:cs="http://schemas.microsoft.com/office/drawing/2012/chartStyle"/>`, 'application/vnd.ms-office.chartcolorstyle+xml');
+    const src = await p.bytes();
+    expect(await findIssues('a.xlsx', src)).toEqual([]);
+    const loaded = await readXlsx('a.xlsx', src);
+    expect(loaded.readOnlyReasons).toEqual([]);
     expect(loaded.wb.sheets[0].shapes.length).toBe(1);
-    expect(loaded.wb.sheets[0].get(1, 1)?.v).toBe(10);
+    // 編集できる図形を変えても、グラフは元の重なり順のまま残る
+    loaded.wb.sheets[0].shapes[0].text = '変更';
+    const out = await writeXlsx(loaded);
+    const chart = await chartOf(out, 'グラフ 1');
+    expect(chart.xml).toBe(CHART_XML);
+    expect(chart.ct).toContain('drawingml.chart+xml');
+    const zip = await JSZip.loadAsync(out);
+    const colors = (await zip.file(chart.path.replace('charts/', 'charts/_rels/') + '.rels')!.async('string')).match(/Target="([^"]+)"/)![1];
+    expect(zip.file(`xl/charts/${colors}`)).not.toBeNull();
+    const again = await readXlsx('a.xlsx', out);
+    expect(again.readOnlyReasons).toEqual([]);
+    expect(again.wb.sheets[0].shapes[0].text).toBe('変更');
+    // 2回目の保存でも同じように残る
+    expect((await chartOf(await writeXlsx(again), 'グラフ 1')).xml).toBe(CHART_XML);
+    await new ExcelJS.Workbook().xlsx.load(out.slice().buffer as ArrayBuffer);
+  });
+
+  it('ExcelJS が書いた画像と同じ drawing にあるグラフは、重ならない rId に付け替える', async () => {
+    const PNG = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='), (c) => c.charCodeAt(0));
+    const p = await Pkg.book((b) => {
+      const img = b.addImage({ buffer: PNG.buffer as ArrayBuffer, extension: 'png' });
+      b.addWorksheet('S').addImage(img, 'F2:G4');
+    });
+    // 元のファイルでは画像を rId8・グラフを rId1 にする。保存で ExcelJS は画像を rId1 で書くので、グラフの rId1 は付け替えが要る
+    await p.edit('xl/drawings/_rels/drawing1.xml.rels', (s) => s.replace('Id="rId1"', 'Id="rId8"'));
+    await p.edit('xl/drawings/drawing1.xml', (s) => s.replace('r:embed="rId1"', 'r:embed="rId8"'));
+    await p.add('xl/drawings/drawing1.xml', 'rId1', 'chart', '../charts/chart1.xml', 'xl/charts/chart1.xml', CHART_XML, CT('drawingml.chart'));
+    await p.edit('xl/drawings/drawing1.xml', (s) => s.replace('</xdr:wsDr>', chartFrame('グラフ 1', 'rId1').replace('id="2"', 'id="9"') + '</xdr:wsDr>').replace(/<xdr:wsDr (?![^>]*xmlns:r=)/, `<xdr:wsDr xmlns:r="${R}" `));
+    expect(await p.text('xl/drawings/drawing1.xml')).toContain('r:embed="rId8"');
+    const loaded = await readXlsx('a.xlsx', await p.bytes());
+    expect(loaded.readOnlyReasons).toEqual([]);
+    const out = await writeXlsx(loaded);
+    expect((await chartOf(out, 'グラフ 1')).xml).toBe(CHART_XML);
+    const zip = await JSZip.loadAsync(out);
+    const rels = await zip.file('xl/drawings/_rels/drawing1.xml.rels')!.async('string');
+    const ids = [...rels.matchAll(/Id="([^"]+)"/g)].map((m) => m[1]);
+    expect(new Set(ids).size).toBe(ids.length);
+    const dr = await zip.file('xl/drawings/drawing1.xml')!.async('string');
+    const embed = /r:embed="([^"]+)"/.exec(dr)![1];
+    expect(rels).toMatch(new RegExp(`Id="${embed}"[^>]*Target="../media/`));
+    expect((await readXlsx('a.xlsx', out)).book.getWorksheet('S')!.getImages()).toHaveLength(1);
+  });
+
+  it('位置を固定した画像（absoluteAnchor）は、画像の部品ごと残す', async () => {
+    const PNG = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='), (c) => c.charCodeAt(0));
+    const p = await Pkg.book((b) => {
+      b.addWorksheet('S').getCell('A1').value = 1;
+    });
+    const pic = `<xdr:absoluteAnchor><xdr:pos x="0" y="0"/><xdr:ext cx="9525" cy="9525"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="4" name="固定の画像"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId3"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:absoluteAnchor>`;
+    await p.add('xl/worksheets/sheet1.xml', 'rId50', 'drawing', '../drawings/drawing1.xml', 'xl/drawings/drawing1.xml', drawingXml(pic), CT('drawing'));
+    await p.add('xl/drawings/drawing1.xml', 'rId3', 'image', '../media/fixed.png', 'xl/media/fixed.png', PNG);
+    await p.edit('[Content_Types].xml', (s) => (s.includes('Extension="png"') ? s : s.replace('</Types>', '<Default Extension="png" ContentType="image/png"/></Types>')));
+    await p.edit('xl/worksheets/sheet1.xml', (s) => s.replace('</worksheet>', '<drawing r:id="rId50"/></worksheet>'));
+    const src = await p.bytes();
+    expect(await findIssues('a.xlsx', src)).toEqual([]);
+    const loaded = await readXlsx('a.xlsx', src);
+    expect(loaded.readOnlyReasons).toEqual([]);
+    const zip = await JSZip.loadAsync(await writeXlsx(loaded));
+    const drPath = Object.keys(zip.files).find((n) => /^xl\/drawings\/drawing\d+\.xml$/.test(n))!;
+    const dr = await zip.file(drPath)!.async('string');
+    expect(dr).toContain('固定の画像');
+    const rid = /r:embed="([^"]+)"/.exec(dr)![1];
+    const rels = await zip.file(drPath.replace('drawings/', 'drawings/_rels/') + '.rels')!.async('string');
+    const target = new RegExp(`Id="${rid}"[^>]*Target="([^"]+)"`).exec(rels)![1];
+    expect(await zip.file(`xl/drawings/${target}`.replace('drawings/../', ''))!.async('uint8array')).toEqual(PNG);
+  });
+
+  it('部品ごと残せない図形（SmartArt・解けない rId）は linkedShape、ピボットグラフは chart として挙げる', async () => {
+    const kinds = async (anchors: string, extra?: (p: Pkg) => Promise<void>) => {
+      const p = await Pkg.book((b) => {
+        b.addWorksheet('S').getCell('A1').value = 1;
+      });
+      await p.add('xl/worksheets/sheet1.xml', 'rId50', 'drawing', '../drawings/drawing1.xml', 'xl/drawings/drawing1.xml', drawingXml(anchors), CT('drawing'));
+      await p.edit('xl/worksheets/sheet1.xml', (s) => s.replace('</worksheet>', '<drawing r:id="rId50"/></worksheet>'));
+      await extra?.(p);
+      return (await findIssues('a.xlsx', await p.bytes())).map((i) => [i.kind, i.where]);
+    };
+    const smartArt = chartFrame('図表 1', 'rId1').replace(`uri="${C}"`, 'uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"');
+    expect(await kinds(smartArt)).toEqual([['linkedShape', ['シート「S」の図形「図表 1」']]]);
+    // rels に無い rId
+    expect(await kinds(chartFrame('グラフ 1', 'rId7'))).toEqual([['linkedShape', ['シート「S」の図形「グラフ 1」']]]);
+    // ピボットグラフ
+    const pivotChart = `${HEAD}<c:chartSpace xmlns:c="${C}"><c:pivotSource><c:name>[a.xlsx]S!P</c:name></c:pivotSource><c:chart/></c:chartSpace>`;
+    const r = await kinds(chartFrame('グラフ 2', 'rId1'), (p) => p.add('xl/drawings/drawing1.xml', 'rId1', 'chart', '../charts/chart1.xml', 'xl/charts/chart1.xml', pivotChart, CT('drawingml.chart')));
+    expect(r).toEqual([['chart', ['シート「S」のグラフ「グラフ 2」']]]);
   });
 
   it('グラフシート：シートを外し、名前の localSheetId と activeTab を詰める', async () => {
@@ -339,20 +431,15 @@ describe('findIssues / removeIssues', () => {
     expect(xml).toContain('<conditionalFormatting sqref="A3">');
   });
 
-  it('どこからも指されていないグラフの部品も消す', async () => {
+  it('どこからも指されていないグラフの部品だけなら、読み取り専用にしない', async () => {
     const p = await Pkg.book((b) => {
       b.addWorksheet('S').getCell('A1').value = 1;
     });
     p.zip.file('xl/charts/chart3.xml', CHART_XML);
     await p.edit('[Content_Types].xml', (s) => s.replace('</Types>', `<Override PartName="/xl/charts/chart3.xml" ContentType="${CT('drawingml.chart')}"/></Types>`));
     const src = await p.bytes();
-    const issues = await findIssues('a.xlsx', src);
-    expect(issues.map((i) => [i.kind, i.where])).toEqual([['chart', ['ブック全体']]]);
-    const out = await removeIssues('a.xlsx', src);
-    expect(await findIssues('a.xlsx', out)).toEqual([]);
-    const zip = await JSZip.loadAsync(out);
-    expect(zip.file('xl/charts/chart3.xml')).toBeNull();
-    expect(await zip.file('[Content_Types].xml')!.async('string')).not.toContain('chart3.xml');
+    expect(await findIssues('a.xlsx', src)).toEqual([]);
+    expect((await readXlsx('a.xlsx', src)).readOnlyReasons).toEqual([]);
   });
 
   it('タイムライン：シートの extLst・ブックのキャッシュ・名前を外す', async () => {

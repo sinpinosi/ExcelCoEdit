@@ -84,6 +84,10 @@ try {
   $ln = $s1.Shapes.AddLine(400, 180, 500, 220); $ln.Name = '線1'
   $ov = $s1.Shapes.AddShape(9, 520, 30, 60, 40); $ov.Name = '楕円1'
   $pic = $s1.Shapes.AddPicture($png, 0, 1, 520, 100, 40, 30); $pic.Name = '画像1'
+  # シートの上のグラフ（単価表の品名と単価）。行・列の操作で系列の参照がずれるかも比べる
+  $uc = $s2.ChartObjects().Add(400, 120, 240, 150); $uc.Name = '単価グラフ'
+  $uc.Chart.ChartType = 51  # xlColumnClustered
+  $uc.Chart.SetSourceData($s2.Range('A1:B4'))
 
   # --- 他のブックへのリンク（保存後にリンク元を消し、つながっていない状態にする） ---
   $lb = $x.Workbooks.Add()

@@ -6,9 +6,9 @@
  * 外す前はルートからたどれて、外した後はたどれなくなった部品だけを zip から消す（他のツールが置いた部品は消さない）。
  */
 import JSZip from 'jszip';
-import { parseXml, readShape, relsPathOf, type XNode } from './drawing';
+import { parseXml, relsPathOf, type XNode } from './drawing';
 import { readExternalLinks } from './externalLinks';
-import { CtEditor, rawRels, relTag, relsXml, resolve, type Rel } from './parts';
+import { CHART_URIS, CtEditor, LINKED_SHAPE_MESSAGE, graphicUris, rawRels, relRefs, relTag, relsXml, resolve, type Rel } from './parts';
 
 export type IssueKind = 'macro' | 'chart' | 'pivot' | 'slicer' | 'query' | 'picture' | 'linkedShape' | 'externalLink';
 
@@ -33,7 +33,7 @@ const MESSAGES: Record<IssueKind, { message: string; effect: string }> = {
   slicer: { message: 'スライサーがあり、書き戻すと消えます', effect: 'スライサー・タイムラインを除きます' },
   query: { message: '外部データの取り込み（クエリ・接続）があり、書き戻すと消えるおそれがあります', effect: '取り込みの設定（クエリ・接続）を除きます（取り込んであった値はテーブルに残ります）' },
   picture: { message: '位置を固定した画像があり、保存すると消えるおそれがあります', effect: '位置を固定した画像を除きます' },
-  linkedShape: { message: '画像やリンクを含む図形があり、書き戻すと壊れるおそれがあります', effect: '画像やリンクを含む図形を除きます' },
+  linkedShape: { message: LINKED_SHAPE_MESSAGE, effect: '画像やリンクを含む図形を除きます' },
   externalLink: { message: '他のブックへのリンクの部品が欠けていて、書き戻すと壊れるおそれがあります', effect: '他のブックへのリンクを除き、リンクを使う数式は今の値にします' },
 };
 
@@ -139,17 +139,26 @@ async function rootRelsOf(zip: JSZip): Promise<Rel[]> {
     .map((r) => ({ id: r.attrs.Id ?? '', type: r.attrs.Type ?? '', target: r.attrs.Target ?? '', external: r.attrs.TargetMode === 'External' }));
 }
 
-/** 図形のアンカー1つの種類（取り除く対象でなければ undefined）。xlsxio の読み取り専用の判定（drawing.ts）と揃える */
-function classifyAnchor(a: XNode, raw: string): IssueKind | undefined {
-  const uri = /<(?:\w+:)?graphicData\b[^>]*\suri="([^"]*)"/.exec(raw)?.[1] ?? '';
-  if (/chart/i.test(uri)) return 'chart';
-  if (/slicer/i.test(uri)) return 'slicer';
-  const body = a.children.find((c) => !/^(from|to|pos|ext|clientData)$/.test(c.local));
-  if (body?.local === 'pic') return a.local === 'twoCellAnchor' || a.local === 'oneCellAnchor' ? undefined : 'picture';
-  // それ以外の graphicFrame は読み込み（drawing.ts）でも理由にしていないので、ここでも対象にしない
-  if (body?.local === 'graphicFrame') return undefined;
-  if (readShape(a, raw, {}, 'x')) return undefined;
-  return /\s[\w.-]+:(id|embed|link)="/.test(raw) ? 'linkedShape' : undefined;
+/**
+ * 図形のアンカー1つの種類（取り除く対象でなければ undefined）。
+ * グラフ・画像・リンク付きの図形は、読み込み（drawing.ts）で指す部品ごと残して書き戻すので対象にしない。
+ * 対象になるのは、スライサー、ピボットグラフ（ピボットを除くと指す先が無くなる）、
+ * 部品ごと残せない図形（SmartArt などグラフ以外の graphicData、指す部品が見つからない rId）
+ */
+async function classifyAnchor(book: Book, raw: string, ns: Record<string, string>, rels: Map<string, Rel & { path: string }>): Promise<IssueKind | undefined> {
+  const uris = graphicUris(raw);
+  if (uris.some((u) => /slicer/i.test(u))) return 'slicer';
+  if (uris.some((u) => !CHART_URIS.includes(u))) return 'linkedShape';
+  let pivotChart = false;
+  for (const id of relRefs(raw, ns)) {
+    const r = rels.get(id);
+    if (!r) return 'linkedShape';
+    if (r.external) continue;
+    const xml = await text(book, r.path);
+    if (xml === undefined) return 'linkedShape';
+    if (relKind(r.type) === 'chart' && /<(?:[\w.-]+:)?pivotSource\b/.test(xml)) pivotChart = true;
+  }
+  return pivotChart ? 'chart' : undefined;
 }
 
 const ANCHOR_LABEL: Partial<Record<IssueKind, string>> = { chart: 'グラフ', slicer: 'スライサー', picture: '画像', linkedShape: '図形' };
@@ -164,9 +173,11 @@ async function drawingAnchors(book: Book, sheet: SheetRef) {
     const root = parseXml(xml).children.find((c) => c.local === 'wsDr');
     if (!root) continue;
     const anchors = [];
+    const ns = Object.fromEntries(Object.entries(root.attrs).filter(([k]) => k.startsWith('xmlns:')));
+    const rels = new Map((await relsOf(book, rel.path)).map((r) => [r.id, r]));
     for (const a of root.children) {
       const raw = xml.slice(a.start, a.end);
-      const kind = classifyAnchor(a, raw);
+      const kind = await classifyAnchor(book, raw, ns, rels);
       const group = a.children.some((c) => c.local === 'grpSp');
       if (kind) anchors.push({ node: a, kind, name: /cNvPr\b[^>]*?\sname="([^"]*)"/.exec(raw)?.[1] ?? '', group });
     }
@@ -241,7 +252,7 @@ export async function findIssues(fileName: string, bytes: Uint8Array): Promise<I
     blocked.set('query', 'データモデル（Power Pivot）は取り除けないため');
   }
   // 部品の場所だけで見つかったもの（どのシートからも指されていない）
-  if (!where.has('chart') && has(/^xl\/charts\//i)) add('chart', 'ブック全体');
+  if (!where.has('chart') && has(/^xl\/chartsheets\//i)) add('chart', 'ブック全体');
   if (!where.has('pivot') && has(/^xl\/pivotTables\//i)) add('pivot', 'ブック全体');
   if (!where.has('slicer') && (has(/^xl\/slicers\//i) || has(/^xl\/timelines\//i))) add('slicer', 'ブック全体');
   if (!where.has('query') && (has(/^xl\/queryTables\//i) || has(/^xl\/connections\.xml$/i))) add('query', 'ブック全体');

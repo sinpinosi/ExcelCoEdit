@@ -6,6 +6,7 @@
  * - 画像は ExcelJS が書き戻すので触らない。保存では ExcelJS が書いた drawing に図形を足す
  */
 import JSZip from 'jszip';
+import { type ContentTypes, type Part, CHART_URIS, CtEditor, LINKED_SHAPE_MESSAGE, capture, graphicUris, place, rawRels, readCt, relRefs, relTag, relative, relsXml } from './parts';
 
 export const SHAPE_KINDS = ['rect', 'roundRect', 'wedgeRectCallout', 'wedgeRoundRectCallout'] as const;
 export type ShapeKind = (typeof SHAPE_KINDS)[number];
@@ -65,6 +66,8 @@ export interface KeptDrawing {
   ns: Record<string, string>;
   /** after は直前にあった編集できる図形の id（null は先頭）。重なり順を保つために使う */
   anchors: { xml: string; after: string | null; pic?: PicInfo }[];
+  /** 残す図形が指す部品（グラフ・画像など）。キーは元の drawing の rels の rId。書き戻すときに新しい rId に付け替える */
+  parts?: Record<string, { type: string; part?: Part; external?: string }>;
 }
 /**
  * 画像（ExcelJS が書き戻す）の元の名前（エスケープ済み）と番号。
@@ -390,7 +393,8 @@ export interface SheetDrawing {
 
 /**
  * ファイルの図形をシートごとに読む。
- * readOnly には書き戻すと壊れる図形（別の部品を参照するもの）があるときの理由を入れる
+ * readOnly には書き戻すと壊れる図形があるときの理由を入れる（他の部品を指す図形は部品ごと残す。
+ * 指す部品が見つからないものと、グラフ以外の graphicData を含むものだけが理由になる）
  */
 export async function readDrawings(bytes: Uint8Array, theme: string[]): Promise<{ sheets: Map<string, SheetDrawing>; readOnly: string[] }> {
   const sheets = new Map<string, SheetDrawing>();
@@ -398,6 +402,7 @@ export async function readDrawings(bytes: Uint8Array, theme: string[]): Promise<
   const zip = await JSZip.loadAsync(bytes);
   if (!Object.keys(zip.files).some((n) => /^xl\/drawings\/[^/]+\.xml$/.test(n))) return { sheets, readOnly: [] };
   const scheme = schemeMap(theme);
+  let ct: ContentTypes | undefined;
   for (const [name, path] of await sheetPaths(zip)) {
     const rel = (await readRels(zip, path)).find((r) => isDrawingRel(r.type));
     const xml = rel && (await zip.file(rel.path)?.async('string'));
@@ -409,20 +414,46 @@ export async function readDrawings(bytes: Uint8Array, theme: string[]): Promise<
     const shapes: Shape[] = [];
     const anchors: KeptDrawing['anchors'] = [];
     const seen = new Set<string>();
+    // 残す図形が指す部品（グラフ・画像・リンク先）。drawing の rels の rId ごとに1回だけ取っておく
+    const drawingRels = new Map((await rawRels(zip, rel.path)).map((r) => [r.id, r]));
+    const parts: NonNullable<KeptDrawing['parts']> = {};
+    // 指す部品が見つからない rId や、グラフ以外の graphicData（SmartArt など。部品の中にも rId がある）は付け替えられない。
+    // 元の rId のまま書くと ExcelJS の画像の rId と重なって壊れるので、読み取り専用にする（スライサーは readonlyParts が理由にする）
+    const keep = async (raw: string) => {
+      if (graphicUris(raw).some((u) => !CHART_URIS.includes(u) && !/slicer/i.test(u))) readOnly.add(LINKED_SHAPE_MESSAGE);
+      for (const id of relRefs(raw, ns)) {
+        const r = drawingRels.get(id);
+        if (!r) {
+          readOnly.add(LINKED_SHAPE_MESSAGE);
+          continue;
+        }
+        if (parts[r.id]) continue;
+        if (r.external) parts[r.id] = { type: r.type, external: r.target };
+        else {
+          ct ??= await readCt(zip);
+          // 別の図形・別のシートと同じ部品を指していても、それぞれに写しを持つ（書き戻しで別の名前に置く）
+          const part = await capture(zip, resolvePath(rel.path, r.target), ct, new Set());
+          if (part) parts[r.id] = { type: r.type, part };
+          else readOnly.add(LINKED_SHAPE_MESSAGE);
+        }
+      }
+    };
     for (const a of root.children) {
       const raw = xml.slice(a.start, a.end);
       const body = a.children.find((c) => !/^(from|to|pos|ext|clientData)$/.test(c.local));
-      // 画像は ExcelJS が書き戻す（twoCell・oneCell だけ。absoluteAnchor の画像は ExcelJS が読まずに落とす）
-      if (body?.local === 'pic') {
-        if (a.local === 'twoCellAnchor' || a.local === 'oneCellAnchor') {
-          const name = /cNvPr\b[^>]*?\sname="([^"]*)"/.exec(raw)?.[1] ?? '';
-          const pid = Number(/cNvPr\b[^>]*?\sid="(\d+)"/.exec(raw)?.[1] ?? 0);
-          anchors.push({ xml: '', after: shapes.at(-1)?.id ?? null, pic: { name, id: pid } });
-        } else readOnly.add('位置を固定した画像があり、保存すると消えるおそれがあります');
+      // 画像は ExcelJS が書き戻す（twoCell・oneCell だけ。absoluteAnchor の画像は ExcelJS が読まずに落とすので、元の XML ごと残す）
+      if (body?.local === 'pic' && (a.local === 'twoCellAnchor' || a.local === 'oneCellAnchor')) {
+        const name = /cNvPr\b[^>]*?\sname="([^"]*)"/.exec(raw)?.[1] ?? '';
+        const pid = Number(/cNvPr\b[^>]*?\sid="(\d+)"/.exec(raw)?.[1] ?? 0);
+        anchors.push({ xml: '', after: shapes.at(-1)?.id ?? null, pic: { name, id: pid } });
         continue;
       }
-      // グラフはファイル全体を読み取り専用にしている（xlsxio の inspect）
-      if (body?.local === 'graphicFrame') continue;
+      // グラフ（graphicFrame）・グループ・画像を含む図形などは、指す部品ごと残す
+      if (body?.local === 'graphicFrame' || body?.local === 'pic') {
+        await keep(raw);
+        anchors.push({ xml: raw, after: shapes.at(-1)?.id ?? null });
+        continue;
+      }
       // id は図形の番号（cNvPr の id）から作る。読み直しても同じ図形には同じ id が付く
       const num = /cNvPr\b[^>]*?\sid="(\d+)"/.exec(raw)?.[1] ?? '0';
       let id = `c${num}`;
@@ -433,10 +464,11 @@ export async function readDrawings(bytes: Uint8Array, theme: string[]): Promise<
         shapes.push(sh);
         continue;
       }
-      if (/\s[\w.-]+:(id|embed|link)="/.test(raw)) readOnly.add('画像やリンクを含む図形があり、書き戻すと壊れるおそれがあります');
+      await keep(raw);
       anchors.push({ xml: raw, after: shapes.at(-1)?.id ?? null });
     }
-    sheets.set(name, { shapes, ...(anchors.length ? { kept: { ns, anchors } } : {}) });
+    const kept: KeptDrawing = { ns, anchors, ...(Object.keys(parts).length ? { parts } : {}) };
+    sheets.set(name, { shapes, ...(anchors.length ? { kept } : {}) });
   }
   return { sheets, readOnly: [...readOnly] };
 }
@@ -525,7 +557,7 @@ export async function writeDrawings(bytes: Uint8Array, sheets: Map<string, Sheet
   if (!todo.length) return bytes;
   const zip = await JSZip.loadAsync(bytes);
   const paths = await sheetPaths(zip);
-  let ct = await zip.file('[Content_Types].xml')!.async('string');
+  const cte = new CtEditor(await zip.file('[Content_Types].xml')!.async('string'));
   for (const [name, d] of todo) {
     const sheetPath = paths.get(name);
     if (!sheetPath) continue;
@@ -554,7 +586,7 @@ export async function writeDrawings(bytes: Uint8Array, sheets: Map<string, Sheet
       while (zip.file(`xl/drawings/drawing${i}.xml`)) i++;
       drawingPath = `xl/drawings/drawing${i}.xml`;
       xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<xdr:wsDr xmlns:xdr="${NS_XDR}" xmlns:a="${NS_A}"></xdr:wsDr>`;
-      ct = ct.replace(/<\/Types>\s*$/, `<Override PartName="/${drawingPath}" ContentType="${DRAWING_CT}"/></Types>`);
+      cte.override(drawingPath, DRAWING_CT);
       let n = 1;
       while (rels.some((r) => r.id === `rId${n}`)) n++;
       const rid = `rId${n}`;
@@ -570,6 +602,7 @@ export async function writeDrawings(bytes: Uint8Array, sheets: Map<string, Sheet
       zip.file(sheetPath, addDrawingTag(await zip.file(sheetPath)!.async('string'), rid));
     }
     xml = addNamespaces(xml, { 'xmlns:xdr': NS_XDR, 'xmlns:a': NS_A, ...(d.kept?.ns ?? {}) });
+    const ridMap = await placeKeptParts(zip, drawingPath, d.kept?.parts, cte);
     // 図形の番号（cNvPr の id）は drawing の中で重ならないようにする
     // xml に残っている画像（数が合わず ExcelJS の番号 1〜n のまま）の番号は、ほかを決めてから付け直す
     const used = new Set([...kept.map((a) => a.xml), ...(pics ?? [])].flatMap((x) => [...x.matchAll(/cNvPr\b[^>]*?\sid="(\d+)"/g)]).map((m) => Number(m[1])));
@@ -603,7 +636,7 @@ export async function writeDrawings(bytes: Uint8Array, sheets: Map<string, Sheet
     });
     // 残す図形・画像は元の重なり順の位置に戻す（直前の図形が消されていたら最後に置く）
     let picIdx = 0;
-    const keptXml = kept.map((k) => (k.pic ? (pics?.[picIdx++] ?? '') : k.xml));
+    const keptXml = kept.map((k) => (k.pic ? (pics?.[picIdx++] ?? '') : renameRids(k.xml, ridMap)));
     const ids = new Set(d.shapes.map((s) => s.id));
     const keptAfter = (id: string | null) => kept.flatMap((k, i) => (k.after === id ? [keptXml[i]] : []));
     const anchors = [
@@ -618,8 +651,43 @@ export async function writeDrawings(bytes: Uint8Array, sheets: Map<string, Sheet
     xml = xml.slice(0, close) + anchors.join('') + xml.slice(close);
     zip.file(drawingPath, xml);
   }
-  zip.file('[Content_Types].xml', ct);
+  zip.file('[Content_Types].xml', cte.xml);
   return new Uint8Array(await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' }));
+}
+
+/**
+ * 残す図形が指す部品を書き込み、drawing の rels に足す。元の rId → 新しい rId を返す。
+ * drawing の rels には ExcelJS が書いた画像の rId があるので、重ならない番号を付け直す
+ */
+async function placeKeptParts(zip: JSZip, drawingPath: string, parts: KeptDrawing['parts'], cte: CtEditor): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  if (!parts || !Object.keys(parts).length) return map;
+  const used = new Set((await rawRels(zip, drawingPath)).map((r) => r.id));
+  const items: string[] = [];
+  for (const [rid, p] of Object.entries(parts)) {
+    let n = 1;
+    while (used.has(`rId${n}`)) n++;
+    const id = `rId${n}`;
+    used.add(id);
+    map.set(rid, id);
+    if (p.part) items.push(relTag(id, p.type, relative(drawingPath, place(zip, p.part, cte))));
+    else items.push(relTag(id, p.type, p.external ?? '', true));
+  }
+  const rp = relsPathOf(drawingPath);
+  const old = await zip.file(rp)?.async('string');
+  zip.file(rp, old ? old.replace(/<\/Relationships>\s*$/, `${items.join('')}</Relationships>`) : relsXml(items));
+  return map;
+}
+
+/** 図形の XML の中の rId（r:id・r:embed など、名前空間の付いた属性の値）を付け替える */
+export function renameRids(xml: string, map: Map<string, string>): string {
+  if (!map.size) return xml;
+  return xml.replace(/(\s[\w.-]+:[\w.-]+\s*=\s*)(?:"([^"]*)"|'([^']*)')/g, (m, p: string, dq: string | undefined, sq: string | undefined) => {
+    if (p.trimStart().startsWith('xmlns:')) return m;
+    const n = map.get(dq ?? sq ?? '');
+    const q = dq === undefined ? "'" : '"';
+    return n === undefined ? m : p + q + n + q;
+  });
 }
 
 /**

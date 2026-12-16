@@ -62,6 +62,8 @@ try {
             name = $p.Name; type = $p.Type; auto = (Safe { $p.AutoShapeType })
             left = [math]::Round($p.Left, 1); top = [math]::Round($p.Top, 1); w = [math]::Round($p.Width, 1); h = [math]::Round($p.Height, 1)
             text = (Safe { $p.TextFrame2.TextRange.Text })
+            # グラフ（3 = msoChart）は系列の式（=SERIES(...)）を比べる。行・列の操作で参照がずれるかを見る
+            series = $(if ($p.Type -eq 3) { @(Safe { $sc = $p.Chart.SeriesCollection(); for ($i = 1; $i -le $sc.Count; $i++) { $sc.Item($i).Formula } }) } else { $null })
           }
         })
       $sheets += $sh
