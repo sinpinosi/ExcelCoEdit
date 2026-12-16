@@ -37,6 +37,10 @@ describe('findRefs', () => {
     expect(pick('=SUM(Sheet2!A1:Sheet2!B2)')).toEqual([{ s: 'Sheet2!A1:Sheet2!B2', sheet: 'Sheet2', box: [1, 1, 2, 2] }]);
     expect(pick(`='a"b'!A1+B2`).map((r) => r.s)).toEqual([`'a"b'!A1`, 'B2']);
     expect(pick('=Tbl1[Col]+A1').map((r) => r.s)).toEqual(['A1']);
+    // 列名がセル番地に見えても […] の中は参照ではない（入れ子・' の印も）
+    expect(pick('=Table1[@Q1]*2+B2').map((r) => r.s)).toEqual(['B2']);
+    expect(pick('=SUM(Table1[[#This Row],[Q1]:[Q2]])+C3').map((r) => r.s)).toEqual(['C3']);
+    expect(pick("=Table1[A'[1']]+D4").map((r) => r.s)).toEqual(['D4']);
   });
   it('入力の途中（A1: まで）でも A1 は参照', () => {
     expect(pick('=SUM(A1:').map((r) => r.s)).toEqual(['A1']);

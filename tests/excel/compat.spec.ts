@@ -147,3 +147,87 @@ test('Excel で作ったファイルをツールで編集・保存しても Exce
   expect(vAfter).toEqual(expect.arrayContaining(vBefore));
   expect(vAfter).toContain('G5:3:=単価表!$A$1:$A$4');
 });
+
+/**
+ * 行・列の挿入・削除。単価表（データ!C 列の VLOOKUP・G4 の入力規則・名前・テーブル 区分表 が絡む）で、
+ * Excel（COM）が同じ操作をした結果（struct-ops.ps1）とツールの結果を比べる。
+ * データシートはメモがあるのでツールは断る（それも確かめる）
+ */
+const STRUCT_OPS = [
+  { axis: 'row', at: 1, n: 2 }, // 先頭に 2 行（参照・テーブル・入力規則のマスタが下へずれる）
+  { axis: 'row', at: 4, n: -1 }, // 元の 2 行目（みかん・テーブルの 甲）を削除（参照範囲・テーブルが縮む）
+  { axis: 'col', at: 1, n: 1 }, // 先頭に 1 列（VLOOKUP の範囲が右へ）
+  { axis: 'col', at: 4, n: -1 }, // 元の C 列（空）を削除（テーブルが左へ）
+] as const;
+
+test('行・列の挿入・削除が Excel で同じ操作をした結果と同じになる', async ({ page }) => {
+  mkdirSync(DIR, { recursive: true });
+  const src = join(DIR, 'struct-source.xlsx');
+  const expected = join(DIR, 'struct-excel.xlsx');
+  const out = join(DIR, 'struct-saved.xlsx');
+  ps('make-source.ps1', '-Out', src);
+  ps('struct-ops.ps1', '-Path', src, '-Out', expected, '-Ops', STRUCT_OPS.map((o) => `${o.axis}:${o.at}:${o.n}`).join(','));
+  const want = dump(expected, join(DIR, 'struct-excel.json'));
+  expect(want.open).toBe(true);
+
+  await page.goto('/coedit.html');
+  const folder = 'compat-struct-' + Date.now();
+  await page.evaluate(
+    async ({ folder, b64, file }) => {
+      const root = await navigator.storage.getDirectory();
+      const dir = await root.getDirectoryHandle(folder, { create: true });
+      const w = await (await dir.getFileHandle(file, { create: true })).createWritable();
+      await w.write(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)));
+      await w.close();
+      await (window as any).coeditTest.openFolder(dir, file, '確認', { mode: 'save', autosaveMinutes: 0 });
+    },
+    { folder, b64: readFileSync(src).toString('base64'), file: FILE },
+  );
+  await expect(page.locator('[data-test=grid]')).toBeVisible();
+
+  const res = await page.evaluate(async (ops) => {
+    const s = (window as any).coeditTest.session;
+    const refused = await s.structure({ sheet: 'データ', axis: 'row', at: 1, n: 1 });
+    const results = [];
+    for (const o of ops) results.push(await s.structure({ sheet: '単価表', ...o }));
+    return { refused, results };
+  }, STRUCT_OPS as unknown as { axis: string; at: number; n: number }[]);
+  expect(res.refused.ok).toBe(false);
+  for (const r of res.results) expect(r.ok, JSON.stringify(r)).toBe(true);
+
+  const b64 = await page.evaluate(
+    async ({ folder, file }) => {
+      const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle(folder);
+      const bytes = new Uint8Array(await (await (await dir.getFileHandle(file)).getFile()).arrayBuffer());
+      let s = '';
+      for (const x of bytes) s += String.fromCharCode(x);
+      return btoa(s);
+    },
+    { folder, file: FILE },
+  );
+  writeFileSync(out, Buffer.from(b64, 'base64'));
+  const got = dump(out, join(DIR, 'struct-saved.json'));
+
+  const diffs = diffDumps(want, got) as { path: string; before: unknown; after: unknown }[];
+  const why = (p: string) => STRUCT_ALLOWED.find((a) => p.startsWith(a.path))?.why ?? '★想定外';
+  writeFileSync(
+    join(DIR, 'struct-report.md'),
+    [
+      '# 行・列の挿入・削除の互換チェック',
+      '',
+      `- 操作（単価表）: ${STRUCT_OPS.map((o) => `${o.axis} ${o.at} ${o.n > 0 ? '挿入' : '削除'} ${Math.abs(o.n)}`).join(' → ')}`,
+      `- ツールの結果を Excel で開けた: ${got.open ? 'はい' : `いいえ（${got.error}）`}`,
+      '',
+      '| 区分 | 場所 | Excel で操作 | ツールで操作 |',
+      '|---|---|---|---|',
+      ...diffs.map((d) => `| ${why(d.path)} | ${d.path} | ${JSON.stringify(d.before) ?? ''} | ${JSON.stringify(d.after) ?? ''} |`),
+    ].join('\n') + '\n',
+  );
+  expect(got.open, got.error).toBe(true);
+  expect(diffs.filter((d) => why(d.path) === '★想定外').map((d) => d.path), `想定外の違い（${DIR}/struct-report.md）`).toEqual([]);
+});
+
+/** Excel と違うが許すもの（理由も書く） */
+const STRUCT_ALLOWED: { path: string; why: string }[] = [
+  { path: 'sheets[データ].shapes[Comment 1]', why: 'ExcelJS がコメントの吹き出し（vml）を書き直すため（上の互換チェックと同じ）' },
+];

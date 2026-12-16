@@ -45,7 +45,8 @@ function counted(d: MemDir, log: string[]): MemDir {
       const v = Reflect.get(target, prop, recv);
       if (typeof v !== 'function') return v;
       return (...args: unknown[]) => {
-        log.push(String(prop));
+        // 作らずに覗く getDir は読むだけなので分けて残す
+        log.push(prop === 'getDir' && args[1] === false ? 'peekDir' : String(prop));
         const r = v.apply(target, args);
         // getDir で返るフォルダも数える
         return prop === 'getDir' ? (r as Promise<MemDir>).then((x) => counted(x, log)) : r;

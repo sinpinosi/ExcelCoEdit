@@ -350,12 +350,12 @@ function resolvePath(base: string, target: string): string {
   }
   return parts.join('/');
 }
-const relsPathOf = (part: string) => {
+export const relsPathOf = (part: string) => {
   const i = part.lastIndexOf('/');
   return `${part.slice(0, i)}/_rels/${part.slice(i + 1)}.rels`;
 };
 
-async function readRels(zip: JSZip, part: string): Promise<{ id: string; type: string; target: string; path: string }[]> {
+export async function readRels(zip: JSZip, part: string): Promise<{ id: string; type: string; target: string; path: string }[]> {
   const f = zip.file(relsPathOf(part));
   if (!f) return [];
   return parseXml(await f.async('string'))

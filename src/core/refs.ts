@@ -47,7 +47,8 @@ export function findRefs(text: string): FormulaRef[] {
   let i = 1;
   let seg = 1;
   const scan = (from: number, to: number) => {
-    const part = text.slice(from, to);
+    // 区切りの 1 文字（" か [）も含めて見る：REF の後ろの (?!…[) で表の名前を外すため（" や [ は参照の一部にならない）
+    const part = text.slice(from, to + 1);
     REF.lastIndex = 0;
     for (let m = REF.exec(part); m; m = REF.exec(part)) {
       const sheet = m[1] !== undefined ? m[1].replace(/''/g, "'") : m[2];
@@ -101,6 +102,26 @@ export function findRefs(text: string): FormulaRef[] {
         j++;
       }
       i = j + 1;
+      continue;
+    }
+    // 構造化参照（Table1[@Q1]・Table1[[#This Row],[Q1]]）の […] の中も参照として見ない。
+    // 入れ子を数え、' は次の 1 文字をそのまま使う印（列名の [ ] ' # を書くため）
+    if (text[i] === '[') {
+      scan(seg, i);
+      let depth = 0;
+      let j = i;
+      while (j < text.length) {
+        const ch = text[j];
+        if (ch === "'") {
+          j += 2;
+          continue;
+        }
+        if (ch === '[') depth++;
+        else if (ch === ']' && --depth === 0) break;
+        j++;
+      }
+      i = j + 1;
+      seg = i;
       continue;
     }
     i++;

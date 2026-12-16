@@ -1412,3 +1412,10 @@ body.row-resizing * {
 .find-panel .find-list tr.on {
   background: var(--head-on);
 }
+.head-menu .dv-item.off {
+  color: #999;
+  cursor: default;
+}
+.head-menu .dv-item.off:hover {
+  background: none;
+}

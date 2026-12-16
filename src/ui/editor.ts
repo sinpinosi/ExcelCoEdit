@@ -36,6 +36,7 @@ import { chooseConflicts } from './mergeDialog';
 import { editRule } from './validationDialog';
 import { type FindActions, FindPanel, type FindRequest, type FindRow } from './findDialog';
 import { type FindHit, type Matcher, compileFind, findAll, inputText, isShapeHit, nextHit, replaceInput, sameHit } from '../core/find';
+import { type StructOp, shiftCell } from '../core/structure';
 import { type Validation, listItems, ruleAt, ruleFullSig, ruleIn, rulesForRange } from '../core/validation';
 
 const ROW_H = 22;
@@ -305,6 +306,10 @@ export class Editor {
   private fltMenu!: HTMLElement;
   /** 入力規則のプルダウンの一覧 */
   private dvMenu!: HTMLElement;
+  /** 行・列見出しの右クリックで出す、挿入・削除のメニュー */
+  private headMenu!: HTMLElement;
+  /** 行・列を挿入・削除している途中（終わるまで表の操作を止める） */
+  private structBusy = false;
   private findPanel!: FindPanel;
   /** ■をドラッグしている間の、埋める先の範囲（点線で見せる） */
   private fillPreview: Merge | null = null;
@@ -385,6 +390,7 @@ export class Editor {
         confirm(`${detail}\n他の人の保存が途中で失敗したおそれがあります。この画面の内容で上書きしますか？\n（壊れたファイルは控えに残します。この画面で読み込んだ後の他の人の変更は入りません）`);
       session.onReload = () => this.reloadBook();
     }
+    session.onStruct = (ops, mine) => this.afterStruct(ops, mine);
     session.onAutoSaved = (r) => {
       if (r.ok || r.reason === 'nothing') this.unsaved = this.stillUnsaved();
       this.toastPulled(r);
@@ -408,6 +414,7 @@ export class Editor {
     const t = e.target as HTMLElement;
     if (this.fltMenu && !this.fltMenu.hidden && !this.fltMenu.contains(t) && !t.classList?.contains('flt-btn')) this.fltMenu.hidden = true;
     if (this.dvMenu && !this.dvMenu.hidden && !this.dvMenu.contains(t) && !t.classList?.contains('dv-btn')) this.dvMenu.hidden = true;
+    if (this.headMenu && !this.headMenu.hidden && !this.headMenu.contains(t)) this.headMenu.hidden = true;
     if (this.shapeMenu && !this.shapeMenu.hidden && !this.shapeMenu.contains(t) && !t.closest?.('.shape-insert')) this.shapeMenu.hidden = true;
     if (this.borderMenu && !this.borderMenu.hidden && !this.borderMenu.contains(t) && !t.closest?.('.border-split .drop')) this.borderMenu.hidden = true;
     if (!this.palette || this.palette.hidden) return;
@@ -420,7 +427,7 @@ export class Editor {
     if (!(e.ctrlKey || e.metaKey) || e.altKey || e.key.toLowerCase() !== 's') return;
     // 選ぶ画面を開いている間も、ブラウザの「ページを保存」は出さない
     e.preventDefault();
-    if (document.querySelector('.merge-back')) return;
+    if (document.querySelector('.merge-back') || this.structBusy) return;
     void this.save(false);
   };
 
@@ -506,6 +513,7 @@ export class Editor {
         <div class="border-menu" data-test="border-menu" hidden></div>
         <div class="flt-menu" data-test="flt-menu" hidden></div>
         <div class="dv-menu" data-test="dv-menu" tabindex="-1" hidden></div>
+        <div class="dv-menu head-menu" data-test="head-menu" tabindex="-1" hidden></div>
         <div class="banner" data-test="banner" hidden></div>
         <div class="formula-bar">
           <span class="addr" data-test="addr"></span>
@@ -540,7 +548,8 @@ export class Editor {
     this.shapeMenu = q('.shape-menu');
     this.borderMenu = q('.border-menu');
     this.fltMenu = q('.flt-menu');
-    this.dvMenu = q('.dv-menu');
+    this.dvMenu = q('.dv-menu:not(.head-menu)');
+    this.headMenu = q('.head-menu');
     this.buildFmtBar();
     this.findPanel = new FindPanel(this.findActions());
     q('.editor').append(this.findPanel.el);
@@ -549,6 +558,7 @@ export class Editor {
     this.wrap.addEventListener('scroll', () => this.render());
     window.addEventListener('resize', () => this.render());
     this.layer.addEventListener('mousedown', (e) => this.onMouseDown(e));
+    this.layer.addEventListener('contextmenu', (e) => this.onHeadMenu(e));
     // 列見出しの境目の上では、幅を変えられる形のカーソルにする
     this.layer.addEventListener('mousemove', (e) => {
       if (e.buttons) return;
@@ -1142,7 +1152,7 @@ export class Editor {
     });
     this.saveBtn.disabled = this.saving || s.readOnlyReasons.length > 0;
     const dirty = s instanceof MergeSession ? `未保存の変更 ${s.unsavedCount} 個` : '未保存の変更あり';
-    this.status.textContent = this.saving ? '保存中…' : this.unsaved ? dirty : '保存済み';
+    this.status.textContent = this.structBusy ? '行・列を挿入・削除しています…' : this.saving ? '保存中…' : this.unsaved ? dirty : '保存済み';
     this.status.className = 'status' + (this.unsaved ? ' dirty' : '');
   }
 
@@ -1398,6 +1408,155 @@ export class Editor {
     window.addEventListener('mouseup', up);
   }
 
+  /* ---------- 行・列の挿入・削除 ---------- */
+
+  /** 行・列見出しの右クリック：挿入・削除のメニューを出す（Excel と同じく、選んでいる行・列の数だけ） */
+  private onHeadMenu(e: MouseEvent) {
+    const rect = this.wrap.getBoundingClientRect();
+    const onRow = e.clientX - rect.left < HEAD_W;
+    const onCol = e.clientY - rect.top < HEAD_H;
+    // 見出しの外・左上の角は、ブラウザのメニューのまま
+    if (onRow === onCol) return;
+    e.preventDefault();
+    if (this.structBusy || this.inserting) return;
+    if (this.edit) void this.finishEdit(true);
+    if (this.shapeEdit) this.closeShapeText(true);
+    if (this.selShape) this.selectShape(null);
+    this.wrap.focus();
+    const axis: 'row' | 'col' = onRow ? 'row' : 'col';
+    const p = this.hitNear(e);
+    const i = axis === 'row' ? p.row : p.col;
+    const g = this.range();
+    const allCols = g.c1 === 1 && g.c2 === MAX_COL;
+    const allRows = g.r1 === 1 && g.r2 === MAX_ROW;
+    // 行（列）をまるごと選んでいて、押した行（列）がその中なら、選んでいる分。そうでなければ押した1本を選び直す
+    const whole = axis === 'row' ? allCols && !allRows : allRows && !allCols;
+    let a = axis === 'row' ? g.r1 : g.c1;
+    let b = axis === 'row' ? g.r2 : g.c2;
+    if (!whole || i < a || i > b) {
+      if (axis === 'row') this.selectBlock({ row: i, col: 1 }, { row: i, col: MAX_COL });
+      else this.selectBlock({ row: 1, col: i }, { row: MAX_ROW, col: i });
+      a = b = i;
+    }
+    const n = b - a + 1;
+    const name = (k: number) => (axis === 'row' ? String(k) : colToName(k));
+    const span = n === 1 ? name(a) : `${name(a)}〜${name(b)}`;
+    const unit = axis === 'row' ? '行' : '列';
+    const items: { label: string; op: StructOp; ask?: string }[] = [
+      { label: `${axis === 'row' ? '上' : '左'}に ${n} ${unit}挿入`, op: { sheet: this.sheet.name, axis, at: a, n } },
+      {
+        label: `${unit} ${span} を削除`,
+        op: { sheet: this.sheet.name, axis, at: a, n: -n },
+        ask: `${unit} ${span} を削除します。よろしいですか？\n（他の人の画面にも反映されます。元に戻す（Ctrl+Z）では戻せません）`,
+      },
+    ];
+    const ro = this.session.readOnlyReasons.length > 0;
+    const m = this.headMenu;
+    m.innerHTML = items
+      .map((it, k) => `<div class="dv-item${ro ? ' off' : ''}" data-k="${k}" data-test="head-item"${ro ? ' title="読み取り専用のため変更できません"' : ''}>${esc(it.label)}</div>`)
+      .join('');
+    const close = () => {
+      m.hidden = true;
+      this.wrap.focus();
+    };
+    m.onmousedown = (ev) => ev.preventDefault();
+    m.onclick = (ev) => {
+      const d = (ev.target as HTMLElement).closest<HTMLElement>('.dv-item');
+      if (!d) return;
+      close();
+      const it = items[Number(d.dataset.k)];
+      if (!it || ro) return;
+      if (it.ask && !confirm(it.ask)) return;
+      void this.runStruct(it.op);
+    };
+    m.onkeydown = (ev) => {
+      ev.stopPropagation();
+      if (ev.key === 'Escape' || ev.key === 'Tab') {
+        ev.preventDefault();
+        close();
+      }
+    };
+    const host = (m.parentElement ?? this.el).getBoundingClientRect();
+    m.style.minWidth = '160px';
+    m.hidden = false;
+    m.style.left = `${Math.max(4, Math.min(e.clientX - host.left, host.width - m.offsetWidth - 4))}px`;
+    m.style.top = `${e.clientY - host.top + 2}px`;
+    m.focus();
+  }
+
+  /** 行・列を挿入・削除する。終わるまで表の操作を止める（画面の付け替えは onStruct で行う） */
+  private async runStruct(op: StructOp) {
+    if (this.structBusy || this.saving) return;
+    if (this.edit) await this.finishEdit(true);
+    if (this.shapeEdit) {
+      this.closeShapeText(true);
+      await this.settled();
+    }
+    const root = this.el.querySelector<HTMLElement>('.editor');
+    this.structBusy = true;
+    if (root) root.inert = true;
+    this.refreshStatus();
+    try {
+      const r = await this.session.structure(op);
+      if (r.ok) {
+        const what = `${op.axis === 'row' ? '行' : '列'}を${op.n > 0 ? '挿入' : '削除'}しました`;
+        this.toast(r.backup ? `${what}（控え：${r.backup}）` : what, 3000);
+      } else if (r.reason === 'busy') {
+        this.toast(r.detail ? `${r.detail}。少し待ってからもう一度行ってください` : '他の人が保存中です。少し待ってからもう一度行ってください', 5000);
+      } else if (r.reason !== 'nothing') {
+        this.toast(r.detail ?? `${op.axis === 'row' ? '行' : '列'}を${op.n > 0 ? '挿入' : '削除'}できませんでした`, 6000);
+      }
+    } catch (e) {
+      this.toast(`${op.axis === 'row' ? '行' : '列'}を${op.n > 0 ? '挿入' : '削除'}できませんでした：${(e as Error).message ?? e}`, 6000);
+    } finally {
+      this.structBusy = false;
+      if (root) root.inert = false;
+      this.unsaved = this.session instanceof MergeSession ? this.session.unsavedCount > 0 : await this.session.hasUnsaved().catch(() => this.unsaved);
+      this.refreshStatus();
+      this.wrap.focus();
+    }
+  }
+
+  /**
+   * 自分か他の人が行・列を挿入・削除して、ブックを読み直した。
+   * 入力中の内容と元に戻す履歴は位置がずれるので捨て、選択は新しい位置へ移す（ops が空なら位置は分からないのでそのまま）
+   */
+  private afterStruct(ops: StructOp[], own?: StructOp) {
+    const mine = this.structBusy;
+    const hadEdit = !!this.edit || !!this.shapeEdit;
+    this.cancelEdit();
+    if (this.shapeEdit) this.closeShapeText(false);
+    this.undoStack = [];
+    this.redoStack = [];
+    this.dvMenu.hidden = true;
+    this.headMenu.hidden = true;
+    if (this.fltMenu) this.fltMenu.hidden = true;
+    const sheet = this.sheet.name;
+    // 自分の挿入では選択を動かさない（Excel と同じ）。書けた自分の操作だけを見分ける（他の人の同じ操作は動かす）
+    let skip = own && own.n > 0 ? own : undefined;
+    for (const op of ops) {
+      if (skip && op.sheet === skip.sheet && op.axis === skip.axis && op.at === skip.at && op.n === skip.n) {
+        skip = undefined;
+        continue;
+      }
+      const key = op.axis;
+      const max = key === 'row' ? MAX_ROW : MAX_COL;
+      // 消えた所にあった選択は、消した所の始まりへ寄せる
+      const move = (q: { row: number; col: number }) => shiftCell(op, sheet, q.row, q.col) ?? { ...q, [key]: Math.min(op.at, max) };
+      this.sel = move(this.sel);
+      // 行（列）をまるごと選んでいるときの端（1・最大）は動かさない
+      const lo = Math.min(this.anchor[key], this.ext[key]);
+      const hi = Math.max(this.anchor[key], this.ext[key]);
+      if (!(lo === 1 && hi === max)) {
+        this.anchor = move(this.anchor);
+        this.ext = move(this.ext);
+      }
+    }
+    this.reloadBook();
+    this.refreshTools();
+    if (!mine) this.toast(hadEdit ? '他の人が行・列を挿入・削除したため、入力中の内容を取り消しました' : '他の人が行・列を挿入・削除しました', hadEdit ? 6000 : 4000);
+  }
+
   /* ---------- 列の幅 ---------- */
 
   /** 列見出しの境目の上なら、その境目の左の列の番号（境目でなければ 0） */
@@ -1647,7 +1806,7 @@ export class Editor {
   }
 
   private onMouseDown(e: MouseEvent) {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || this.structBusy) return;
     const fb = e.target as HTMLElement;
     // 図形の文字の入力欄の中は、文字のカーソルを動かすだけ
     if (fb.closest?.('.shape-edit')) return;

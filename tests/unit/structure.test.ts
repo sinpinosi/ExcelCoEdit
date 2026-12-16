@@ -1,0 +1,306 @@
+import ExcelJS from 'exceljs';
+import JSZip from 'jszip';
+import { describe, expect, it } from 'vitest';
+import { readXlsx, writeXlsx } from '../../src/core/xlsxio';
+import {
+  StructError,
+  applyStruct,
+  moveRelative,
+  moveRuleAnchors,
+  shiftCell,
+  shiftDrawingXml,
+  shiftFormula,
+  shiftIndex,
+  shiftInput,
+  shiftRule,
+  shiftShape,
+  shiftSpan,
+  shiftSqref,
+  shiftTargetSheet,
+  type StructOp,
+} from '../../src/core/structure';
+
+const ins = (at: number, n = 1, axis: 'row' | 'col' = 'row', sheet = 'S'): StructOp => ({ sheet, axis, at, n });
+const del = (at: number, n = 1, axis: 'row' | 'col' = 'row', sheet = 'S'): StructOp => ({ sheet, axis, at, n: -n });
+
+describe('番号の付け替え', () => {
+  it('挿入・削除で1本の番号がずれる', () => {
+    expect(shiftIndex(2, ins(3))).toBe(2);
+    expect(shiftIndex(3, ins(3, 2))).toBe(5);
+    expect(shiftIndex(3, del(3, 2))).toBeNull();
+    expect(shiftIndex(4, del(3, 2))).toBeNull();
+    expect(shiftIndex(5, del(3, 2))).toBe(3);
+    expect(shiftIndex(1048576, ins(1))).toBeNull();
+  });
+  it('範囲は伸び縮みし、全部消えたら null', () => {
+    expect(shiftSpan(2, 5, ins(3))).toEqual([2, 6]);
+    expect(shiftSpan(2, 5, ins(2))).toEqual([3, 6]);
+    expect(shiftSpan(2, 5, del(3, 2))).toEqual([2, 3]);
+    expect(shiftSpan(3, 4, del(3, 2))).toBeNull();
+    expect(shiftSpan(4, 8, del(3, 2))).toEqual([3, 6]);
+    expect(shiftSpan(1, 1048576, ins(3))).toEqual([1, 1048576]);
+  });
+  it('sqref', () => {
+    expect(shiftSqref('A1:B2 D5', ins(2))).toBe('A1:B3 D6');
+    expect(shiftSqref('A2 C5', del(2))).toBe('C4');
+    expect(shiftSqref('B1:D1', del(2, 2, 'col'))).toBe('B1');
+  });
+});
+
+describe('数式', () => {
+  it('同じシートの参照（$ やシート名を保つ）', () => {
+    expect(shiftFormula('SUM(A1:A10)+$B$5', 'S', ins(3))).toBe('SUM(A1:A11)+$B$6');
+    expect(shiftFormula('A5*2', 'S', del(5))).toBe('#REF!*2');
+    expect(shiftFormula('SUM(A1:A10)', 'S', del(3, 2))).toBe('SUM(A1:A8)');
+    expect(shiftFormula('C1+$D2', 'S', ins(2, 1, 'col'))).toBe('D1+$E2');
+  });
+  it('他のシートの数式は、そのシートを指す参照だけ変える', () => {
+    expect(shiftFormula('S!A5+A5', 'T', ins(1))).toBe('S!A6+A5');
+    expect(shiftFormula("'S'!$A$5:$A$9", 'T', del(5))).toBe("'S'!$A$5:$A$8");
+    expect(shiftFormula('S!A5', 'T', del(5))).toBe('S!#REF!');
+    expect(shiftFormula('S!A5', undefined, ins(1))).toBe('S!A6');
+  });
+  it('行・列まるごとの参照', () => {
+    expect(shiftFormula('SUM(A:A)', 'S', ins(1))).toBe('SUM(A:A)');
+    expect(shiftFormula('SUM(B:C)', 'S', ins(1, 1, 'col'))).toBe('SUM(C:D)');
+    expect(shiftFormula('SUM($2:$4)', 'S', ins(1))).toBe('SUM($3:$5)');
+  });
+  it('文字列の中は変えない', () => {
+    expect(shiftFormula('"A5"&A5', 'S', ins(1))).toBe('"A5"&A6');
+  });
+  it('構造化参照の […] の中は変えない', () => {
+    expect(shiftFormula('Table1[@Q1]*2+B2', 'S', ins(1, 1, 'col'))).toBe('Table1[@Q1]*2+C2');
+  });
+  it('入力の文字・セル', () => {
+    expect(shiftInput(ins(1), 'S', '=A1')).toBe('=A2');
+    expect(shiftInput(ins(1), 'S', 'A1')).toBe('A1');
+    expect(shiftCell(ins(2), 'S', 3, 1)).toEqual({ row: 4, col: 1 });
+    expect(shiftCell(ins(2), 'T', 3, 1)).toEqual({ row: 3, col: 1 });
+    expect(shiftCell(del(3), 's', 3, 1)).toBeNull();
+  });
+});
+
+const SHEET = (body: string) => `<worksheet>${body}</worksheet>`;
+
+describe('シートの XML', () => {
+  it('行の挿入：セル番地・結合・規則・選択', () => {
+    const x = shiftTargetSheet(
+      SHEET(
+        '<dimension ref="A1:B3"/><sheetViews><sheetView><selection activeCell="B3" sqref="B3"/></sheetView></sheetViews>' +
+          '<sheetData><row r="1" spans="1:2"><c r="A1"><v>1</v></c></row><row r="3" ht="30" customHeight="1"><c r="B3" t="s"><v>0</v></c></row></sheetData>' +
+          '<mergeCells count="1"><mergeCell ref="A3:B4"/></mergeCells>' +
+          '<conditionalFormatting sqref="A1:A3"><cfRule type="expression" priority="1"><formula>A1&gt;0</formula></cfRule></conditionalFormatting>' +
+          '<dataValidations count="1"><dataValidation type="list" sqref="B3"><formula1>"a,b"</formula1></dataValidation></dataValidations>' +
+          '<rowBreaks count="1" manualBreakCount="1"><brk id="3" max="16383" man="1"/></rowBreaks>',
+      ),
+      ins(2),
+    );
+    expect(x).toContain('<dimension ref="A1:B4"/>');
+    expect(x).toContain('<row r="1"><c r="A1">');
+    expect(x).toContain('<row r="4" ht="30" customHeight="1"><c r="B4" t="s">');
+    expect(x).toContain('<mergeCell ref="A4:B5"/>');
+    expect(x).toContain('sqref="A1:A4"');
+    expect(x).toContain('<dataValidation type="list" sqref="B4">');
+    expect(x).toContain('<selection activeCell="B4" sqref="B4"/>');
+    expect(x).toContain('<brk id="4"');
+  });
+  it('行の削除：消えた行・結合・規則は外し、数を合わせる', () => {
+    const x = shiftTargetSheet(
+      SHEET(
+        '<sheetData><row r="1"><c r="A1"/></row><row r="2"><c r="A2"/></row><row r="3"><c r="A3"/></row></sheetData>' +
+          '<mergeCells count="2"><mergeCell ref="A2:B2"/><mergeCell ref="A1:A2"/></mergeCells>' +
+          '<dataValidations count="1"><dataValidation type="list" sqref="B2"><formula1>"a"</formula1></dataValidation></dataValidations>' +
+          '<hyperlinks><hyperlink ref="A2" r:id="rId1"/></hyperlinks>',
+      ),
+      del(2),
+    );
+    expect(x).toContain('<sheetData><row r="1"><c r="A1"/></row><row r="2"><c r="A2"/></row></sheetData>');
+    expect(x).not.toContain('mergeCell');
+    expect(x).not.toContain('dataValidation');
+    expect(x).not.toContain('hyperlink');
+  });
+  it('列の挿入・削除：列幅とオートフィルター', () => {
+    const x = shiftTargetSheet(
+      SHEET(
+        '<cols><col min="1" max="1" width="5" customWidth="1"/><col min="2" max="3" width="20" customWidth="1"/></cols>' +
+          '<sheetData><row r="1"><c r="A1"/><c r="C1"/></row></sheetData>' +
+          '<autoFilter ref="A1:C5"><filterColumn colId="2"><filters><filter val="x"/></filters></filterColumn></autoFilter>',
+      ),
+      ins(2, 1, 'col'),
+    );
+    expect(x).toContain('<col min="1" max="1" width="5" customWidth="1"/><col min="3" max="4"');
+    expect(x).toContain('<c r="A1"/><c r="D1"/>');
+    expect(x).toContain('<autoFilter ref="A1:D5"><filterColumn colId="3">');
+    const y = shiftTargetSheet(
+      SHEET('<cols><col min="2" max="2" width="20" customWidth="1"/></cols><sheetData/><autoFilter ref="A1:C5"><filterColumn colId="1"/></autoFilter>'),
+      del(2, 1, 'col'),
+    );
+    expect(y).not.toContain('<cols>');
+    expect(y).toContain('<autoFilter ref="A1:B5"></autoFilter>');
+  });
+  it('ウィンドウ枠の固定の中で挿入・削除すると、固定する本数も増減する', () => {
+    const xml = '<sheetViews><sheetView workbookViewId="0"><pane ySplit="2" topLeftCell="A3" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>';
+    expect(shiftTargetSheet(xml, del(1))).toContain('ySplit="1" topLeftCell="A2"');
+    expect(shiftTargetSheet(xml, ins(1, 2))).toContain('ySplit="4" topLeftCell="A5"');
+    // 固定の外の操作では変わらない
+    expect(shiftTargetSheet(xml, del(5))).toContain('ySplit="2" topLeftCell="A3"');
+    // 固定した行が全部消えても1行は残す。列の操作では行の固定は変わらない
+    expect(shiftTargetSheet(xml, del(1, 2))).toContain('ySplit="1" topLeftCell="A2"');
+    // 先頭3行を固定して1〜3行目を消すと、左上は固定した1行の次になる
+    const x3 = '<sheetViews><sheetView workbookViewId="0"><pane ySplit="3" topLeftCell="A4" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>';
+    expect(shiftTargetSheet(x3, del(1, 3))).toContain('ySplit="1" topLeftCell="A2"');
+    expect(shiftTargetSheet(xml, del(1, 1, 'col'))).toContain('ySplit="2"');
+  });
+  it('x14 の入力規則', () => {
+    const x = shiftTargetSheet(
+      SHEET(
+        '<extLst><ext uri="u"><x14:dataValidations count="1"><x14:dataValidation type="list"><x14:formula1><xm:f>M!$A$1:$A$3</xm:f></x14:formula1><xm:sqref>B2:B10</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>',
+      ),
+      ins(1),
+    );
+    expect(x).toContain('<xm:sqref>B3:B11</xm:sqref>');
+    const y = shiftTargetSheet(
+      SHEET(
+        '<extLst><ext uri="u"><x14:dataValidations count="1"><x14:dataValidation type="list"><xm:sqref>B2</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>',
+      ),
+      del(2),
+    );
+    expect(y).toBe('<worksheet></worksheet>');
+  });
+  it('図形の位置', () => {
+    const d =
+      '<xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>10</xdr:colOff><xdr:row>4</xdr:row><xdr:rowOff>20</xdr:rowOff></xdr:from>' +
+      '<xdr:to><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>8</xdr:row><xdr:rowOff>5</xdr:rowOff></xdr:to></xdr:twoCellAnchor>';
+    // 行5（0始まりの4）より上に2行
+    expect(shiftDrawingXml(d, ins(3, 2))).toContain('<xdr:row>6</xdr:row><xdr:rowOff>20</xdr:rowOff></xdr:from>');
+    // 行5〜6を消す：上の端は行5の頭へ
+    const x = shiftDrawingXml(d, del(5, 2));
+    expect(x).toContain('<xdr:row>4</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>');
+    expect(x).toContain('<xdr:row>6</xdr:row><xdr:rowOff>5</xdr:rowOff></xdr:to>');
+    expect(shiftDrawingXml(d, ins(1, 1, 'col'))).toContain('<xdr:col>2</xdr:col><xdr:colOff>10</xdr:colOff>');
+  });
+});
+
+async function book(fn: (b: ExcelJS.Workbook) => void): Promise<Uint8Array> {
+  const b = new ExcelJS.Workbook();
+  fn(b);
+  // 実際の使い方と同じく、一度ツールで読み書きした形にする
+  const loaded = await readXlsx('t.xlsx', new Uint8Array((await b.xlsx.writeBuffer()) as ArrayBuffer));
+  return writeXlsx(loaded);
+}
+
+describe('ブック全体', () => {
+  it('行を挿入すると、値・数式・他のシートの参照・名前・結合がずれ、開き直せる', async () => {
+    const bytes = await book((b) => {
+      const s = b.addWorksheet('S');
+      s.getCell('A1').value = 1;
+      s.getCell('A2').value = 2;
+      s.getCell('A3').value = { formula: 'SUM(A1:A2)', result: 3 } as ExcelJS.CellFormulaValue;
+      s.getRow(2).height = 40;
+      s.mergeCells('B2:C2');
+      const t = b.addWorksheet('T');
+      t.getCell('A1').value = { formula: 'S!A3*2', result: 6 } as ExcelJS.CellFormulaValue;
+      b.definedNames.add('S!$A$2', '二');
+    });
+    const out = await applyStruct(bytes, ins(2));
+    const loaded = await readXlsx('t.xlsx', out);
+    const s = loaded.wb.sheet('S')!;
+    expect(s.get(1, 1)?.v).toBe(1);
+    expect(s.get(2, 1)).toBeUndefined();
+    expect(s.get(3, 1)?.v).toBe(2);
+    expect(s.get(4, 1)?.f).toBe('SUM(A1:A3)');
+    expect(loaded.wb.sheet('T')!.get(1, 1)?.f).toBe('S!A4*2');
+    const ws = loaded.book.getWorksheet('S')!;
+    expect(ws.getRow(3).height).toBe(40);
+    expect(ws.getCell('B3').isMerged).toBe(true);
+    const zip = await JSZip.loadAsync(out);
+    expect(await zip.file('xl/workbook.xml')!.async('string')).toContain('S!$A$3');
+  });
+  it('列を削除すると、消えた列を指す参照は #REF! になる', async () => {
+    const bytes = await book((b) => {
+      const s = b.addWorksheet('S');
+      s.getCell('A1').value = 1;
+      s.getCell('B1').value = 2;
+      s.getCell('C1').value = { formula: 'A1+B1', result: 3 } as ExcelJS.CellFormulaValue;
+    });
+    const loaded = await readXlsx('t.xlsx', await applyStruct(bytes, del(2, 1, 'col')));
+    const s = loaded.wb.sheet('S')!;
+    expect(s.get(1, 2)?.f).toBe('A1+#REF!');
+    expect(s.get(1, 3)).toBeUndefined();
+  });
+  it('テーブルに交わる列の操作は断る', async () => {
+    const bytes = await book((b) => {
+      const s = b.addWorksheet('S');
+      s.addTable({ name: 'T1', ref: 'B2', columns: [{ name: 'x' }, { name: 'y' }], rows: [[1, 2]] });
+    });
+    await expect(applyStruct(bytes, ins(3, 1, 'col'))).rejects.toBeInstanceOf(StructError);
+    await expect(applyStruct(bytes, del(2, 1, 'row'))).rejects.toBeInstanceOf(StructError);
+    // テーブルの左に入れるのはよい（範囲がずれる）
+    const zip = await JSZip.loadAsync(await applyStruct(bytes, ins(1, 1, 'col')));
+    const t = Object.keys(zip.files).find((n) => /tables\/table\d+\.xml$/.test(n))!;
+    expect(await zip.file(t)!.async('string')).toMatch(/ref="C2:D3"/);
+  });
+  it('テーブルの集計行や、データ行をすべて消す削除は断る', async () => {
+    const bytes = await book((b) => {
+      const s = b.addWorksheet('S');
+      // 見出し 2 行目、データ 3〜4 行目、集計 5 行目
+      s.addTable({ name: 'T1', ref: 'B2', totalsRow: true, columns: [{ name: 'x', totalsRowFunction: 'sum' }, { name: 'y' }], rows: [[1, 2], [3, 4]] });
+    });
+    await expect(applyStruct(bytes, del(5))).rejects.toThrow(/集計行/);
+    await expect(applyStruct(bytes, del(4, 2))).rejects.toThrow(/集計行/);
+    await expect(applyStruct(bytes, del(3, 2))).rejects.toThrow(/データ行をすべて/);
+    // データ行を1行だけ消すのはよい（範囲が縮む）
+    const zip = await JSZip.loadAsync(await applyStruct(bytes, del(3)));
+    const t = Object.keys(zip.files).find((n) => /tables\/table\d+\.xml$/.test(n))!;
+    expect(await zip.file(t)!.async('string')).toMatch(/ref="B2:C4"/);
+  });
+  it('見出しの無いテーブルは、1行目のデータ行を消せる', async () => {
+    const bytes = await book((b) => {
+      const s = b.addWorksheet('S');
+      s.addTable({ name: 'T1', ref: 'B2', headerRow: false, columns: [{ name: 'x' }, { name: 'y' }], rows: [[1, 2], [3, 4]] });
+    });
+    const zip = await JSZip.loadAsync(await applyStruct(bytes, del(2)));
+    const t = Object.keys(zip.files).find((n) => /tables\/table\d+\.xml$/.test(n))!;
+    expect(await zip.file(t)!.async('string')).toMatch(/ref="B2:C2"/);
+  });
+  it('メモのあるシートは断る', async () => {
+    // ツールで読み書きするとメモは消える（ExcelJS が読まない）ので、メモの残った生の .xlsx で確かめる
+    const b = new ExcelJS.Workbook();
+    b.addWorksheet('S').getCell('A1').note = 'メモ';
+    const bytes = new Uint8Array((await b.xlsx.writeBuffer()) as ArrayBuffer);
+    await expect(applyStruct(bytes, ins(1))).rejects.toThrow(/メモ/);
+  });
+});
+
+describe('開いたまま持っている図形・規則の付け替え', () => {
+  const a = (row: number, col: number, dx = 5, dy = 7) => ({ row, col, dx, dy });
+  it('図形は下・右へずれ、消した行にかかる端は消した所へ寄せる', () => {
+    const s = { id: 'x', from: a(3, 2), to: a(6, 4) };
+    expect(shiftShape(ins(2, 2), 'S', s)).toEqual({ id: 'x', from: a(5, 2), to: a(8, 4) });
+    expect(shiftShape(del(5, 3), 'S', s)).toEqual({ id: 'x', from: a(3, 2), to: a(5, 4, 5, 0) });
+    expect(shiftShape(del(2, 10), 'S', s)).toEqual({ id: 'x', from: a(2, 2, 5, 0), to: a(2, 4, 5, 0) });
+    expect(shiftShape(ins(1, 1, 'col'), 'S', s)).toEqual({ id: 'x', from: a(3, 3), to: a(6, 5) });
+    expect(shiftShape(ins(1), 'T', s)).toBe(s);
+  });
+  it('規則の範囲と式を付け替え、範囲が消えたら null', () => {
+    const r = { id: 'n1', sqref: 'B2:B10 D4', type: 'list', formula: 'S!$A$1:$A$3' };
+    expect(shiftRule(ins(1), 'S', r)).toEqual({ ...r, sqref: 'B3:B11 D5', formula: 'S!$A$2:$A$4' });
+    expect(shiftRule(del(4, 1), 'S', r)).toEqual({ ...r, sqref: 'B2:B9' });
+    expect(shiftRule(del(2, 9), 'S', { ...r, sqref: 'B2:B10' })).toBeNull();
+    // 別シートの規則は範囲を変えず、このシートを指す式だけ付け替える
+    expect(shiftRule(ins(1), 'T', r)).toEqual({ ...r, formula: 'S!$A$2:$A$4' });
+    expect(shiftRule(ins(1), 'S', { ...r, formula: '"はい,いいえ"' })?.formula).toBe('"はい,いいえ"');
+  });
+  it('左上が消えた規則は、新しい左上から見た式になる（Excel と同じ）', () => {
+    // A1:A10 =$B1 で1行目を消すと A1:A9 =$B1
+    const r = { id: 'n2', sqref: 'A1:A10', type: 'custom', formula: '$B1' };
+    expect(shiftRule(del(1), 'S', r)).toEqual({ ...r, sqref: 'A1:A9', formula: '$B1' });
+    expect(moveRelative('$B1+C$1+$D$1+E1', 1, 1)).toBe('$B2+D$1+$D$1+F2');
+  });
+  it('操作するシートの条件付き書式は、付け替えの前に左上の移動分をずらす', () => {
+    const xml = '<conditionalFormatting sqref="A1:A10"><cfRule type="expression"><formula>$B1</formula></cfRule></conditionalFormatting>';
+    // 操作の前の番号で $B2（新しい左上 A2 から見た式）。この後の付け替えで $B1 になる
+    expect(moveRuleAnchors(xml, del(1))).toContain('<formula>$B2</formula>');
+    expect(moveRuleAnchors(xml, del(5))).toBe(xml);
+  });
+});

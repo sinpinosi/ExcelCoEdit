@@ -11,14 +11,36 @@
  */
 import { normRange, overlaps, parseRange } from './cellMerge';
 import { Engine } from './formula';
+import { toBytes } from './fs';
 import { formatNumber } from './format';
 import { type Change, type Choice, type Choices, cellKey, changedCells, contentHash, keepMineCell, mergeStyle, planMerge } from './merge';
 import { type Sheet, cellToInput } from './model';
 import { type Shape, cleanShape, shapeSig } from './drawing';
 import { type Validation, cleanRule, isRuleId, putRule, ruleFullSig } from './validation';
-import { type CellInput, type CellPos, type ColWidth, MAX_COL_WIDTH, MAX_ROW_HEIGHT, type MergeChange, type RowHeight, type SaveResult, Session, type SessionOptions, type RuleChange, type ShapeChange, applyInput, putShape, validPos } from './session';
+import {
+  type CellInput,
+  type CellPos,
+  type ColWidth,
+  MAX_COL_WIDTH,
+  MAX_ROW_HEIGHT,
+  type MergeChange,
+  type RowHeight,
+  type SaveResult,
+  Session,
+  type SessionOptions,
+  type RuleChange,
+  type ShapeChange,
+  type StructRec,
+  STRUCT_MOVED,
+  applyInput,
+  parseStructs,
+  plainOp,
+  putShape,
+  validPos,
+} from './session';
+import { type StructOp, StructError, applyStruct, isStructOp, parseRange as parseRect, rangeText, shiftCell, shiftInput, shiftLine, shiftRect, shiftRule, shiftShape } from './structure';
 import { type CellStyle, type StylePatch, patchStyle, sameStyle } from './style';
-import { BrokenXlsxError, readXlsx } from './xlsxio';
+import { BrokenXlsxError, readXlsx, writeXlsx } from './xlsxio';
 
 /** 読めなければ null（壊れている）。それ以外の失敗はそのまま投げる */
 async function readOrNull(fileName: string, bytes: Uint8Array) {
@@ -41,6 +63,8 @@ const show = (s: string | null, cell: Parameters<typeof cellToInput>[0]) =>
 
 /** 選んでもまた別の人に先を越されたときに、聞き直す回数の上限 */
 const MAX_ROUNDS = 5;
+/** 行・列の付け替えの途中で編集され、作り直す回数の上限 */
+const MAX_SHIFT_ROUNDS = 10;
 
 const colEditKey = (sheet: string, col: number) => `${sheet.toLowerCase()}\u0000${col}`;
 const rowEditKey = (sheet: string, row: number) => `${sheet.toLowerCase()}\u0000r\u0000${row}`;
@@ -51,6 +75,30 @@ const findShape = (sh: Sheet | undefined, id: string) => sh?.shapes.find((x) => 
 const sigOf = (s: Shape | null) => (s ? shapeSig(s) : '');
 const ruleEditKey = (sheet: string, id: string) => `${sheet.toLowerCase()}\u0000v\u0000${id}`;
 const findRule = (sh: Sheet | undefined, id: string) => sh?.validations.find((x) => x.id === id) ?? null;
+
+/**
+ * 中身の指紋が hash の .xlsx に、struct.json の何件目までが当たっているか。
+ * 後ろから見て、ある操作の後の指紋と同じならその操作まで、前の指紋と同じならその手前まで。
+ * どちらでもなければ（その後で誰かが保存した）全部当たっている
+ */
+export function epFor(list: StructRec[], hash: string): number {
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].after === hash) return i + 1;
+    if (list[i].before === hash) return i;
+  }
+  return list.length;
+}
+
+/** struct.json として読める形か（JSON の配列） */
+function isStructJson(bytes: Uint8Array): boolean {
+  try {
+    return Array.isArray(JSON.parse(new TextDecoder().decode(bytes)));
+  } catch {
+    return false;
+  }
+}
+
+const sameRec =(a: StructRec | undefined, b: StructRec | undefined) => !!a && !!b && JSON.stringify(plainOp(a)) === JSON.stringify(plainOp(b));
 
 const hasMerge = (sh: Sheet, range: string) => sh.merges.some((m) => normRange(m) === range);
 /** シートの結合を1範囲分変える。結合するときは、重なる結合を外す */
@@ -83,6 +131,8 @@ export class MergeSession extends Session {
   /** 自分が変えた入力規則と、最初に変える前の中身（null は無かった） */
   private ruleEdits = new Map<string, { sheet: string; id: string; base: Validation | null }>();
   private workReady = false;
+  /** 手元のブックを編集するたびに増やす（行・列の付け替えの途中で編集されたかを見る） */
+  private localVer = 0;
   /** 実行中の保存（保存の途中や、ぶつかったセルを選んでいる間は次の保存を待たせる） */
   private running: Promise<SaveResult> | null = null;
   /** 自動保存でぶつかったセルが見つかった（手で保存して選ぶまで自動保存しない） */
@@ -108,6 +158,144 @@ export class MergeSession extends Session {
     this.engine = new Engine(this.loaded.wb);
     this.fileHash = contentHash(f.bytes);
     this.goodBytes = f.bytes;
+    const list = await this.readStructs();
+    this.ep = epFor(list, this.fileHash);
+    this.structs = list.slice(0, this.ep);
+  }
+
+  /** struct.json を読む（作業フォルダが無ければ空。save 方式は開くときに作業フォルダを作らない） */
+  private async readStructs(): Promise<StructRec[]> {
+    let w: typeof this.work;
+    try {
+      w = this.workReady ? this.work : await this.dir.getDir(this.fileName + '.coedit', false);
+    } catch (e) {
+      if (e instanceof DOMException && e.name === 'NotFoundError') return [];
+      throw e;
+    }
+    // 書いている途中を読んだ・一時的に読めないときは、少し待って読み直す
+    // （空として扱うと、履歴を消して書いたり、変更を古い位置に書いたりする）。ファイルが無いときだけ空
+    for (let i = 0; ; i++) {
+      let f: { bytes: Uint8Array } | null;
+      let ok = false;
+      try {
+        f = await w.read('struct.json');
+        if (!f) return [];
+        ok = isStructJson(f.bytes);
+      } catch {
+        f = null;
+      }
+      if (f && ok) return parseStructs(f.bytes);
+      if (i >= 4) throw new Error(`struct.json が壊れているか読めません。しばらくしてからもう一度試してください。直らないときは、作業フォルダ（${this.fileName}.coedit）の struct.json を消すか名前を変えると開けます`);
+      await this.sleep(200);
+    }
+  }
+
+  /**
+   * 中身が cur の .xlsx まで、行・列の操作の履歴を進め、手元のブックの後に当たった操作を返す
+   * （履歴が手元の続きでなければ、付け替えられないので空）
+   */
+  private async syncStructs(cur: { bytes: Uint8Array }): Promise<{ ops: StructOp[]; lost: boolean; commit: () => void }> {
+    const list = await this.readStructs();
+    const ep = epFor(list, contentHash(cur.bytes));
+    const cont = this.structs.every((x, i) => sameRec(x, list[i]));
+    const ops = cont && ep > this.ep ? list.slice(this.ep, ep).map(plainOp) : [];
+    return {
+      ops,
+      // 履歴が差し替わった・.xlsx が操作の前に戻った：手元の変更をどこへ当てればよいか分からない
+      lost: !cont || ep < this.ep,
+      commit: () => {
+        this.ep = ep;
+        this.structs = list.slice(0, ep);
+      },
+    };
+  }
+
+  /**
+   * 手元のブックと未保存の変更の一覧を、行・列の操作の後の位置へ付け替える。
+   * 基準（goodBytes）と、未保存を当てた中身をそれぞれ書き出して操作を当て、読み直す（消えた行・列の変更は捨てる）
+   */
+  private async shiftLocal(ops: StructOp[]): Promise<void> {
+    let mine: Awaited<ReturnType<typeof readXlsx>>;
+    let base: Awaited<ReturnType<typeof readXlsx>>;
+    let baseBytes: Uint8Array;
+    for (let round = 0; ; round++) {
+      // 作っている間に編集されたら、その編集が抜けないように作り直す
+      if (round >= MAX_SHIFT_ROUNDS) throw new StructError('編集が続いているため、変更を新しい位置へ移せませんでした');
+      const ver = this.localVer;
+      const written = new Map(this.loaded.written);
+      let mineBytes: Uint8Array;
+      try {
+        mineBytes = await this.buildBook(
+          [...this.edits.values()].map((e) => e.pos),
+          [...this.colEdits.values()],
+          [...this.rowEdits.values()],
+          new Set([...this.mergeEdits.values()].map((e) => e.sheet)),
+        );
+        baseBytes = await writeXlsx(await readXlsx(this.fileName, this.goodBytes));
+        for (const op of ops) {
+          mineBytes = await applyStruct(mineBytes, op);
+          baseBytes = await applyStruct(baseBytes, op);
+        }
+      } finally {
+        // 保存用のブックに未保存の値が入ったので、元の .xlsx から作り直す（付け替えに失敗したときもこのまま使える）
+        this.loaded.book = (await readXlsx(this.fileName, this.goodBytes)).book;
+        this.loaded.written = written;
+      }
+      mine = await readXlsx(this.fileName, mineBytes);
+      base = await readXlsx(this.fileName, baseBytes);
+      if (this.localVer === ver) break;
+    }
+    const pos = (sheet: string, row: number, col: number) => {
+      let p: { row: number; col: number } | null = { row, col };
+      for (const op of ops) if (p) p = shiftCell(op, sheet, p.row, p.col);
+      return p;
+    };
+    const onSheet = (sheet: string, op: StructOp) => sheet.toLowerCase() === op.sheet.toLowerCase();
+    const edits = new Map<string, { pos: CellPos; base: string; baseFmt?: string; baseStyle?: CellStyle }>();
+    for (const e of this.edits.values()) {
+      const p = pos(e.pos.sheet, e.pos.row, e.pos.col);
+      if (!p) continue;
+      const np = { sheet: e.pos.sheet, ...p };
+      edits.set(cellKey(np), { ...e, pos: np, base: ops.reduce((s, op) => shiftInput(op, e.pos.sheet, s), e.base) });
+    }
+    const cols = new Map<string, { sheet: string; col: number; base: number | undefined }>();
+    for (const e of this.colEdits.values()) {
+      // 列幅は列の操作だけで動く（行の操作で消えたと見なさない）
+      let c: number | null = e.col;
+      for (const op of ops) if (c !== null) c = shiftLine(op, e.sheet, 'col', c);
+      if (c !== null) cols.set(colEditKey(e.sheet, c), { ...e, col: c });
+    }
+    const rows = new Map<string, { sheet: string; row: number; base: number | undefined }>();
+    for (const e of this.rowEdits.values()) {
+      let r: number | null = e.row;
+      for (const op of ops) if (r !== null) r = shiftLine(op, e.sheet, 'row', r);
+      if (r !== null) rows.set(rowEditKey(e.sheet, r), { ...e, row: r });
+    }
+    const merges = new Map<string, { sheet: string; range: string; on: boolean; base: boolean }>();
+    for (const e of this.mergeEdits.values()) {
+      let r = parseRect(e.range);
+      for (const op of ops) if (r && onSheet(e.sheet, op)) r = shiftRect(r, op);
+      const range = r && normRange(rangeText(r));
+      if (range) merges.set(mergeEditKey(e.sheet, range), { ...e, range });
+    }
+    const shapes = new Map<string, { sheet: string; id: string; base: Shape | null }>();
+    for (const [k, e] of this.shapeEdits) shapes.set(k, { ...e, base: e.base && ops.reduce((s, op) => shiftShape(op, e.sheet, s), e.base) });
+    const rules = new Map<string, { sheet: string; id: string; base: Validation | null }>();
+    for (const [k, e] of this.ruleEdits) {
+      let b: Validation | null = e.base;
+      for (const op of ops) if (b) b = shiftRule(op, e.sheet, b);
+      rules.set(k, { ...e, base: b });
+    }
+    this.edits = edits;
+    this.colEdits = cols;
+    this.rowEdits = rows;
+    this.mergeEdits = merges;
+    this.shapeEdits = shapes;
+    this.ruleEdits = rules;
+    // 画面のブックは未保存を当てたもの、保存用のブックは基準のもの（開いた直後に編集したときと同じ形）
+    this.loaded = { ...base, wb: mine.wb };
+    this.engine = new Engine(mine.wb);
+    this.goodBytes = baseBytes;
   }
 
   /** 手元のブックを作った後に .xlsx の中身が変わったか（更新時刻だけ変わって中身が同じなら、変わっていない） */
@@ -146,6 +334,7 @@ export class MergeSession extends Session {
   /** 手元のブックに当てて、変更の一覧を更新する */
   private applyLocal(pos: CellPos, input: string | undefined, fmt?: string, style?: StylePatch): CellPos | undefined {
     if (!validPos(pos)) return;
+    this.localVer++;
     const sh = this.loaded.wb.sheet(pos.sheet);
     if (!sh) return;
     const p = { sheet: sh.name, row: pos.row, col: pos.col };
@@ -166,6 +355,7 @@ export class MergeSession extends Session {
 
   /** 列の幅を手元のブックに当てて、変更の一覧を更新する（保存のときに書く） */
   override async setColWidths(items: ColWidth[]) {
+    this.localVer++;
     let hit = false;
     for (const it of items) {
       if (!validPos({ sheet: it.sheet, row: 1, col: it.col })) continue;
@@ -186,6 +376,7 @@ export class MergeSession extends Session {
 
   /** 行の高さを手元のブックに当てて、変更の一覧を更新する（保存のときに書く） */
   override async setRowHeights(items: RowHeight[]) {
+    this.localVer++;
     let hit = false;
     for (const it of items) {
       if (!validPos({ sheet: it.sheet, row: it.row, col: 1 })) continue;
@@ -206,6 +397,7 @@ export class MergeSession extends Session {
 
   /** 結合・解除を手元のブックに当てて、変更の一覧を更新する（保存のときに書く） */
   override async setMerges(items: MergeChange[]) {
+    this.localVer++;
     let hit = false;
     for (const it of items) {
       const range = typeof it.sheet === 'string' ? normRange(it.range) : null;
@@ -225,6 +417,7 @@ export class MergeSession extends Session {
 
   /** 図形を手元のブックに当てて、変更の一覧を更新する（保存のときに書く） */
   override async setShapes(items: ShapeChange[]) {
+    this.localVer++;
     let hit = false;
     for (const it of items) {
       const sh = typeof it.sheet === 'string' ? this.loaded.wb.sheet(it.sheet) : undefined;
@@ -245,6 +438,7 @@ export class MergeSession extends Session {
 
   /** 入力規則を手元のブックに当てて、変更の一覧を更新する（保存のときに書く） */
   override async setValidations(items: RuleChange[]) {
+    this.localVer++;
     let hit = false;
     for (const it of items) {
       const sh = typeof it.sheet === 'string' ? this.loaded.wb.sheet(it.sheet) : undefined;
@@ -469,7 +663,11 @@ export class MergeSession extends Session {
           if (this.unsavedTotal) continue;
           // 壊れていて読めない：画面はそのまま（開き直すと控えから戻せる）
           if (!next) return { ok: false, reason: 'readonly', detail: `${this.fileName} が壊れていて読めません。開き直すと控えから戻せます`, pulled };
+          const sync = await this.syncStructs(f);
+          if (this.unsavedTotal) continue;
+          sync.commit();
           pulled += this.rebase(next, f, [], []);
+          if (sync.ops.length || sync.lost) this.onStruct(sync.ops);
         }
         this.needsMerge = false;
         return { ok: false, reason: 'nothing', pulled };
@@ -498,6 +696,25 @@ export class MergeSession extends Session {
             this.blockedReason = `${this.fileName} が他で変更され、このツールでは保存できない内容になりました。\n${next.readOnlyReasons.join('\n')}\nExcel で直したら「保存」をもう一度押してください`;
             return { ok: false, reason: 'readonly', detail: this.blockedReason, pulled };
           } else {
+            // 他の人が行・列を挿入・削除していたら、手元の変更を新しい位置へ付け替えてから比べる
+            const sync = await this.syncStructs(cur);
+            if (sync.lost) {
+              // 未保存の変更をそのまま書くと、別のセルに当たるおそれがある
+              this.blockedReason = `${this.fileName} の行・列の並びが、この画面を開いた後で元に戻されたため、この画面の変更を正しい位置に保存できません。変更を控えてから開き直してください`;
+              return { ok: false, reason: 'readonly', detail: this.blockedReason, pulled };
+            }
+            if (sync.ops.length) {
+              try {
+                await this.shiftLocal(sync.ops);
+              } catch (e) {
+                if (!(e instanceof StructError)) throw e;
+                this.blockedReason = `他の人が行・列を挿入・削除しましたが、この画面の変更を新しい位置へ移せませんでした（${e.message}）。変更を控えてから開き直してください`;
+                return { ok: false, reason: 'readonly', detail: this.blockedReason, pulled };
+              }
+              sync.commit();
+              this.onReload();
+              this.onStruct(sync.ops);
+            } else sync.commit();
             const { changes, conflictsView } = this.changesAgainst(next);
             const plan = planMerge(changes, choices);
             if (plan.conflicts.length) {
@@ -606,5 +823,84 @@ export class MergeSession extends Session {
       for (const c of conflicts) choices.set(c.key, { choice: picked.get(c.key) ?? 'mine', theirs: c.theirs });
     }
     return { ok: false, reason: 'busy', detail: '他の人の保存が続いています', pulled };
+  }
+
+  /**
+   * 行・列を挿入・削除する（save）。未保存の変更を先に保存してから、ロックを取って .xlsx に当てて書き、読み直す。
+   * できないとき（メモのあるシート・テーブルに交わる列など）は StructError の文言を detail で返す
+   */
+  override async structure(op: StructOp): Promise<SaveResult> {
+    while (this.running) await this.running.catch(() => {});
+    const p = this.structOnce(op);
+    this.running = p;
+    try {
+      return await p;
+    } finally {
+      if (this.running === p) this.running = null;
+    }
+  }
+
+  private async structOnce(op: StructOp): Promise<SaveResult> {
+    if (this.readOnlyReasons.length) return { ok: false, reason: 'readonly', detail: this.readOnlyReasons.join('\n') };
+    if (!isStructOp(op) || !this.loaded.wb.sheet(op.sheet)) return { ok: false, reason: 'nothing' };
+    // 選んだ時点の並び。この後で他の人の行・列の操作を取り込んだら、選んだ位置がずれるので当てない
+    const ep0 = this.ep;
+    if (this.unsavedTotal) {
+      const r = await this.saveOnce(false);
+      if (!r.ok && r.reason !== 'nothing') return r;
+    }
+    const unsaved: SaveResult = { ok: false, reason: 'busy', detail: '保存していない変更があります。保存してから、もう一度行・列を挿入・削除してください' };
+    if (this.unsavedTotal) return unsaved;
+    await this.ensureWork();
+    const lock = await this.takeLock();
+    if (!lock.ok) return lock.busy;
+    try {
+      const cur = await this.dir.read(this.fileName);
+      if (!cur) return { ok: false, reason: 'conflict', detail: `${this.fileName} が見つかりません` };
+      if (this.fileChanged(cur)) {
+        // 保存の後で他の人が書いた：読み直してから当てる
+        const next = await readOrNull(this.fileName, cur.bytes);
+        if (!next) return { ok: false, reason: 'readonly', detail: `${this.fileName} が壊れていて読めません。開き直すと控えから戻せます` };
+        if (next.readOnlyReasons.length) return { ok: false, reason: 'readonly', detail: next.readOnlyReasons.join('\n') };
+        const sync = await this.syncStructs(cur);
+        if (this.unsavedTotal) return unsaved;
+        sync.commit();
+        this.rebase(next, cur, [], []);
+        if (sync.ops.length || sync.lost) this.onStruct(sync.ops);
+        // 履歴から外れた（struct.json が作り直された等）：どこに当てるか分からないので断る
+        if (sync.lost) return STRUCT_MOVED;
+      }
+      if (this.ep !== ep0) return STRUCT_MOVED;
+      if (this.unsavedTotal) return unsaved;
+      const sheet = this.loaded.wb.sheet(op.sheet);
+      if (!sheet) return { ok: false, reason: 'nothing' };
+      const sop: StructOp = { sheet: sheet.name, axis: op.axis, at: op.at, n: op.n };
+      // applyStruct は writeXlsx が書いた形を前提にするので、変更が無くても書き出し直す
+      let next: Uint8Array;
+      try {
+        next = await applyStruct(await this.buildBook([]), sop);
+      } catch (e) {
+        if (e instanceof StructError) return { ok: false, reason: 'cancelled', detail: e.message };
+        throw e;
+      }
+      // 控え → 履歴 → .xlsx の順に書く。履歴は今の .xlsx に当たっている所までにして足す
+      const backup = await this.backupIfDue(cur.bytes, false);
+      const list = await this.readStructs();
+      const records: StructRec[] = [...list.slice(0, epFor(list, contentHash(cur.bytes))), { ...sop, before: contentHash(cur.bytes), after: contentHash(next) }];
+      await this.work.write('struct.json', toBytes(JSON.stringify(records)));
+      await this.dir.write(this.fileName, next);
+      this.lastWritten = next;
+      this.loaded = await readXlsx(this.fileName, next);
+      this.engine = new Engine(this.loaded.wb);
+      this.fileHash = contentHash(next);
+      this.goodBytes = next;
+      this.ep = records.length;
+      this.structs = records;
+      this.onReload();
+      this.onStruct([sop], sop);
+      return { ok: true, backup };
+    } finally {
+      await this.releaseLock(lock.token);
+    }
   }
 }

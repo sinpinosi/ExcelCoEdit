@@ -107,3 +107,19 @@ test('マージ画面で「やめる」と何も書かず、バナーで知ら�
   await expect(cell(b, 'C2')).toHaveText('9');
   expect(checkXlsx(await readXlsxB64(b, folder)).C2).toBe(7);
 });
+
+test('行を挿入すると、他の人の未保存の変更は保存のときに新しい位置へ移る', async () => {
+  await typeInto(b, 'C2', '7');
+  await a.locator('.grid-layer .rh', { hasText: /^1$/ }).click({ button: 'right' });
+  await a.locator('[data-test=head-item]', { hasText: '上に 1 行挿入' }).click();
+  await expect(a.locator('[data-test=toast]')).toContainText('行を挿入しました', { timeout: 10000 });
+  await expect(cell(a, 'A2')).toHaveText('商品');
+  await b.keyboard.press('Control+s');
+  await expect(b.locator('[data-test=toast]')).toContainText('保存しました', { timeout: 10000 });
+  await expect(cell(b, 'C3')).toHaveText('7');
+  await expect(cell(b, 'A2')).toHaveText('商品');
+  const got = checkXlsx(await readXlsxB64(a, folder));
+  expect(got.cells.A1).toBeNull();
+  expect(got.cells.A2).toBe('商品');
+  expect(got.cells.C3).toBe(7);
+});

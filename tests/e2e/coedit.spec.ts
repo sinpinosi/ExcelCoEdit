@@ -527,3 +527,27 @@ test('検索・置換：Ctrl+F で次へ移り図形も選び、別シートへ�
   await expect(cell(b, 'C6')).toHaveText('memo2', { timeout: 4000 });
   await expect(b.locator('.shape .shape-text')).toHaveText('Memo', { timeout: 4000 });
 });
+
+test('行見出しの右クリックで行を挿入・列を削除すると、相手の画面とファイルにも反映される', async () => {
+  // A が行 3 の上に 1 行挿入
+  await a.locator('.grid-layer .rh', { hasText: /^3$/ }).click({ button: 'right' });
+  await a.locator('[data-test=head-item]', { hasText: '上に 1 行挿入' }).click();
+  await expect(a.locator('[data-test=toast]')).toContainText('行を挿入しました', { timeout: 10000 });
+  await expect(cell(a, 'A4')).toHaveText('みかん');
+  await expect(cell(a, 'D5')).toHaveText('760');
+  // 自分の挿入では、選んでいた行（挿入した空の行）のまま
+  await expect(a.locator('.rh.on')).toHaveText('3');
+  await expect(cell(b, 'A4')).toHaveText('みかん', { timeout: 10000 });
+  await expect(b.locator('[data-test=toast]')).toContainText('他の人が行・列を挿入・削除しました');
+  await a.screenshot({ path: `${SHOTS}/struct-insert-row.png` });
+  // B が列 B を削除（確認に OK）
+  b.once('dialog', (d) => void d.accept());
+  await b.locator('.grid-layer .ch', { hasText: /^B$/ }).click({ button: 'right' });
+  await b.locator('[data-test=head-item]', { hasText: '列 B を削除' }).click();
+  await expect(b.locator('[data-test=toast]')).toContainText('列を削除しました', { timeout: 10000 });
+  await expect(cell(b, 'B2')).toHaveText('3');
+  await expect(cell(a, 'B2')).toHaveText('3', { timeout: 10000 });
+  const got = checkXlsx(await readXlsxB64(a, folder));
+  expect(got.cells.A4).toBe('みかん');
+  expect(got.cells.B2).toBe(3);
+});

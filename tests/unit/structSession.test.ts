@@ -1,0 +1,314 @@
+import { describe, expect, it } from 'vitest';
+import ExcelJS from 'exceljs';
+import { MemDir, toText } from '../../src/core/fs';
+import { MergeSession } from '../../src/core/mergeSession';
+import { Session, plainOp, shiftRecord } from '../../src/core/session';
+import type { StructOp } from '../../src/core/structure';
+import { readXlsx } from '../../src/core/xlsxio';
+
+/** 行・列の挿入・削除（realtime 方式） */
+
+async function sampleXlsx(): Promise<Uint8Array> {
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('S');
+  ws.getCell('A1').value = 1;
+  ws.getCell('A2').value = 2;
+  ws.getCell('A3').value = 3;
+  ws.getCell('B1').value = { formula: 'SUM(A1:A3)', result: 6 };
+  return new Uint8Array((await wb.xlsx.writeBuffer()) as ArrayBuffer);
+}
+
+const yieldNow = async () => {
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+};
+
+async function setup(names: string[]) {
+  const t = { now: 1_800_000_000_000 };
+  const root = new MemDir('share', () => t.now);
+  await root.write('売上.xlsx', await sampleXlsx());
+  const mk = (n: string) =>
+    new Session({
+      dir: root,
+      fileName: '売上.xlsx',
+      id: n,
+      name: n.toUpperCase(),
+      now: () => t.now,
+      sleep: async (ms) => {
+        await yieldNow();
+        t.now += ms;
+        await yieldNow();
+      },
+    });
+  const sessions: Session[] = [];
+  for (const n of names) {
+    const s = mk(n);
+    await s.open();
+    sessions.push(s);
+  }
+  for (const s of sessions) await s.tick();
+  return { t, root, sessions, mk };
+}
+
+const val = (s: Session | MergeSession, row: number, col: number) => s.engine.value(s.workbook.sheet('S')!, row, col).value;
+const P = (row: number, col: number) => ({ sheet: 'S', row, col });
+const ins = (at: number, n = 1, axis: 'row' | 'col' = 'row'): StructOp => ({ sheet: 'S', axis, at, n });
+const del = (at: number, n = 1, axis: 'row' | 'col' = 'row'): StructOp => ({ sheet: 'S', axis, at, n: -n });
+
+describe('行・列の挿入・削除（realtime）', () => {
+  it('挿入すると自分も相手も読み直し、保存前の編集も新しい位置に残る', async () => {
+    const { root, sessions: [a, b] } = await setup(['a', 'b']);
+    await a.commit(P(2, 1), '20');
+    await b.tick();
+    const got: StructOp[][] = [];
+    a.onStruct = (ops) => got.push(ops);
+    b.onStruct = (ops) => got.push(ops);
+    const r = await a.structure(ins(1));
+    expect(r.ok).toBe(true);
+    expect(val(a, 2, 1)).toBe(1);
+    expect(val(a, 3, 1)).toBe(20);
+    expect(val(a, 2, 2)).toBe(24);
+    await b.tick();
+    expect(val(b, 3, 1)).toBe(20);
+    expect(val(b, 2, 2)).toBe(24);
+    expect(got).toEqual([[ins(1)], [ins(1)]]);
+    // 履歴と state が残る
+    const work = await root.getDir('売上.xlsx.coedit');
+    expect(JSON.parse(toText((await work.read('struct.json'))!.bytes)).map(plainOp)).toEqual([ins(1)]);
+    expect(JSON.parse(toText((await work.read('state.json'))!.bytes)).ep).toBe(1);
+  });
+
+  it('読み直す前に古い位置で書いた編集は、付け替えて当てる（消えた行の編集は捨てる）', async () => {
+    const { sessions: [a, b] } = await setup(['a', 'b']);
+    await a.structure(del(2));
+    // b はまだ読み直していない（A3 は今の A2、A2 は消えた行）
+    await b.commit(P(3, 1), '30');
+    await b.commit(P(2, 1), '消えた');
+    await b.commit(P(1, 3), '=A3*10');
+    await b.tick();
+    await a.tick();
+    for (const s of [a, b]) {
+      expect(val(s, 2, 1)).toBe(30);
+      expect(val(s, 3, 1)).toBeNull();
+      expect(val(s, 1, 3)).toBe(300);
+      expect(s.workbook.sheet('S')!.get(1, 3)?.f).toBe('A2*10');
+    }
+  });
+
+  it('読み直す前に保存しようとしても、外の変更とはみなさない', async () => {
+    const { root, sessions: [a, b] } = await setup(['a', 'b']);
+    await a.structure(ins(1, 2));
+    await b.commit(P(1, 1), '先頭');
+    const r = await b.save();
+    expect(r.ok).toBe(true);
+    const wb = (await readXlsx('売上.xlsx', (await root.read('売上.xlsx'))!.bytes)).wb;
+    expect(wb.sheet('S')!.get(1, 1)).toBeUndefined();
+    expect(wb.sheet('S')!.get(3, 1)?.v).toBe('先頭'); // 古い A1 は今の A3
+    expect(wb.sheet('S')!.get(3, 2)?.f).toBe('SUM(A3:A5)');
+  });
+
+  it('後から開いた人も、書き戻されていない古い位置の編集を付け替えて当てる', async () => {
+    const { sessions: [a, b], mk } = await setup(['a', 'b']);
+    await b.commit(P(3, 1), 'b の編集');
+    await a.structure(ins(1, 1, 'col'));
+    const c = mk('c');
+    await c.open();
+    expect(val(c, 3, 2)).toBe('b の編集');
+    expect(c.workbook.sheet('S')!.get(1, 3)?.f).toBe('SUM(B1:B3)');
+  });
+
+  it('できない操作は文言を返し、何も書かない', async () => {
+    const { root, sessions: [a] } = await setup(['a']);
+    const before = (await root.read('売上.xlsx'))!.bytes;
+    const r = await a.structure({ sheet: 'X', axis: 'row', at: 1, n: 1 });
+    expect(r.ok).toBe(false);
+    expect((await root.read('売上.xlsx'))!.bytes).toEqual(before);
+    expect(await (await root.getDir('売上.xlsx.coedit')).read('struct.json')).toBeNull();
+  });
+
+  it('読み直す前に古い位置で変えた列幅は、付け替えて当てる', async () => {
+    const { sessions: [a, b] } = await setup(['a', 'b']);
+    await a.structure(ins(1, 1, 'col'));
+    // b はまだ読み直していない（古い B 列は今の C 列）
+    await b.setColWidths([{ sheet: 'S', col: 2, width: 30 }]);
+    await b.tick();
+    await a.tick();
+    for (const s of [a, b]) {
+      expect(s.workbook.sheet('S')!.colWidths.get(3)).toBe(30);
+      expect(s.workbook.sheet('S')!.colWidths.get(2)).toBeUndefined();
+    }
+  });
+
+  it('選んだ後で他の人の行・列の操作が入ったら、当てずに知らせる', async () => {
+    const { root, sessions: [a, b] } = await setup(['a', 'b']);
+    await a.structure(ins(1));
+    const r = await b.structure(ins(1));
+    expect(r.ok).toBe(false);
+    expect(!r.ok && r.detail).toMatch(/位置が変わりました/);
+    const work = await root.getDir('売上.xlsx.coedit');
+    expect(JSON.parse(toText((await work.read('struct.json'))!.bytes)).map(plainOp)).toEqual([ins(1)]);
+    // 取り込んだ後なら当てられる
+    expect((await b.structure(ins(1))).ok).toBe(true);
+  });
+});
+
+/* ---------- save 方式 ---------- */
+
+async function setupSave(names: string[]) {
+  const t = { now: 1_800_000_000_000 };
+  const root = new MemDir('share', () => t.now);
+  await root.write('売上.xlsx', await sampleXlsx());
+  const mk = (n: string) =>
+    new MergeSession({
+      dir: root,
+      fileName: '売上.xlsx',
+      id: n,
+      name: n.toUpperCase(),
+      now: () => t.now,
+      sleep: async (ms) => {
+        t.now += ms;
+      },
+    });
+  const sessions: MergeSession[] = [];
+  for (const n of names) {
+    const s = mk(n);
+    await s.open();
+    sessions.push(s);
+  }
+  return { t, root, sessions, mk };
+}
+
+const fileSheet = async (root: MemDir) => (await readXlsx('売上.xlsx', (await root.read('売上.xlsx'))!.bytes)).wb.sheet('S')!;
+
+describe('行・列の挿入・削除（save）', () => {
+  it('挿入すると .xlsx に書き、他の人は保存のときに自分の変更を新しい位置へ移してから合わせる', async () => {
+    const { root, sessions: [a, b] } = await setupSave(['a', 'b']);
+    const got: StructOp[][] = [];
+    a.onStruct = (ops) => got.push(ops);
+    b.onStruct = (ops) => got.push(ops);
+    await b.commit(P(2, 1), '20');
+    await b.commit(P(1, 3), '=A3*10');
+    const r = await a.structure(ins(1));
+    expect(r.ok).toBe(true);
+    expect(got).toEqual([[ins(1)]]);
+    expect(val(a, 2, 1)).toBe(1);
+    expect(a.workbook.sheet('S')!.get(2, 2)?.f).toBe('SUM(A2:A4)');
+    const work = await root.getDir('売上.xlsx.coedit');
+    const recs = JSON.parse(toText((await work.read('struct.json'))!.bytes));
+    expect(recs.map(plainOp)).toEqual([ins(1)]);
+    expect(typeof recs[0].before).toBe('string');
+    expect(typeof recs[0].after).toBe('string');
+    expect((await b.save()).ok).toBe(true);
+    expect(got).toEqual([[ins(1)], [ins(1)]]);
+    const sh = await fileSheet(root);
+    expect(sh.get(3, 1)?.v).toBe(20);
+    expect(sh.get(2, 3)?.f).toBe('A4*10');
+    expect(sh.get(2, 2)?.f).toBe('SUM(A2:A4)');
+    expect(sh.get(1, 1)).toBeUndefined();
+    expect(val(b, 3, 1)).toBe(20);
+  });
+
+  it('消えた行の変更は捨て、残った行の変更だけを書く', async () => {
+    const { root, sessions: [a, b] } = await setupSave(['a', 'b']);
+    await b.commit(P(2, 1), '消えた');
+    await b.commit(P(3, 1), '30');
+    await a.structure(del(2));
+    const r = await b.save();
+    expect(r.ok).toBe(true);
+    const sh = await fileSheet(root);
+    expect(sh.get(2, 1)?.v).toBe(30);
+    expect(sh.get(3, 1)).toBeUndefined();
+    expect(sh.get(1, 2)?.f).toBe('SUM(A1:A2)');
+    expect(b.unsavedCount).toBe(0);
+  });
+
+  it('未保存の変更があれば先に保存してから挿入する', async () => {
+    const { root, sessions: [a] } = await setupSave(['a']);
+    await a.commit(P(1, 1), '100');
+    expect((await a.structure(ins(1, 1, 'col'))).ok).toBe(true);
+    expect(a.unsavedCount).toBe(0);
+    const sh = await fileSheet(root);
+    expect(sh.get(1, 2)?.v).toBe(100);
+    expect(sh.get(1, 3)?.f).toBe('SUM(B1:B3)');
+  });
+
+  it('挿入の後で別の人が保存していても、さらに古い人の変更は付け替える', async () => {
+    const { root, sessions: [a, b, c] } = await setupSave(['a', 'b', 'c']);
+    await c.commit(P(3, 1), 'c の編集');
+    await a.structure(ins(1, 2));
+    await b.commit(P(1, 1), 'b の編集');
+    expect((await b.save()).ok).toBe(true);
+    expect((await c.save()).ok).toBe(true);
+    const sh = await fileSheet(root);
+    expect(sh.get(3, 1)?.v).toBe('b の編集'); // b は読み直す前に古い A1 へ書いたので、今の A3
+    expect(sh.get(5, 1)?.v).toBe('c の編集');
+  });
+
+  it('挿入の後で開いた人は付け替えない', async () => {
+    const { root, sessions: [a], mk } = await setupSave(['a']);
+    await a.structure(ins(1));
+    const c = mk('c');
+    await c.open();
+    await c.commit(P(1, 1), '先頭');
+    const other = mk('d');
+    await other.open();
+    await other.commit(P(4, 1), '末尾');
+    expect((await other.save()).ok).toBe(true);
+    expect((await c.save()).ok).toBe(true);
+    const sh = await fileSheet(root);
+    expect(sh.get(1, 1)?.v).toBe('先頭');
+    expect(sh.get(4, 1)?.v).toBe('末尾');
+  });
+
+  it('列の幅・結合の変更も付け替える', async () => {
+    const { root, sessions: [a, b] } = await setupSave(['a', 'b']);
+    await b.setColWidths([{ sheet: 'S', col: 2, width: 30 }]);
+    await b.setMerges([{ sheet: 'S', range: 'C1:D1', on: true }]);
+    await a.structure(ins(1, 1, 'col'));
+    expect((await b.save()).ok).toBe(true);
+    const sh = await fileSheet(root);
+    expect(sh.colWidths.get(3)).toBe(30);
+    expect(sh.colWidths.get(2)).toBeUndefined();
+    expect(sh.merges).toEqual(['D1:E1']);
+  });
+
+  it('できない操作は文言を返し、何も書かない', async () => {
+    const { root, sessions: [a] } = await setupSave(['a']);
+    const before = (await root.read('売上.xlsx'))!.bytes;
+    const r = await a.structure({ sheet: 'X', axis: 'row', at: 1, n: 1 });
+    expect(r.ok).toBe(false);
+    expect((await root.read('売上.xlsx'))!.bytes).toEqual(before);
+  });
+
+  it('選んだ後で他の人の行・列の操作が入ったら、当てずに知らせる', async () => {
+    const { root, sessions: [a, b] } = await setupSave(['a', 'b']);
+    await a.structure(ins(1));
+    const r = await b.structure(ins(1));
+    expect(r.ok).toBe(false);
+    expect(!r.ok && r.detail).toMatch(/位置が変わりました/);
+    const work = await root.getDir('売上.xlsx.coedit');
+    expect(JSON.parse(toText((await work.read('struct.json'))!.bytes)).map(plainOp)).toEqual([ins(1)]);
+    expect((await b.structure(ins(1))).ok).toBe(true);
+    expect((await fileSheet(root)).get(3, 1)?.v).toBe(1);
+  });
+
+  it('struct.json が壊れていたら、空とみなして履歴を消さずに止める', async () => {
+    const { root, sessions: [a, b] } = await setupSave(['a', 'b']);
+    await a.structure(ins(1));
+    const work = await root.getDir('売上.xlsx.coedit');
+    await work.write('struct.json', new TextEncoder().encode('[{"sheet":'));
+    const before = (await root.read('売上.xlsx'))!.bytes;
+    await expect(b.structure(ins(1))).rejects.toThrow(/struct\.json/);
+    expect((await root.read('売上.xlsx'))!.bytes).toEqual(before);
+    expect(toText((await work.read('struct.json'))!.bytes)).toBe('[{"sheet":');
+  });
+});
+
+describe('記録の付け替え（shiftRecord）', () => {
+  const op = (axis: 'row' | 'col', at: number, n: number): StructOp => ({ sheet: 'S', axis, at, n });
+  it('列幅は行の操作で消えない。行の高さは列の操作で消えない', () => {
+    expect(shiftRecord({ sheet: 'S', col: 3, width: 20 }, [op('row', 1, -1)])).toEqual({ sheet: 'S', col: 3, width: 20 });
+    expect(shiftRecord({ sheet: 'S', row: 3, height: 20 }, [op('col', 1, -1)])).toEqual({ sheet: 'S', row: 3, height: 20 });
+    expect(shiftRecord({ sheet: 'S', col: 3, width: 20 }, [op('col', 1, -1)])).toEqual({ sheet: 'S', col: 2, width: 20 });
+    expect(shiftRecord({ sheet: 'S', col: 3, width: 20 }, [op('col', 3, -1)])).toBeNull();
+  });
+});
