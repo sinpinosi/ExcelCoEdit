@@ -241,3 +241,83 @@ test('行・列の挿入・削除が Excel で同じ操作をした結果と同�
 /** Excel と違うが許すもの（理由も書く） */
 const STRUCT_ALLOWED: { path: string; why: string }[] = [
 ];
+
+/**
+ * 読み取り専用になるファイル（グラフ・グラフシート・ピボット）から、帯のボタンで「その部分を除いた別名のファイル」を作る。
+ * 作ったファイルが Excel で修復なしに開け、除いた部品のほかは元と変わらないかを確かめる
+ */
+const REMOVED_ALLOWED: { path: string; why: string }[] = [
+  { path: 'sheets[データ].shapes[金額グラフ]', why: '除いたグラフ' },
+];
+
+test('読み取り専用の部品を除いた別名のファイルが Excel で開け、ほかは元のまま', async ({ page }) => {
+  mkdirSync(DIR, { recursive: true });
+  const src = join(DIR, 'ro-source.xlsx');
+  const out = join(DIR, 'ro-removed.xlsx');
+  const RO_FILE = '読み取り専用.xlsx';
+  ps('make-readonly-source.ps1', '-Out', src);
+  const before = dump(src, join(DIR, 'ro-source.json'));
+  expect(before.open).toBe(true);
+
+  await page.goto('/coedit.html');
+  const folder = 'compat-ro-' + Date.now();
+  await page.evaluate(
+    async ({ folder, b64, file }) => {
+      const root = await navigator.storage.getDirectory();
+      const dir = await root.getDirectoryHandle(folder, { create: true });
+      const w = await (await dir.getFileHandle(file, { create: true })).createWritable();
+      await w.write(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)));
+      await w.close();
+      await (window as any).coeditTest.openFolder(dir, file, '確認', { mode: 'save', autosaveMinutes: 0 });
+    },
+    { folder, b64: readFileSync(src).toString('base64'), file: RO_FILE },
+  );
+  await expect(page.locator('[data-test=grid]')).toBeVisible();
+  // 帯に箇所（シート名と名前）が出る
+  const banner = page.locator('[data-test=remove-parts]').locator('xpath=..');
+  await expect(banner).toContainText('シート「データ」のグラフ「金額グラフ」');
+  await expect(banner).toContainText('グラフシート「数量グラフ」');
+  await expect(banner).toContainText('シート「集計」のピボットテーブル「品名別」');
+
+  page.once('dialog', (d) => void d.accept());
+  await page.locator('[data-test=remove-parts]').click();
+  const newName = '読み取り専用（除去版）.xlsx';
+  await expect.poll(() => page.evaluate(() => (window as any).coeditTest.session?.fileName)).toBe(newName);
+  await expect(page.locator('[data-test=grid]')).toBeVisible();
+  const reasons = await page.evaluate(() => (window as any).coeditTest.session.readOnlyReasons);
+  expect(reasons).toEqual([]);
+
+  const b64 = await page.evaluate(
+    async ({ folder, file }) => {
+      const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle(folder);
+      const bytes = new Uint8Array(await (await (await dir.getFileHandle(file)).getFile()).arrayBuffer());
+      let s = '';
+      for (const x of bytes) s += String.fromCharCode(x);
+      return btoa(s);
+    },
+    { folder, file: newName },
+  );
+  writeFileSync(out, Buffer.from(b64, 'base64'));
+  const after = dump(out, join(DIR, 'ro-removed.json'));
+
+  const diffs = diffDumps(before, after) as { path: string; before: unknown; after: unknown }[];
+  const why = (p: string) => REMOVED_ALLOWED.find((a) => p.startsWith(a.path))?.why ?? '★想定外';
+  writeFileSync(
+    join(DIR, 'ro-report.md'),
+    [
+      '# 読み取り専用の部品を除いたファイルの互換チェック',
+      '',
+      `- 除いたファイルを Excel で開けた: ${after.open ? 'はい' : `いいえ（${after.error}）`}`,
+      '',
+      '| 区分 | 場所 | 元 | 除いた後 |',
+      '|---|---|---|---|',
+      ...diffs.map((d) => `| ${why(d.path)} | ${d.path} | ${JSON.stringify(d.before) ?? ''} | ${JSON.stringify(d.after) ?? ''} |`),
+    ].join('\n') + '\n',
+  );
+  expect(after.open, after.error).toBe(true);
+  expect(diffs.filter((d) => why(d.path) === '★想定外').map((d) => d.path), `想定外の違い（${DIR}/ro-report.md）`).toEqual([]);
+  // グラフは消え、ピボットが出していた値はセルとして残る
+  expect(after.sheets.find((s: any) => s.name === 'データ').shapes.some((x: any) => x.name === '金額グラフ')).toBe(false);
+  expect(after.sheets.find((s: any) => s.name === '集計').cells).toEqual(before.sheets.find((s: any) => s.name === '集計').cells);
+  expect(after.links).toEqual(before.links);
+});

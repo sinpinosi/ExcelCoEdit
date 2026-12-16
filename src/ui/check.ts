@@ -2,6 +2,7 @@
 import { toAddr } from '../core/addr';
 import { supportedFunctions } from '../core/formula';
 import { functionNames } from '../core/model';
+import { canRemoveAll } from '../core/readonlyParts';
 import { inspect, readXlsx } from '../core/xlsxio';
 
 export interface FunctionUsage {
@@ -16,7 +17,7 @@ export async function checkFunctions(fileName: string, bytes: Uint8Array) {
   const info = inspect(fileName, bytes);
   if (info.error) return { error: info.error, readOnlyReasons: [], usages: [] as FunctionUsage[], formulaCells: 0 };
   // 外部リンクの部品の欠けなどは開いて初めて分かるので、readXlsx の理由を出す（開いたときと同じにする）
-  const { wb, readOnlyReasons } = await readXlsx(fileName, bytes);
+  const { wb, readOnlyReasons, issues = [] } = await readXlsx(fileName, bytes);
   const supported = supportedFunctions();
   const map = new Map<string, FunctionUsage>();
   let formulaCells = 0;
@@ -33,7 +34,7 @@ export async function checkFunctions(fileName: string, bytes: Uint8Array) {
     }
   }
   const usages = [...map.values()].sort((a, b) => Number(a.supported) - Number(b.supported) || b.count - a.count);
-  return { readOnlyReasons, usages, formulaCells };
+  return { readOnlyReasons, removable: canRemoveAll(issues), usages, formulaCells };
 }
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
@@ -58,7 +59,7 @@ export function renderCheck(root: HTMLElement) {
       const ng = r.usages.filter((u) => !u.supported);
       out.innerHTML = `
         <p>数式のセル：${r.formulaCells} 個 ／ 関数：${r.usages.length} 種類（未対応 <b>${ng.length}</b> 種類）</p>
-        ${r.readOnlyReasons.length ? `<p class="warn">このファイルは書き戻せません（読み取り専用で開きます）：<br>${r.readOnlyReasons.map(esc).join('<br>')}</p>` : ''}
+        ${r.readOnlyReasons.length ? `<p class="warn">このファイルは書き戻せません（読み取り専用で開きます）：<br>${r.readOnlyReasons.map(esc).join('<br>')}${r.removable ? '<br>（開いた画面の「この部分を除いた別名のファイルを作って開く」で、この部分を除いたファイルを作れます）' : ''}</p>` : ''}
         ${ng.length ? '<p class="warn">未対応の関数のセルは、ファイルに保存されていた値を表示します（参照先を変えても計算し直されません）。</p>' : ''}
         <table class="check-table">
           <thead><tr><th>関数名</th><th>使用セル数</th><th>対応</th><th>使っているセル（例）</th></tr></thead>

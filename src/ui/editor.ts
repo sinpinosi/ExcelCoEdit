@@ -38,6 +38,7 @@ import { type FindActions, FindPanel, type FindRequest, type FindRow } from './f
 import { type FindHit, type Matcher, compileFind, findAll, inputText, isShapeHit, nextHit, replaceInput, sameHit } from '../core/find';
 import { type StructOp, shiftCell } from '../core/structure';
 import { type Validation, listItems, ruleAt, ruleFullSig, ruleIn, rulesForRange } from '../core/validation';
+import { canRemoveAll } from '../core/readonlyParts';
 
 const ROW_H = 22;
 const HEAD_H = 22;
@@ -324,9 +325,13 @@ export class Editor {
   private saving = false;
   private timers: ReturnType<typeof setInterval>[] = [];
 
+  private onResize = () => this.render();
+
   constructor(
     root: HTMLElement,
     readonly session: Session,
+    /** 別のファイル（読み取り専用の部品を除いたもの）を開く */
+    private openOther?: (fileName: string) => void,
   ) {
     this.el = root;
     this.sheet = session.workbook.sheets.find((s) => !s.hidden) ?? session.workbook.sheets[0];
@@ -408,9 +413,12 @@ export class Editor {
     document.addEventListener('keydown', this.onCtrlS, true);
   }
 
-  destroy() {
+  /** 別のファイルを開く前に、この画面のタイマーとページ全体のイベントを外す */
+  dispose() {
     for (const t of this.timers) clearInterval(t);
+    this.timers = [];
     document.removeEventListener('keydown', this.onCtrlS, true);
+    window.removeEventListener('resize', this.onResize);
     document.removeEventListener('mousedown', this.onDocDown, true);
   }
 
@@ -561,7 +569,7 @@ export class Editor {
     q('[data-test="fmt-find"]').addEventListener('click', () => this.findPanel.open('find'));
 
     this.wrap.addEventListener('scroll', () => this.render());
-    window.addEventListener('resize', () => this.render());
+    window.addEventListener('resize', this.onResize);
     this.layer.addEventListener('mousedown', (e) => this.onMouseDown(e));
     this.layer.addEventListener('contextmenu', (e) => this.onHeadMenu(e));
     // 列見出しの境目の上では、幅を変えられる形のカーソルにする
@@ -1135,7 +1143,17 @@ export class Editor {
     const msgs: string[] = [];
     if (s.readOnlyReasons.length) {
       const note = s.mode === 'save' ? '（編集はこの画面の中だけで、.xlsx には保存されません）' : '（編集は他の人の画面には届きますが、.xlsx には保存されません）';
-      msgs.push(`<b>読み取り専用</b>：このファイルは書き戻せません。<br>${s.readOnlyReasons.map(esc).join('<br>')}<br>${note}`);
+      const issues = s.readOnlyIssues;
+      let remove = '';
+      if (canRemoveAll(issues) && this.openOther) {
+        remove = this.removing
+          ? `<br><button class="remove-parts" data-test="remove-parts" disabled>作っています…</button>`
+          : `<br><button class="remove-parts" data-test="remove-parts">この部分を除いた別名のファイルを作って開く</button>`;
+      } else {
+        const ng = issues.find((i) => !i.removable);
+        if (ng) remove = `<br>（${esc(ng.why ?? '')}、この部分を除いたファイルは作れません）`;
+      }
+      msgs.push(`<b>読み取り専用</b>：このファイルは書き戻せません。<br>${s.readOnlyReasons.map(esc).join('<br>')}<br>${note}${remove}`);
     }
     if (s instanceof MergeSession && s.blockedReason) {
       msgs.push(
@@ -1152,6 +1170,7 @@ export class Editor {
     }
     this.banner.hidden = msgs.length === 0;
     this.banner.innerHTML = msgs.join('<hr>');
+    this.banner.querySelector('.remove-parts')?.addEventListener('click', () => void this.removeParts());
     this.banner.querySelector('.force')?.addEventListener('click', () => {
       if (confirm(`外で変更された内容を消して、${this.fileName()} を上書きします。よろしいですか？（上書き前の控えは残ります）`)) void this.save(true);
     });
@@ -1159,6 +1178,28 @@ export class Editor {
     const dirty = s instanceof MergeSession ? `未保存の変更 ${s.unsavedCount} 個` : '未保存の変更あり';
     this.status.textContent = this.structBusy ? '行・列を挿入・削除しています…' : this.saving ? '保存中…' : this.unsaved ? dirty : '保存済み';
     this.status.className = 'status' + (this.unsaved ? ' dirty' : '');
+  }
+
+  /** 読み取り専用にした部品を除いた別名のファイルを作り、それを開く（元のファイルはそのまま） */
+  /** 除いたファイルを作っている間（帯は5秒ごとに作り直すので、ボタンの状態はここで持つ） */
+  private removing = false;
+
+  private async removeParts() {
+    if (this.removing) return;
+    const issues = this.session.readOnlyIssues;
+    const lines = issues.map((i) => `・${i.effect}\n　${i.where.join('、')}`).join('\n');
+    const msg = `次の部分を除いた別名のファイルを同じフォルダに作って開きます。元の ${this.fileName()} は変わりません。\n\n${lines}\n\nこの画面で入力した内容は、新しいファイルには入りません。よろしいですか？`;
+    if (!confirm(msg)) return;
+    this.removing = true;
+    this.refreshStatus();
+    try {
+      const name = await this.session.writeRemovedCopy();
+      this.openOther?.(name);
+    } catch (e) {
+      this.removing = false;
+      alert(`作れませんでした：${String((e as Error).message ?? e)}`);
+      this.refreshStatus();
+    }
   }
 
   private async checkUnsaved() {

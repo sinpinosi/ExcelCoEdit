@@ -22,6 +22,7 @@ import { type StructOp, StructError, applyStruct, isStructOp, parseRange, rangeT
 import { contentHash } from './merge';
 import { type StylePatch, cleanPatch } from './style';
 import { type Loaded, applyCells, applyCols, applyMerges, applyRows, readXlsx, refreshResults, writeXlsx } from './xlsxio';
+import { type Issue, findIssues, issueText, removeIssues, removedName } from './readonlyParts';
 
 export interface CellPos {
   sheet: string;
@@ -711,6 +712,27 @@ export class Session {
   }
   get readOnlyReasons(): string[] {
     return this.loaded.readOnlyReasons;
+  }
+  /** 読み取り専用にした部品と場所 */
+  get readOnlyIssues(): Issue[] {
+    return this.loaded.issues ?? [];
+  }
+  /**
+   * 読み取り専用にした部品を取り除いた別名のファイルを、同じフォルダに作る（元のファイルは変えない）。作ったファイルの名前を返す
+   */
+  async writeRemovedCopy(): Promise<string> {
+    const file = await this.dir.read(this.fileName);
+    if (!file) throw new Error(`${this.fileName} が見つかりません`);
+    const bytes = await removeIssues(this.fileName, file.bytes);
+    // 作ったファイルがまた読み取り専用になるなら作らない（同じボタンで除去版が増え続けないように）
+    const left = await findIssues(this.fileName.replace(/\.[^.]+$/, '.xlsx'), bytes);
+    if (left.length) throw new Error(`取り除けない部分が残ります（${left.map(issueText).join('、')}）`);
+    const used = new Set((await this.dir.list()).map((e) => e.name.toLowerCase()));
+    const name = removedName(this.fileName, (n) => used.has(n.toLowerCase()));
+    // 調べてから書くまでに、他の人が同じ名前で作っていたら上書きしない
+    if (await this.dir.read(name)) throw new Error(`${name} が他の人に作られました。もう一度押してください`);
+    await this.dir.write(name, bytes);
+    return name;
   }
   /** 補正した今の時刻（ファイルサーバの時計） */
   serverNow() {

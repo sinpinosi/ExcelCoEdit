@@ -16,6 +16,7 @@ import { type KeptComments, readComments, restoreComments } from './comments';
 import { type KeptExternalLinks, readExternalLinks, restoreExternalLinks } from './externalLinks';
 import { type Cell, type Value, Sheet, Workbook, addXlfn, isError } from './model';
 import { type CellStyle, type DefaultFont, diffStyle, readStyle, themeColors } from './style';
+import { findIssues, issueText, type Issue } from './readonlyParts';
 import { parseBorder } from './border';
 
 export interface Loaded {
@@ -23,6 +24,8 @@ export interface Loaded {
   book: ExcelJS.Workbook;
   /** 空でなければ書き戻さない（理由の一覧） */
   readOnlyReasons: string[];
+  /** 読み取り専用にした部品と、その場所（取り除いた別名のファイルを作るのに使う） */
+  issues?: Issue[];
   /**
    * 元のファイルに無く、書き戻すときに作ったセルと、そこへ最後に書いた書式。
    * ExcelJS は新しいセルに行・列の書式を引き継ぐので、そのセルの書式は「最後に書いたもの」との差分だけを書く
@@ -195,9 +198,13 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
   // 部品の場所や有無ではなく workbook.xml の <externalReferences> で決める（部品が丸ごと無ければ broken）
   const externalLinks = await readExternalLinks(bytes);
   if (externalLinks) wb.externals = externalLinks.books;
-  const reasons = [...check.readOnlyReasons, ...drawings.readOnly];
-  if (externalLinks?.broken) reasons.push('他のブックへのリンクの部品が欠けていて、書き戻すと壊れるおそれがあります');
-  return { wb, book, readOnlyReasons: reasons, written: new Map(), tables, comments, externalLinks };
+  const old = [...check.readOnlyReasons, ...drawings.readOnly];
+  if (externalLinks?.broken) old.push('他のブックへのリンクの部品が欠けていて、書き戻すと壊れるおそれがあります');
+  // 理由には場所（シート名・グラフの名前など）を付ける。場所を調べられなかった理由はそのまま出す
+  // 調べられなかったら（壊れ気味の部品など）、箇所なしの今までの理由だけを出す
+  const issues = old.length ? await findIssues(fileName, bytes).catch(() => []) : [];
+  const reasons = [...issues.map(issueText), ...old.filter((r) => !issues.some((i) => i.message === r))];
+  return { wb, book, readOnlyReasons: reasons, issues, written: new Map(), tables, comments, externalLinks };
 }
 
 /**

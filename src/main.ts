@@ -250,7 +250,12 @@ async function openFile(h: FileSystemDirectoryHandle, fileName: string, name: st
     const session = c.mode === 'save' ? new MergeSession(opts) : new Session(opts);
     await session.open();
     session.start();
-    const editor = new Editor(app, session);
+    const editor = new Editor(app, session, (other) => {
+      // 読み取り専用の部品を除いた別名のファイルを開く（今のファイルの印を消してから）
+      editor.dispose();
+      current = null;
+      void session.leave().finally(() => openFile(h, other, name, c).catch(() => {}));
+    });
     current = { session, editor };
     document.title = `${fileName} - Excel 共同編集`;
     (app.querySelector('.grid-wrap') as HTMLElement).focus();
