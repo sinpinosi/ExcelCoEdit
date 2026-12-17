@@ -3,9 +3,10 @@
  * ExcelJS は読み込んだピボットテーブル（xl/pivotTables）とそのキャッシュ（xl/pivotCache）、
  * workbook.xml の <pivotCaches> を捨てるので、読み込んだときの部品を取っておいて書き戻す。
  * ピボットの書式（<format dxfId>）が指す styles.xml の dxf は ExcelJS が作り直すので、書き戻す styles.xml の末尾に足して番号を付け替える。
+ * 独自のピボットスタイル（styles.xml の <tableStyle>）も ExcelJS が捨てるので、指す dxf ごと取っておいて <tableStyles> に足す。
  * ツールはピボットを編集・更新しない（範囲のセルは編集させず、範囲に交わる行・列の操作は断る：session・structure.ts）。
- * 書き戻せない形（部品が欠けている・元のデータが他のブックや外部データ・条件付き書式・独自のスタイル・
- * データモデルやスライサーとのつながり）は unsupported に入れ、ブックを読み取り専用にする
+ * 書き戻せない形（部品が欠けている・元のデータが他のブックや外部データ・条件付き書式・
+ * 定義の読めない独自のスタイル・データモデルやスライサーとのつながり）は unsupported に入れ、ブックを読み取り専用にする
  */
 import JSZip from 'jszip';
 import { parseXml, relsPathOf, sheetPaths, type XNode } from './drawing';
@@ -33,8 +34,10 @@ export interface KeptPivots {
   caches: { cacheId: string; type: string; part: Part }[];
   /** シート名 → ピボットテーブルの部品と、指すキャッシュ（caches の何番目か・rel の Id と種類） */
   sheets: Map<string, { type: string; part: Part; cache: number; cacheRel: { id: string; type: string } }[]>;
-  /** 元の styles.xml の dxf（番号 → XML）。ピボットの書式が指すものだけ */
+  /** 元の styles.xml の dxf（番号 → XML）。ピボットの書式と独自のスタイルが指すものだけ */
   dxfs: Map<number, string>;
+  /** 独自のピボットスタイルの名前 → 元の styles.xml の <tableStyle>（接頭辞付きの属性は除く） */
+  tableStyles: Map<string, string>;
   /** シート名 → ピボットの範囲 */
   ranges: Map<string, PivotRange[]>;
   /** 書き戻せないピボット（箇所の文）。1つでもあれば書き戻さない */
@@ -79,7 +82,7 @@ export async function readPivots(bytes: Uint8Array): Promise<KeptPivots | undefi
   const hasParts = names.some((n) => /^xl\/pivot(?:Tables|Cache)\//i.test(n));
   if (!cacheNodes.length && !hasParts) return undefined;
 
-  const kept: KeptPivots = { caches: [], sheets: new Map(), dxfs: new Map(), ranges: new Map(), unsupported: [] };
+  const kept: KeptPivots = { caches: [], sheets: new Map(), dxfs: new Map(), tableStyles: new Map(), ranges: new Map(), unsupported: [] };
   const ct = await readCt(zip);
   const wbRels = new Map((await rawRels(zip, 'xl/workbook.xml')).map((r) => [r.id, r]));
   // データモデル・スライサー・タイムラインとのつながり（workbook の extLst）。書き戻せない
@@ -115,6 +118,7 @@ export async function readPivots(bytes: Uint8Array): Promise<KeptPivots | undefi
   const stylesXml = (await zip.file('xl/styles.xml')?.async('string')) ?? '';
   const stRoot = parseXml(stylesXml).children.find((c) => c.local === 'styleSheet');
   const origDxfs = stRoot && !stRoot.name.includes(':') ? (child(stRoot, 'dxfs')?.children.filter((c) => c.local === 'dxf') ?? []) : undefined;
+  const origStyles = stRoot && !stRoot.name.includes(':') ? (child(stRoot, 'tableStyles')?.children.filter((c) => c.local === 'tableStyle') ?? []) : [];
 
   const reached = new Set<string>();
   for (const [sheet, path] of await sheetPaths(zip)) {
@@ -144,17 +148,24 @@ export async function readPivots(bytes: Uint8Array): Promise<KeptPivots | undefi
         where('条件付き書式付き');
         continue;
       }
+      // 独自のスタイルは定義（<tableStyle>）ごと書き戻す
       const style = child(root, 'pivotTableStyleInfo')?.attrs.name;
+      let styleXml: string | undefined;
       if (style && !BUILTIN_STYLE.test(style)) {
-        where('独自のスタイル');
-        continue;
+        const def = origStyles.find((t) => t.attrs.name === style);
+        if (!def) {
+          where('独自のスタイルの定義が読めない');
+          continue;
+        }
+        styleXml = cleanTableStyle(stylesXml.slice(def.start, def.end));
       }
-      const ids = dxfIds(xml);
+      const ids = [...dxfIds(xml), ...(styleXml ? dxfIds(styleXml) : [])];
       if (ids.length && (!origDxfs || ids.some((i) => !origDxfs[i]))) {
         where('書式が読めない');
         continue;
       }
       for (const i of ids) kept.dxfs.set(i, stylesXml.slice(origDxfs![i].start, origDxfs![i].end));
+      if (style && styleXml) kept.tableStyles.set(style, styleXml);
       // キャッシュは workbook から取っておくので、ピボットテーブルの部品からはたどらない
       const seen = new Set([resolve(tablePath, cr.target)]);
       const part = await capture(zip, tablePath, ct, seen);
@@ -178,6 +189,42 @@ export async function readPivots(bytes: Uint8Array): Promise<KeptPivots | undefi
 
 /** workbook.xml で <pivotCaches> より後に来る要素 */
 const AFTER_CACHES = ['smartTagPr', 'smartTagTypes', 'webPublishing', 'fileRecoveryPr', 'webPublishObjects', 'extLst'];
+
+/** <tableStyle> から接頭辞付きの属性（xr9:uid など。書き戻す styles.xml では名前空間が宣言されない）を除く */
+function cleanTableStyle(xml: string): string {
+  // 引用符の中の > や「x:y=」に当たらないよう、タグも属性も値ごと読み進める
+  return xml.replace(/<(?:[^>"']|"[^"]*"|'[^']*')+>/g, (tag) =>
+    tag.replace(/\s([\w.:-]+)\s*=\s*("[^"]*"|'[^']*')/g, (m, name: string) => (name.includes(':') && !name.startsWith('xmlns:') ? '' : m)),
+  );
+}
+
+/** dxfId の番号を付け替える */
+const remapDxf = (xml: string, map: Map<number, number>) =>
+  map.size ? xml.replace(/(\sdxfId\s*=\s*")(\d+)(")/g, (m, a: string, n: string, b: string) => (map.has(Number(n)) ? `${a}${map.get(Number(n))}${b}` : m)) : xml;
+
+/** styles.xml の <tableStyles> に独自のスタイルを足す（同じ名前があれば足さない） */
+function appendTableStyles(stylesXml: string, styles: string[]): string {
+  if (!styles.length) return stylesXml;
+  const root = parseXml(stylesXml).children.find((c) => c.local === 'styleSheet');
+  if (!root) throw new Error('styles.xml が読めません');
+  const node = child(root, 'tableStyles');
+  const have = node?.children.filter((c) => c.local === 'tableStyle') ?? [];
+  const names = new Set(have.map((t) => t.attrs.name));
+  const add = styles.filter((x) => !names.has(parseXml(x).children[0]?.attrs.name ?? ''));
+  if (!add.length) return stylesXml;
+  const total = have.length + add.length;
+  if (node) {
+    const raw = stylesXml.slice(node.start, node.end);
+    const open = /^<[^>]*?(\/?)>/.exec(raw)!;
+    const head = open[0].replace(/\/>$/, '>').replace(/\scount\s*=\s*"[^"]*"/, '').replace(/^<([^\s/>]+)/, `<$1 count="${total}"`);
+    const inner = open[1] ? '' : raw.slice(open[0].length, raw.lastIndexOf('</'));
+    return stylesXml.slice(0, node.start) + `${head}${inner}${add.join('')}</${node.name}>` + stylesXml.slice(node.end);
+  }
+  // スキーマの並び：dxfs → tableStyles → colors → extLst
+  const after = child(root, 'colors') ?? child(root, 'extLst');
+  const at = after ? after.start : stylesXml.lastIndexOf('</');
+  return stylesXml.slice(0, at) + `<tableStyles count="${total}">${add.join('')}</tableStyles>` + stylesXml.slice(at);
+}
 
 /** styles.xml の <dxfs> の末尾に足し、元の番号 → 新しい番号を返す */
 function appendDxfs(stylesXml: string, dxfs: Map<number, string>): { xml: string; map: Map<number, number> } {
@@ -212,12 +259,12 @@ export async function restorePivots(bytes: Uint8Array, kept: KeptPivots | undefi
   let wbXml = (await zip.file('xl/workbook.xml')?.async('string')) ?? '';
   if (!wbXml.includes('</sheets>')) throw new Error('workbook.xml が読めません');
 
-  // ピボットの書式の dxf
+  // ピボットの書式・独自のスタイルの dxf と、独自のスタイルの定義
   let dxfMap = new Map<number, number>();
-  if (kept.dxfs.size) {
+  if (kept.dxfs.size || kept.tableStyles.size) {
     const r = appendDxfs((await zip.file('xl/styles.xml')?.async('string')) ?? '', kept.dxfs);
-    zip.file('xl/styles.xml', r.xml);
     dxfMap = r.map;
+    zip.file('xl/styles.xml', appendTableStyles(r.xml, [...kept.tableStyles.values()].map((x) => remapDxf(x, dxfMap))));
   }
 
   // キャッシュ（workbook の rels と <pivotCaches>）
@@ -245,10 +292,7 @@ export async function restorePivots(bytes: Uint8Array, kept: KeptPivots | undefi
     const sItems = rels.map((r) => relTag(r.id, r.type, r.target, r.external));
     for (const k of list) {
       let data = k.part.data;
-      if (dxfMap.size) {
-        const xml = new TextDecoder().decode(data).replace(/(\sdxfId\s*=\s*")(\d+)(")/g, (m, a: string, n: string, b: string) => (dxfMap.has(Number(n)) ? `${a}${dxfMap.get(Number(n))}${b}` : m));
-        data = new TextEncoder().encode(xml);
-      }
+      if (dxfMap.size) data = new TextEncoder().encode(remapDxf(new TextDecoder().decode(data), dxfMap));
       const path = place(zip, { ...k.part, data, rels: [] }, ct);
       const pItems = k.part.rels.map((r) => (r.part ? relTag(r.id, r.type, relative(path, place(zip, r.part, ct))) : relTag(r.id, r.type, r.external ?? '', true)));
       pItems.push(relTag(k.cacheRel.id, k.cacheRel.type, relative(path, cachePaths[k.cache])));

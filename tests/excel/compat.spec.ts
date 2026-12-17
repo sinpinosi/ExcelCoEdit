@@ -253,13 +253,13 @@ const STRUCT_ALLOWED: { path: string; why: string }[] = [
 ];
 
 /**
- * 読み取り専用になるファイル（独自のスタイルのピボットと、そのピボットグラフのグラフシート）から、帯のボタンで「その部分を除いた別名のファイル」を作る。
+ * 読み取り専用になるファイル（条件付き書式付きのピボットと、そのピボットグラフのグラフシート）から、帯のボタンで「その部分を除いた別名のファイル」を作る。
  * 作ったファイルが Excel で修復なしに開け、除いた部品のほかは元と変わらないかを確かめる
  */
 const REMOVED_ALLOWED: { path: string; why: string }[] = [
   { path: 'order', why: 'ピボットグラフのグラフシート（数量グラフ）を除いたため' },
   { path: 'chartsheets[数量グラフ]', why: 'ピボットグラフのグラフシートを除いたため' },
-  { path: 'sheets[集計].pivots', why: '書き戻せない（独自のスタイルの）ピボットテーブルを除いたため' },
+  { path: 'sheets[集計].pivots', why: '書き戻せない（条件付き書式付きの）ピボットテーブルを除いたため' },
   { path: 'sheets[単価表].pivots', why: 'ピボットテーブルを除くときは、キャッシュを共有しうるのでブックのピボットをすべて除くため' },
 ];
 
@@ -292,7 +292,7 @@ test('読み取り専用の部品を除いた別名のファイルが Excel で�
   // シートの上のグラフ・ふつうのグラフシートは部品ごと書き戻せるので、読み取り専用の理由にならない
   await expect(banner).not.toContainText('金額グラフ');
   await expect(banner).not.toContainText('単価の推移');
-  await expect(banner).toContainText('シート「集計」のピボットテーブル「品名別」（独自のスタイル）');
+  await expect(banner).toContainText('シート「集計」のピボットテーブル「品名別」（条件付き書式付き）');
   // 書き戻せるピボットも、ピボットを除くときは一緒に除くので帯に出る
   await expect(banner).toContainText('シート「単価表」のピボットテーブル「品名別」');
 

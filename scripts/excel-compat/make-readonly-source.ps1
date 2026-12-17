@@ -26,11 +26,8 @@ try {
   $pt = $pc.CreatePivotTable('集計!R3C1', '品名別')
   $pt.PivotFields('品名').Orientation = 1  # xlRowField
   [void]$pt.AddDataField($pt.PivotFields('金額'), '合計 / 金額', -4157)  # xlSum
-  # 独自のピボットスタイル。ツールは書き戻せないので、ピボット（とピボットグラフ）が読み取り専用の理由になる
-  $ts = $wb.TableStyles.Add('自分のピボット')
-  $ts.ShowAsAvailablePivotTableStyle = $true
-  $ts.ShowAsAvailableTableStyle = $false
-  $pt.TableStyle2 = $ts
+  # ピボットの条件付き書式（データバー）。ツールは書き戻せないので、ピボット（とピボットグラフ）が読み取り専用の理由になる
+  [void]$pt.DataBodyRange.FormatConditions.AddDatabar()
 
   # ピボットグラフのグラフシート（最後に置く）。ふつうのグラフシートは書き戻せるので、ピボットグラフだけが読み取り専用の理由になる
   $cs = $wb.Charts.Add([Type]::Missing, $wb.Sheets.Item($wb.Sheets.Count)); $cs.Name = '数量グラフ'

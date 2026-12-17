@@ -26,7 +26,7 @@ const TABLE = (opts: { ref?: string; pages?: number; dxf?: boolean; style?: stri
   `<pivotTableStyleInfo name="${opts.style ?? 'PivotStyleLight16'}" showRowHeaders="1" showColHeaders="1"/></pivotTableDefinition>`;
 
 /** データ（A1:B5 が元のデータ）・集計（C3:D6 にピボット「品名別」）のブック */
-async function source(opts: { ref?: string; pages?: number; dxf?: boolean; style?: string; cacheRef?: string } = {}): Promise<Uint8Array> {
+async function source(opts: { ref?: string; pages?: number; dxf?: boolean; style?: string; cacheRef?: string; tableStyle?: boolean } = {}): Promise<Uint8Array> {
   const b = new ExcelJS.Workbook();
   const d = b.addWorksheet('データ');
   for (const row of [['品名', '数量'], ['りんご', 3], ['みかん', 5], ['りんご', 2], ['ぶどう', 1]]) d.addRow(row);
@@ -46,6 +46,17 @@ async function source(opts: { ref?: string; pages?: number; dxf?: boolean; style
     const st = await zip.file('xl/styles.xml')!.async('string');
     const dxf = '<dxf><font><b/><color rgb="FFFF0000"/></font></dxf>';
     zip.file('xl/styles.xml', /<dxfs[^>]*\/>/.test(st) ? st.replace(/<dxfs[^>]*\/>/, `<dxfs count="1">${dxf}</dxfs>`) : st.replace(/<dxfs[^>]*>[\s\S]*?<\/dxfs>/, `<dxfs count="1">${dxf}</dxfs>`).replace(/(?=<tableStyles)/, /<dxfs/.test(st) ? '' : `<dxfs count="1">${dxf}</dxfs>`));
+  }
+  if (opts.tableStyle) {
+    // 独自のスタイル（dxf を 1 つ指す。xr9:uid は名前空間ごと付ける）
+    let st = await zip.file('xl/styles.xml')!.async('string');
+    const n = [...st.matchAll(/<dxf>/g)].length;
+    const dxf = '<dxf><fill><patternFill><bgColor rgb="FF00FF00"/></patternFill></fill></dxf>';
+    st = /<dxfs[^>]*\/>/.test(st) ? st.replace(/<dxfs[^>]*\/>/, `<dxfs count="1">${dxf}</dxfs>`) : /<\/dxfs>/.test(st) ? st.replace(/<dxfs count="\d+"/, `<dxfs count="${n + 1}"`).replace('</dxfs>', `${dxf}</dxfs>`) : st.replace(/(<\/cellStyles>)/, `$1<dxfs count="1">${dxf}</dxfs>`);
+    const def = `<tableStyle name="${opts.style}" table="0" count="1" xr9:uid="{1}"><tableStyleElement type="wholeTable" dxfId="${n}"/></tableStyle>`;
+    st = st.replace(/<styleSheet /, '<styleSheet xmlns:xr9="http://schemas.microsoft.com/office/spreadsheetml/2016/revision9" ');
+    st = /<tableStyles[^>]*\/>/.test(st) ? st.replace(/<tableStyles([^>]*)count="0"([^>]*)\/>/, `<tableStyles$1count="1"$2>${def}</tableStyles>`) : st.replace(/(<\/dxfs>)/, `$1<tableStyles count="1">${def}</tableStyles>`);
+    zip.file('xl/styles.xml', st);
   }
   let ct = await zip.file('[Content_Types].xml')!.async('string');
   ct = ct.replace(
@@ -117,8 +128,28 @@ describe('ピボットテーブルの読み込みと書き戻し', () => {
     expect(/<dxfs count="(\d+)"/.exec(styles)![1]).toBe(String(dxfs.length));
   });
 
-  it('独自のスタイル・他のブックが元のデータ・部品が欠けているものは読み取り専用', async () => {
-    expect((await readPivots(await source({ style: '自分の' })))!.unsupported).toEqual(['シート「集計」のピボットテーブル「品名別」（独自のスタイル）']);
+  it('独自のスタイルは定義と指す dxf ごと styles.xml に書き戻す', async () => {
+    const loaded = await readXlsx('a.xlsx', await source({ style: '自分の', tableStyle: true }));
+    expect(loaded.readOnlyReasons).toEqual([]);
+    const out = await writeXlsx(loaded);
+    const { table } = await pivotParts(out);
+    expect(table).toContain('<pivotTableStyleInfo name="自分の"');
+    const styles = (await text(out, 'xl/styles.xml'))!;
+    const def = /<tableStyle name="自分の"[\s\S]*?<\/tableStyle>/.exec(styles)![0];
+    expect(def).not.toContain('xr9:');
+    const n = Number(/dxfId="(\d+)"/.exec(def)![1]);
+    const dxfs = [...styles.matchAll(/<dxf>[\s\S]*?<\/dxf>/g)].map((m) => m[0]);
+    expect(dxfs[n]).toContain('FF00FF00');
+    expect(/<tableStyles count="(\d+)"/.exec(styles)![1]).toBe(String([...styles.matchAll(/<tableStyle /g)].length));
+    // もう一度読んで保存しても、同じ名前を二重に足さない
+    const again = await readXlsx('a.xlsx', out);
+    expect(again.readOnlyReasons).toEqual([]);
+    const styles2 = (await text(await writeXlsx(again), 'xl/styles.xml'))!;
+    expect([...styles2.matchAll(/<tableStyle name="自分の"/g)].length).toBe(1);
+  });
+
+  it('定義の読めない独自のスタイル・他のブックが元のデータ・部品が欠けているものは読み取り専用', async () => {
+    expect((await readPivots(await source({ style: '自分の' })))!.unsupported).toEqual(['シート「集計」のピボットテーブル「品名別」（独自のスタイルの定義が読めない）']);
     const ext = await JSZip.loadAsync(await source());
     ext.file('xl/pivotCache/pivotCacheDefinition1.xml', CACHE().replace('<worksheetSource ', '<worksheetSource r:id="rId2" '));
     expect((await readPivots(await ext.generateAsync({ type: 'uint8array' })))!.unsupported).toEqual(['シート「集計」のピボットテーブル「品名別」（元のデータが他のブック）']);

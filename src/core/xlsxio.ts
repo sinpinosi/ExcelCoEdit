@@ -212,7 +212,7 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
   if (chartsheets?.kept.broken) old.push('グラフシートの部品が欠けていて、書き戻すとグラフシートが消えます');
   if (chartsheets?.kept.unsupported) old.push(chartsheets.kept.unsupported);
   // 読めなければ読み取り専用にする（ピボットの部品が壊れ気味のファイル）
-  const pivots = await readPivots(bytes).catch(() => ({ caches: [], sheets: new Map(), dxfs: new Map(), ranges: new Map(), unsupported: ['ブック全体（部品が読めない）'] }) as KeptPivots);
+  const pivots = await readPivots(bytes).catch(() => ({ caches: [], sheets: new Map(), dxfs: new Map(), tableStyles: new Map(), ranges: new Map(), unsupported: ['ブック全体（部品が読めない）'] }) as KeptPivots);
   if (pivots?.unsupported.length) old.push(PIVOT_MESSAGE);
   for (const sh of wb.sheets) {
     const r = pivots?.ranges.get(sh.name);
