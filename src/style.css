@@ -327,7 +327,51 @@ button:disabled {
   padding: 3px 10px;
   border-bottom: 1px solid var(--line);
   background: #fafafa;
-  flex-wrap: wrap;
+  /* 折り返さない。入らない分は「…」の一覧へ移す（fitFmtBar） */
+  flex-wrap: nowrap;
+  position: relative;
+}
+.fmtbar > * {
+  flex: none;
+}
+.fmtbar .grp {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.fmt-more[hidden],
+.fmt-more-pop[hidden] {
+  display: none;
+}
+.fmt-more {
+  margin-left: 4px;
+  font-weight: bold;
+  letter-spacing: 1px;
+}
+.fmt-more-pop {
+  position: absolute;
+  z-index: 40;
+  top: 100%;
+  right: 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 6px;
+  background: #fafafa;
+  border: 1px solid #c8c8c8;
+  border-radius: 4px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+}
+.fmt-more-pop .grp {
+  align-self: stretch;
+}
+.fmt-more-pop .grp + .grp {
+  border-top: 1px solid #e2e2e2;
+  padding-top: 4px;
+}
+.fmt-more-pop .sep {
+  display: none;
 }
 .fmtbar select {
   height: 26px;

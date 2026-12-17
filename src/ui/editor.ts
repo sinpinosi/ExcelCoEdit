@@ -302,6 +302,9 @@ export class Editor {
   /** 色のボタンの本体を押したときに使う色（最後に選んだ色） */
   private lastColor: Record<ColorKind, string | null> = { color: '#ff0000', fill: '#ffff00', line: '#000000' };
   private fmtBar!: HTMLElement;
+  /** 書式バーの幅の監視（dispose で外す） */
+  private fmtRO?: ResizeObserver;
+  private fmtFrame = 0;
   private palette!: HTMLElement;
   /** 挿入する図形の一覧 */
   private shapeMenu!: HTMLElement;
@@ -421,6 +424,8 @@ export class Editor {
     document.removeEventListener('keydown', this.onCtrlS, true);
     window.removeEventListener('resize', this.onResize);
     document.removeEventListener('mousedown', this.onDocDown, true);
+    this.fmtRO?.disconnect();
+    cancelAnimationFrame(this.fmtFrame);
   }
 
   /** 色の一覧の外を押したら閉じる */
@@ -431,6 +436,12 @@ export class Editor {
     if (this.headMenu && !this.headMenu.hidden && !this.headMenu.contains(t)) this.headMenu.hidden = true;
     if (this.shapeMenu && !this.shapeMenu.hidden && !this.shapeMenu.contains(t) && !t.closest?.('.shape-insert')) this.shapeMenu.hidden = true;
     if (this.borderMenu && !this.borderMenu.hidden && !this.borderMenu.contains(t) && !t.closest?.('.border-split .drop')) this.borderMenu.hidden = true;
+    // 「…」の一覧は、その中・「…」・そこから開いたメニューの外を押したら閉じる
+    const pop = this.fmtBar?.querySelector<HTMLElement>('.fmt-more-pop');
+    if (pop && !pop.hidden && !t.closest?.('.fmt-more-pop, .fmt-more, .palette, .shape-menu, .border-menu')) {
+      pop.hidden = true;
+      this.fmtBar.querySelector('.fmt-more')?.classList.remove('on');
+    }
     if (!this.palette || this.palette.hidden) return;
     if (this.palette.contains(t) || t.closest?.('.split .drop')) return;
     this.palette.hidden = true;
@@ -495,32 +506,42 @@ export class Editor {
           <span class="people" data-test="people"></span>
         </div>
         <div class="fmtbar" data-test="fmtbar">
-          <select class="font" data-test="fmt-font" title="フォント"></select>
-          <select class="size" data-test="fmt-size" title="フォント サイズ"></select>
-          <span class="sep"></span>
-          <button class="tb" data-k="bold" data-test="fmt-bold" title="太字 (Ctrl+B)"><b>B</b></button>
-          <button class="tb" data-k="italic" data-test="fmt-italic" title="斜体 (Ctrl+I)"><i>I</i></button>
-          <button class="tb" data-k="underline" data-test="fmt-underline" title="下線 (Ctrl+U)"><u>U</u></button>
-          <button class="tb" data-k="strike" data-test="fmt-strike" title="取り消し線 (Ctrl+5)"><s>S</s></button>
-          <span class="sep"></span>
-          <span class="split" data-kind="fill"><button class="tb main" data-test="fmt-fill" title="塗りつぶしの色"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M3 7l5-5 5 5-5 5z" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M13.5 9.5c0 1 .7 1.6.7 2.3a.7.7 0 0 1-1.4 0c0-.7.7-1.3.7-2.3z" fill="currentColor"/></svg><span class="swatch"></span></button><button class="tb drop" data-test="fmt-fill-menu" title="塗りつぶしの色を選ぶ">▾</button></span>
-          <span class="split" data-kind="color"><button class="tb main" data-test="fmt-color" title="フォントの色"><span class="glyph">A</span><span class="swatch"></span></button><button class="tb drop" data-test="fmt-color-menu" title="フォントの色を選ぶ">▾</button></span>
-          <span class="split" data-kind="line" hidden><button class="tb main" data-test="fmt-line" title="図形の枠線の色"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="2.5" y="2.5" width="11" height="9" fill="none" stroke="currentColor" stroke-width="1.6"/></svg><span class="swatch"></span></button><button class="tb drop" data-test="fmt-line-menu" title="図形の枠線の色を選ぶ">▾</button></span>
-          <span class="border-split"><button class="tb main" data-test="fmt-border" title="罫線"></button><button class="tb drop" data-test="fmt-border-menu" title="罫線の種類を選ぶ">▾</button></span>
-          <span class="sep"></span>
-          <button class="tb" data-h="left" data-test="fmt-left" title="左揃え"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M2 6.5h8M2 10h12M2 13.5h8" stroke="currentColor" stroke-width="1.4"/></svg></button>
-          <button class="tb" data-h="center" data-test="fmt-center" title="中央揃え"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M4 6.5h8M2 10h12M4 13.5h8" stroke="currentColor" stroke-width="1.4"/></svg></button>
-          <button class="tb" data-h="right" data-test="fmt-right" title="右揃え"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M6 6.5h8M2 10h12M6 13.5h8" stroke="currentColor" stroke-width="1.4"/></svg></button>
-          <button class="tb" data-k="wrap" data-test="fmt-wrap" title="折り返して全体を表示する：セルの幅に合わせて文字を折り返す"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M2 7.5h10a2 2 0 0 1 0 4H8.5M10 10l-1.6 1.5L10 13M2 12h4" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></button>
-          <span class="sep"></span>
-          <button class="tb merge" data-test="fmt-merge" title="セルの結合：選んだ範囲を1つのセルにする（結合したセルを選んで押すと解除）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="1.5" y="2.5" width="13" height="11" rx="1" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M3.5 8h9M3.5 8l2-2M3.5 8l2 2M12.5 8l-2-2M12.5 8l-2 2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></button>
-          <button class="tb filter" data-test="fmt-filter" title="フィルター (Ctrl+Shift+L)：見出しの ▼ で、表示する行を絞り込む（自分の画面だけ。ファイルと他の人の画面は変わらない）"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12l-4.5 5.5V13l-3 1.5v-6z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg></button>
-          <button class="tb dv" data-test="fmt-valid" title="入力規則（プルダウン）：選んだ範囲のセルに、一覧から選んで入力できる ▼ を付ける（別シートのマスタの範囲か、直接入力した項目）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="1.5" y="3" width="13" height="10" rx="1" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10 3v10" stroke="currentColor" stroke-width="1.2"/><path d="M11 7l1.3 1.6L13.6 7" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></button>
-          <button class="tb painter" data-test="fmt-painter" title="書式のコピー/貼り付け：押してから、書式を貼るセルを選ぶ（ダブルクリックすると続けて貼れる。Esc でやめる）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="2" y="1.5" width="10" height="4" rx="1" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M12 3.5h2v4H7.5v2" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="6.2" y="9.5" width="2.6" height="5" rx=".8" fill="currentColor"/></svg></button>
-          <span class="sep"></span>
-          <button class="tb shape-insert" data-test="fmt-shape" title="図形の挿入：一覧から選んで、表の上をドラッグして描く（クリックだけなら標準の大きさ。Esc でやめる）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="1.5" y="1.5" width="8" height="7" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="10.5" cy="10.5" r="4" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>図形 ▾</button>
-          <span class="sep"></span>
-          <button class="tb find" data-test="fmt-find" title="検索と置換 (Ctrl+F・Ctrl+H)：セルと図形の文字を探す・置き換える"><svg viewBox="0 0 16 16" width="14" height="14"><circle cx="6.5" cy="6.5" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 10l4.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
+          <span class="grp">
+            <select class="font" data-test="fmt-font" title="フォント"></select>
+            <select class="size" data-test="fmt-size" title="フォント サイズ"></select>
+          </span>
+          <span class="grp"><span class="sep"></span>
+            <button class="tb" data-k="bold" data-test="fmt-bold" title="太字 (Ctrl+B)"><b>B</b></button>
+            <button class="tb" data-k="italic" data-test="fmt-italic" title="斜体 (Ctrl+I)"><i>I</i></button>
+            <button class="tb" data-k="underline" data-test="fmt-underline" title="下線 (Ctrl+U)"><u>U</u></button>
+            <button class="tb" data-k="strike" data-test="fmt-strike" title="取り消し線 (Ctrl+5)"><s>S</s></button>
+          </span>
+          <span class="grp"><span class="sep"></span>
+            <span class="split" data-kind="fill"><button class="tb main" data-test="fmt-fill" title="塗りつぶしの色"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M3 7l5-5 5 5-5 5z" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M13.5 9.5c0 1 .7 1.6.7 2.3a.7.7 0 0 1-1.4 0c0-.7.7-1.3.7-2.3z" fill="currentColor"/></svg><span class="swatch"></span></button><button class="tb drop" data-test="fmt-fill-menu" title="塗りつぶしの色を選ぶ">▾</button></span>
+            <span class="split" data-kind="color"><button class="tb main" data-test="fmt-color" title="フォントの色"><span class="glyph">A</span><span class="swatch"></span></button><button class="tb drop" data-test="fmt-color-menu" title="フォントの色を選ぶ">▾</button></span>
+            <span class="split" data-kind="line" hidden><button class="tb main" data-test="fmt-line" title="図形の枠線の色"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="2.5" y="2.5" width="11" height="9" fill="none" stroke="currentColor" stroke-width="1.6"/></svg><span class="swatch"></span></button><button class="tb drop" data-test="fmt-line-menu" title="図形の枠線の色を選ぶ">▾</button></span>
+            <span class="border-split"><button class="tb main" data-test="fmt-border" title="罫線"></button><button class="tb drop" data-test="fmt-border-menu" title="罫線の種類を選ぶ">▾</button></span>
+          </span>
+          <span class="grp"><span class="sep"></span>
+            <button class="tb" data-h="left" data-test="fmt-left" title="左揃え"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M2 6.5h8M2 10h12M2 13.5h8" stroke="currentColor" stroke-width="1.4"/></svg></button>
+            <button class="tb" data-h="center" data-test="fmt-center" title="中央揃え"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M4 6.5h8M2 10h12M4 13.5h8" stroke="currentColor" stroke-width="1.4"/></svg></button>
+            <button class="tb" data-h="right" data-test="fmt-right" title="右揃え"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M6 6.5h8M2 10h12M6 13.5h8" stroke="currentColor" stroke-width="1.4"/></svg></button>
+            <button class="tb" data-k="wrap" data-test="fmt-wrap" title="折り返して全体を表示する：セルの幅に合わせて文字を折り返す"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12M2 7.5h10a2 2 0 0 1 0 4H8.5M10 10l-1.6 1.5L10 13M2 12h4" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></button>
+          </span>
+          <span class="grp"><span class="sep"></span>
+            <button class="tb merge" data-test="fmt-merge" title="セルの結合：選んだ範囲を1つのセルにする（結合したセルを選んで押すと解除）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="1.5" y="2.5" width="13" height="11" rx="1" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M3.5 8h9M3.5 8l2-2M3.5 8l2 2M12.5 8l-2-2M12.5 8l-2 2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></button>
+            <button class="tb filter" data-test="fmt-filter" title="フィルター (Ctrl+Shift+L)：見出しの ▼ で、表示する行を絞り込む（自分の画面だけ。ファイルと他の人の画面は変わらない）"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 3h12l-4.5 5.5V13l-3 1.5v-6z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg></button>
+            <button class="tb dv" data-test="fmt-valid" title="入力規則（プルダウン）：選んだ範囲のセルに、一覧から選んで入力できる ▼ を付ける（別シートのマスタの範囲か、直接入力した項目）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="1.5" y="3" width="13" height="10" rx="1" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10 3v10" stroke="currentColor" stroke-width="1.2"/><path d="M11 7l1.3 1.6L13.6 7" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></button>
+            <button class="tb painter" data-test="fmt-painter" title="書式のコピー/貼り付け：押してから、書式を貼るセルを選ぶ（ダブルクリックすると続けて貼れる。Esc でやめる）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="2" y="1.5" width="10" height="4" rx="1" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M12 3.5h2v4H7.5v2" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="6.2" y="9.5" width="2.6" height="5" rx=".8" fill="currentColor"/></svg></button>
+          </span>
+          <span class="grp"><span class="sep"></span>
+            <button class="tb shape-insert" data-test="fmt-shape" title="図形の挿入：一覧から選んで、表の上をドラッグして描く（クリックだけなら標準の大きさ。Esc でやめる）"><svg viewBox="0 0 16 16" width="14" height="14"><rect x="1.5" y="1.5" width="8" height="7" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="10.5" cy="10.5" r="4" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>図形 ▾</button>
+          </span>
+          <span class="grp"><span class="sep"></span>
+            <button class="tb find" data-test="fmt-find" title="検索と置換 (Ctrl+F・Ctrl+H)：セルと図形の文字を探す・置き換える"><svg viewBox="0 0 16 16" width="14" height="14"><circle cx="6.5" cy="6.5" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 10l4.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
+          </span>
+          <button class="tb fmt-more" data-test="fmt-more" title="その他のボタン" hidden>…</button>
+          <div class="fmt-more-pop" data-test="fmt-more-pop" hidden></div>
         </div>
         <div class="palette" data-test="palette" hidden></div>
         <div class="shape-menu" data-test="shape-menu" hidden></div>
@@ -3915,9 +3936,10 @@ export class Editor {
       }
       const r = ins.getBoundingClientRect();
       const host = (m.parentElement ?? this.el).getBoundingClientRect();
-      m.style.left = `${Math.max(4, r.left - host.left)}px`;
-      m.style.top = `${r.bottom - host.top + 2}px`;
       m.hidden = false;
+      // 右端からはみ出すときは左へずらす（「…」の一覧から開いたとき）
+      m.style.left = `${Math.max(4, Math.min(r.left - host.left, host.width - m.offsetWidth - 4))}px`;
+      m.style.top = `${r.bottom - host.top + 2}px`;
     });
     this.shapeMenu.addEventListener('mousedown', (e) => e.preventDefault());
     for (const b of this.shapeMenu.querySelectorAll<HTMLButtonElement>('button[data-kind]'))
@@ -3946,9 +3968,10 @@ export class Editor {
       }
       const r = bsp.getBoundingClientRect();
       const host = (m.parentElement ?? this.el).getBoundingClientRect();
-      m.style.left = `${Math.max(4, r.left - host.left)}px`;
-      m.style.top = `${r.bottom - host.top + 2}px`;
       m.hidden = false;
+      // 右端からはみ出すときは左へずらす（「…」の一覧から開いたとき）
+      m.style.left = `${Math.max(4, Math.min(r.left - host.left, host.width - m.offsetWidth - 4))}px`;
+      m.style.top = `${r.bottom - host.top + 2}px`;
     });
     this.borderMenu.addEventListener('mousedown', (e) => e.preventDefault());
     for (const b of this.borderMenu.querySelectorAll<HTMLButtonElement>('button[data-kind]'))
@@ -3960,6 +3983,42 @@ export class Editor {
       });
     document.addEventListener('mousedown', this.onDocDown, true);
     this.paintSwatches();
+    // 幅が足りないときは、右端のまとまりから「…」の中へ移す（2段に折り返さない）
+    const more = bar.querySelector<HTMLButtonElement>('.fmt-more')!;
+    const pop = bar.querySelector<HTMLElement>('.fmt-more-pop')!;
+    more.addEventListener('click', () => {
+      pop.hidden = !pop.hidden;
+      more.classList.toggle('on', !pop.hidden);
+    });
+    // 通知の中で DOM を動かすと「ResizeObserver loop」のエラーになりうるので、次の描画の前にまとめて並べ直す
+    this.fmtRO = new ResizeObserver(() => {
+      cancelAnimationFrame(this.fmtFrame);
+      this.fmtFrame = requestAnimationFrame(() => this.fitFmtBar());
+    });
+    this.fmtRO.observe(bar);
+    // 文字の読み込みでボタンの幅が変わることがある（バーの幅は変わらないので、上では気づけない）
+    void document.fonts?.ready.then(() => this.fitFmtBar());
+  }
+
+  /** 書式バーを1段に収める：入らないまとまりを「…」の一覧へ移す */
+  private fitFmtBar() {
+    const bar = this.fmtBar;
+    if (!bar?.isConnected) return;
+    const more = bar.querySelector<HTMLButtonElement>('.fmt-more')!;
+    const pop = bar.querySelector<HTMLElement>('.fmt-more-pop')!;
+    // いったん全部バーに戻してから、はみ出す分を後ろから移す
+    for (const g of [...pop.querySelectorAll<HTMLElement>(':scope > .grp')]) bar.insertBefore(g, more);
+    const limit = () => bar.getBoundingClientRect().right - parseFloat(getComputedStyle(bar).paddingRight);
+    const over = (el: HTMLElement) => el.getBoundingClientRect().right > limit() + 0.5;
+    const inBar = () => [...bar.querySelectorAll<HTMLElement>(':scope > .grp')];
+    more.hidden = true;
+    if (!over(inBar().at(-1)!)) {
+      pop.hidden = true;
+      more.classList.remove('on');
+      return;
+    }
+    more.hidden = false;
+    while (inBar().length > 1 && over(more)) pop.prepend(inBar().at(-1)!);
   }
 
   /** 選んでいる範囲に罫線を引く（消す）。図形を選んでいるときは何もしない */
@@ -4015,7 +4074,11 @@ export class Editor {
     this.fmtBar.querySelector('.dv')!.classList.toggle('on', !!this.sheet.validations.length && !!ruleIn(this.sheet.validations, g));
     // 図形を選んでいる間は、枠線の色を出し、文字の大きさ・横の配置を図形に合わせる
     const shape = this.selShape ? this.findShape(this.selShape) : undefined;
-    this.fmtBar.querySelector<HTMLElement>('.split[data-kind="line"]')!.hidden = !shape;
+    const lineSplit = this.fmtBar.querySelector<HTMLElement>('.split[data-kind="line"]')!;
+    if (lineSplit.hidden !== !shape) {
+      lineSplit.hidden = !shape;
+      this.fitFmtBar(); // ボタンが増減して幅が変わる
+    }
     if (shape) {
       const sz = shape.textSize ?? 11;
       if (![...size.options].some((o) => o.value === String(sz))) {
@@ -4481,9 +4544,9 @@ export class Editor {
     });
     const r = btn.getBoundingClientRect();
     const host = (p.parentElement ?? this.el).getBoundingClientRect();
-    p.style.left = `${Math.max(4, r.left - host.left - 24)}px`;
-    p.style.top = `${r.bottom - host.top + 2}px`;
     p.hidden = false;
+    p.style.left = `${Math.max(4, Math.min(r.left - host.left - 24, host.width - p.offsetWidth - 4))}px`;
+    p.style.top = `${r.bottom - host.top + 2}px`;
   }
 
   /** 書式のコピー：選んでいる範囲の書式を取る */
