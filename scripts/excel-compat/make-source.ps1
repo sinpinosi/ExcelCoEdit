@@ -77,6 +77,11 @@ try {
   $s2.Range('D1:E1').Value2 = @('区分', '件数')
   $s2.Range('D2').Value2 = '甲'; $s2.Range('E2').Formula = '1'; $s2.Range('D3').Value2 = '乙'; $s2.Range('E3').Formula = '2'
   $lo = $s2.ListObjects.Add(1, $s2.Range('D1:E3'), [Type]::Missing, 1); $lo.Name = '区分表'
+  # ピボットテーブル（元のデータはデータ!A1:D5。単価表の行・列の操作と交わらない A8 に置く）
+  $pc = $wb.PivotCaches().Create(1, 'データ!R1C1:R5C4')
+  $pt = $pc.CreatePivotTable('単価表!R8C1', '品名別')
+  $pt.PivotFields('品名').Orientation = 1  # xlRowField
+  [void]$pt.AddDataField($pt.PivotFields('数量'), '合計 / 数量', -4157)  # xlSum
 
   # --- 図形・画像 ---
   $r1 = $s1.Shapes.AddShape(1, 400, 30, 100, 40); $r1.Name = '四角1'; $r1.TextFrame2.TextRange.Text = '四角'

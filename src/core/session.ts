@@ -23,6 +23,7 @@ import { contentHash } from './merge';
 import { type StylePatch, cleanPatch } from './style';
 import { type Loaded, applyCells, applyCols, applyMerges, applyRows, readXlsx, refreshResults, writeXlsx } from './xlsxio';
 import { type Issue, findIssues, issueText, removeIssues, removedName } from './readonlyParts';
+import { pivotEditMessage, pivotOverlap } from './pivots';
 
 export interface CellPos {
   sheet: string;
@@ -628,6 +629,19 @@ export class Session {
   onShapes: () => void = () => {};
   /** 入力規則が変わった（画面は ▼ を描き直す） */
   onRules: () => void = () => {};
+  /** 変更を断った（ピボットテーブルの中など。画面は文を出す） */
+  onBlocked: (msg: string) => void = () => {};
+
+  /** 範囲がピボットテーブルに重なるなら断りの文（ピボットの中は Excel でしか変えられない） */
+  pivotBlock(sheet: string, r: { r1: number; c1: number; r2: number; c2: number }): string | undefined {
+    const p = pivotOverlap(this.loaded.wb.sheet(sheet)?.pivots, r);
+    return p ? pivotEditMessage(p.name) : undefined;
+  }
+
+  /** セルがピボットテーブルの中なら断りの文 */
+  pivotBlockAt(pos: CellPos): string | undefined {
+    return this.pivotBlock(pos.sheet, { r1: pos.row, c1: pos.col, r2: pos.row, c2: pos.col });
+  }
   /** 行・列の挿入・削除でブックを読み直した（画面は編集・元に戻すの履歴を捨てて描き直す）。ops は当たった操作（順に）。
    * mine は、自分が書いた操作（ops の中の最初の同じ操作がそれ。他の人の同じ操作と見分けるため、書けたときだけ渡す） */
   onStruct: (ops: StructOp[], mine?: StructOp) => void = () => {};
@@ -1029,6 +1043,7 @@ export class Session {
 
   /** セルを結合・解除する（ツールバーの結合ボタン、元に戻す）。結合するときは、重なる結合を解除する記録も渡す */
   async setMerges(items: MergeChange[]) {
+    let blocked: string | undefined;
     const ok = items.flatMap((it) => {
       const range = typeof it.sheet === 'string' ? normRange(it.range) : null;
       return range ? [{ sheet: it.sheet, range, on: !!it.on }] : [];
@@ -1043,13 +1058,21 @@ export class Session {
       for (const it0 of [...ok.filter((x) => !x.on), ...ok.filter((x) => x.on)]) {
         const it = mv(it0);
         if (!it) continue;
+        // ピボットとの重なりは、ほかの人の行・列の操作で付け替えた後の位置で見る
+        const rect = parseRange(it.range);
+        const ng = rect ? this.pivotBlock(it.sheet, rect) : undefined;
+        if (ng) {
+          blocked ??= ng;
+          continue;
+        }
         const cur = this.stamps.get(mergeKey(it.sheet, it.range));
         const op: MergeOp = { ...it, ts: Math.max(now, cur ? cur.ts + 1 : 0), user: this.id, seq: ++this.seq };
         if (this.applyMergeOp(op)) hit = true;
         text += this.opLine(op);
       }
-      await this.appendOps(text);
+      if (text) await this.appendOps(text);
     });
+    if (blocked) this.onBlocked(blocked);
     if (hit) this.onMerges();
   }
 
@@ -1167,16 +1190,20 @@ export class Session {
     if (!validPos(pos)) return;
     const changed: CellPos[] = [];
     const mv = this.since();
+    let blocked: string | undefined;
     await this.serial(async () => {
       const at = mv({ sheet: pos.sheet, row: pos.row, col: pos.col, input });
       if (!at) return;
       const p = { sheet: at.sheet, row: at.row, col: at.col };
+      blocked = this.pivotBlockAt(p);
+      if (blocked) return;
       const ts = this.nextTs(this.serverNow(), p, at.input, undefined);
       const op: Op = { ...p, ts, user: this.id, seq: ++this.seq, input: at.input };
       this.applyOp(op, changed);
       this.engine.invalidate();
       await this.appendOps(this.opLine(op));
     });
+    if (blocked) this.onBlocked(blocked);
     this.onCells(changed);
     // 鍵の印がすぐ消えるよう、次の回を待たずに presence も書く
     // 書いている間に同じセルの編集を始め直していたら（Enter の後すぐ戻ったなど）、その編集は残す
@@ -1192,6 +1219,7 @@ export class Session {
     if (!ok.length) return;
     const changed: CellPos[] = [];
     const mv = this.since();
+    let blocked: string | undefined;
     await this.serial(async () => {
       const now = this.serverNow();
       let text = '';
@@ -1201,6 +1229,11 @@ export class Session {
         const { input } = at;
         const { fmt, style } = it;
         const pos = { sheet: at.sheet, row: at.row, col: at.col };
+        const ng = this.pivotBlockAt(pos);
+        if (ng) {
+          blocked ??= ng;
+          continue;
+        }
         const ts = this.nextTs(now, pos, input, style);
         const op: Op = {
           sheet: pos.sheet,
@@ -1219,6 +1252,7 @@ export class Session {
       this.engine.invalidate();
       await this.appendOps(text);
     });
+    if (blocked) this.onBlocked(blocked);
     this.onCells(changed);
   }
 

@@ -2,14 +2,16 @@
  * 行・列の挿入・削除（.xlsx の中身を直接組み替える）。
  * - 入力は writeXlsx が書き出した bytes（共有数式は展開済み）。出力も bytes で、呼び出し側が書いてから開き直す
  * - 付け替えるもの：セルの番地、列幅、数式（他のシートからの参照・名前の定義も）、結合、dimension、条件付き書式、
- *   入力規則（x14 も）、ハイパーリンク、オートフィルター、選択・ウィンドウ枠、改ページ、図形の位置、テーブルの範囲
+ *   入力規則（x14 も）、ハイパーリンク、オートフィルター、選択・ウィンドウ枠、改ページ、図形の位置、テーブルの範囲、
+ *   ピボットテーブルの位置と元のデータの範囲
  * - 消えた所を指す参照は #REF! にする（Excel と同じ）。calcChain は消す（Excel が開くときに作り直す）
- * - メモのあるシート・列の操作がテーブルに交わるときなどは StructError で断る
+ * - メモのあるシート・列の操作がテーブルに交わるとき・ピボットテーブル（元のデータの見出し）に交わるときなどは StructError で断る
  */
 import JSZip from 'jszip';
 import { colToName, nameToCol } from './addr';
 import { readRels, sheetPaths } from './drawing';
 import { findRefs } from './refs';
+import { pivotRange } from './pivots';
 
 export const MAX_ROW = 1048576;
 export const MAX_COL = 16384;
@@ -643,6 +645,36 @@ export async function applyStruct(bytes: Uint8Array, op: StructOp): Promise<Uint
       if (d1 <= d2 && op.at <= d1 && end >= d2) throw new StructError(`テーブル「${name}」のデータ行をすべて削除することはできません（Excel で行ってください）`);
     }
   }
+  // ピボットテーブル：範囲（ページフィールドを含む）に交わる操作は断り、外ならずらす
+  const end = op.at - op.n - 1;
+  const crosses = (a: number, b: number) => (op.n > 0 ? op.at > a && op.at <= b : op.at <= b && end >= a);
+  const pivots: { path: string; xml: string }[] = [];
+  for (const r of rels.filter((r) => isType(r.type, 'pivotTable'))) {
+    const xml = await zip.file(r.path)?.async('string');
+    const p = xml ? pivotRange(xml) : undefined;
+    if (!xml || !p) continue;
+    if (op.axis === 'row' ? crosses(p.r1, p.r2) : crosses(p.c1, p.c2)) {
+      throw new StructError(`ピボットテーブル「${p.name}」に交わる${word}の${verb}はできません（Excel で行ってください）`);
+    }
+    pivots.push({ path: r.path, xml });
+  }
+  // このシートの範囲を元のデータにするピボットのキャッシュ。見出しの行・列の並びが変わる操作は断る
+  const caches: { path: string; xml: string }[] = [];
+  for (const r of (await readRels(zip, 'xl/workbook.xml')).filter((r) => isType(r.type, 'pivotCacheDefinition'))) {
+    const xml = await zip.file(r.path)?.async('string');
+    const ws = xml ? /<(?:[\w.-]+:)?worksheetSource(?=[\s/>])[^>]*>/.exec(xml)?.[0] : undefined;
+    const ref = ws ? getAttr(ws, 'ref') : undefined;
+    const src = ref ? parseRange(ref) : null;
+    if (!xml || !ws || !src || !sameSheet(getAttr(ws, 'sheet'), target)) continue;
+    const what = `ピボットテーブルの元のデータ（${ref}）`;
+    if (op.axis === 'col') {
+      if (crosses(src.c1, src.c2)) throw new StructError(`${what}に交わる列の${verb}はできません（Excel で行ってください）`);
+    } else if (op.n < 0) {
+      if (op.at <= src.r1 && end >= src.r1) throw new StructError(`${what}の見出しの行は削除できません（Excel で行ってください）`);
+      if (src.r2 > src.r1 && op.at <= src.r1 + 1 && end >= src.r2) throw new StructError(`${what}のデータ行をすべて削除することはできません（Excel で行ってください）`);
+    }
+    caches.push({ path: r.path, xml });
+  }
   // 挿入で押し出されてはみ出すセルがあれば断る
   const sheetXml = (await zip.file(targetPath)?.async('string')) ?? '';
   if (op.n > 0) {
@@ -682,6 +714,19 @@ export async function applyStruct(bytes: Uint8Array, op: StructOp): Promise<Uint
     });
     xml = shiftFormulasIn(xml, target, op);
     zip.file(t.path, xml);
+  }
+  // ピボットテーブルの位置と、元のデータの範囲（交わるものは上で断っているので、ずらすか広げるだけ）
+  for (const p of pivots) {
+    zip.file(p.path, p.xml.replace(/<(?:[\w.-]+:)?location(?=[\s/>])[^>]*>/, (open) => {
+      const ref = getAttr(open, 'ref');
+      return ref ? setAttr(open, 'ref', shiftSqref(ref, op) || ref) : open;
+    }));
+  }
+  for (const c of caches) {
+    zip.file(c.path, c.xml.replace(/<(?:[\w.-]+:)?worksheetSource(?=[\s/>])[^>]*>/, (open) => {
+      const ref = getAttr(open, 'ref');
+      return ref ? setAttr(open, 'ref', shiftSqref(ref, op) || ref) : open;
+    }));
   }
   // 他のシートのテーブルの計算列・集計行の式（このシートを指す参照だけ変わる）
   for (const [name, path] of paths) {

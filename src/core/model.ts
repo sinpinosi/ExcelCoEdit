@@ -3,6 +3,7 @@
  * 編集の記録（ops）には入力した文字列そのものを残し、当てるときにここで解釈する。
  */
 import type { KeptDrawing, Shape } from './drawing';
+import type { PivotRange } from './pivots';
 import { dateToSerial } from './format';
 import type { Validation } from './validation';
 import { type CellStyle, type DefaultFont, type StylePatch, BASE_FONT, patchStyle } from './style';
@@ -41,6 +42,8 @@ export class Sheet {
   keptDrawing?: KeptDrawing;
   /** 入力規則（プルダウンなど） */
   validations: Validation[] = [];
+  /** ピボットテーブルの範囲（中のセルは編集させない） */
+  pivots?: PivotRange[];
   maxRow = 0;
   maxCol = 0;
   hidden = false;

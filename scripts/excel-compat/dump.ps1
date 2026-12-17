@@ -58,6 +58,7 @@ try {
       $sh.comments = @(foreach ($cm in $s.Comments) { "$($cm.Parent.Address(0,0)):$($cm.Text())" })
       $sh.hyperlinks = @(foreach ($hl in $s.Hyperlinks) { "$($hl.Range.Address(0,0)):$($hl.Address)" })
       $sh.tables = @(foreach ($lo in $s.ListObjects) { "$($lo.Name):$($lo.Range.Address(0,0))" })
+      $sh.pivots = @(foreach ($pt in $s.PivotTables()) { "$($pt.Name):$($pt.TableRange2.Address(0,0)):$(Safe { $pt.SourceData })" })
       $sh.autoFilter = [bool]$s.AutoFilterMode
       $sh.tabColor = $s.Tab.Color
       $sh.orientation = $s.PageSetup.Orientation

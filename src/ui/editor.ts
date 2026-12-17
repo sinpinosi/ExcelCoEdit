@@ -365,6 +365,7 @@ export class Editor {
       this.render();
       this.refreshStatus();
     };
+    session.onBlocked = (msg) => this.toast(msg, 4000);
     session.onMerges = () => {
       if (session instanceof MergeSession) this.unsaved = session.unsavedCount > 0;
       else this.unsaved = true;
@@ -2168,6 +2169,13 @@ export class Editor {
   async startEdit(initial: string | undefined, via: 'cell' | 'bar') {
     if (this.edit) return;
     const pos = this.pos();
+    const pivot = this.session.pivotBlockAt(pos);
+    if (pivot) {
+      this.toast(pivot, 4000);
+      if (via === 'bar') this.bar.blur();
+      this.wrap.focus();
+      return;
+    }
     const holder = this.session.lockedBy(pos);
     if (holder) {
       this.toast(`${holder.name} さんが編集中です`);
@@ -2619,6 +2627,12 @@ export class Editor {
     }
     if ((g.r1 === 1 && g.r2 === MAX_ROW) || (g.c1 === 1 && g.c2 === MAX_COL) || (g.r2 - g.r1 + 1) * (g.c2 - g.c1 + 1) > FILL_LIMIT) {
       this.toast(`選んでいる範囲が広すぎるため結合しませんでした（${FILL_LIMIT.toLocaleString()} セルまで）`, 5000);
+      return;
+    }
+    // ピボットに重なるなら、値を消す前に断る（後の結合だけ断られて値が消えるのを避ける）
+    const pivot = this.session.pivotBlock(sheet, g);
+    if (pivot) {
+      this.toast(pivot, 4000);
       return;
     }
     const inside = (p: CellPos) => p.sheet.toLowerCase() === sheet.toLowerCase() && p.row >= g.r1 && p.row <= g.r2 && p.col >= g.c1 && p.col <= g.c2;

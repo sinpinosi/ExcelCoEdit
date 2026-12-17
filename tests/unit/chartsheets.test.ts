@@ -170,9 +170,8 @@ describe('グラフシート', () => {
     expect(b.readOnlyReasons.join('\n')).toContain('「ダイアログ」');
   });
 
-  it('取り除く対象はピボットグラフのグラフシートだけ', async () => {
+  it('ピボットグラフのグラフシートも、ピボットを書き戻せるなら取り除く対象にしない', async () => {
     expect(await findIssues('a.xlsx', await source())).toEqual([]);
-    const pivot = await findIssues('a.xlsx', await source({ pivot: true }));
-    expect(pivot.map((i) => [i.kind, i.where])).toEqual([['chart', ['グラフシート「グラフ1」']]]);
+    expect(await findIssues('a.xlsx', await source({ pivot: true }))).toEqual([]);
   });
 });

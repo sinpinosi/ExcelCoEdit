@@ -15,6 +15,7 @@ import { readTables, restoreTables } from './tables';
 import { type KeptComments, readComments, restoreComments } from './comments';
 import { type KeptExternalLinks, readExternalLinks, restoreExternalLinks } from './externalLinks';
 import { type KeptChartsheets, readChartsheets, restoreChartsheets } from './chartsheets';
+import { PIVOT_MESSAGE, type KeptPivots, readPivots, restorePivots } from './pivots';
 import { type Cell, type Value, Sheet, Workbook, addXlfn, isError } from './model';
 import { type CellStyle, type DefaultFont, diffStyle, readStyle, themeColors } from './style';
 import { findIssues, issueText, type Issue } from './readonlyParts';
@@ -41,6 +42,8 @@ export interface Loaded {
   externalLinks?: KeptExternalLinks;
   /** 元のファイルのグラフシートの部品。ExcelJS が捨てるので、保存のときに元の位置に書き戻す */
   chartsheets?: KeptChartsheets;
+  /** 元のファイルのピボットテーブルの部品。ExcelJS が捨てるので、保存のときに書き戻す */
+  pivots?: KeptPivots;
 }
 
 /* ---------- ZIP の中のファイル名（中央ディレクトリだけを読む） ---------- */
@@ -86,8 +89,7 @@ export function inspect(fileName: string, bytes: Uint8Array): { error?: string; 
   const has = (re: RegExp) => names.some((n) => re.test(n));
   const reasons: string[] = [];
   if (lower.endsWith('.xlsm') || has(/^xl\/vbaProject\.bin$/i)) reasons.push('マクロ付き（.xlsm）のため、書き戻すとマクロが消えるおそれがあります');
-  // シートの上のグラフは図形として部品ごと（drawing.ts）、グラフシートはシートごと（chartsheets.ts）書き戻す
-  if (has(/^xl\/pivotTables\//i)) reasons.push('ピボットテーブルがあり、書き戻すと壊れるおそれがあります');
+  // シートの上のグラフは図形として部品ごと（drawing.ts）、グラフシートはシートごと（chartsheets.ts）、ピボットテーブルも部品ごと（pivots.ts）書き戻す
   if (has(/^xl\/slicers\//i) || has(/^xl\/timelines\//i)) reasons.push('スライサーがあり、書き戻すと消えます');
   // テーブルに結び付いた外部データの取り込み（クエリ）。ExcelJS は queryTable と接続を書き戻さない
   if (has(/^xl\/queryTables\//i) || has(/^xl\/connections\.xml$/i)) reasons.push('外部データの取り込み（クエリ・接続）があり、書き戻すと消えるおそれがあります');
@@ -209,11 +211,18 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
   if (externalLinks?.broken) old.push('他のブックへのリンクの部品が欠けていて、書き戻すと壊れるおそれがあります');
   if (chartsheets?.kept.broken) old.push('グラフシートの部品が欠けていて、書き戻すとグラフシートが消えます');
   if (chartsheets?.kept.unsupported) old.push(chartsheets.kept.unsupported);
+  // 読めなければ読み取り専用にする（ピボットの部品が壊れ気味のファイル）
+  const pivots = await readPivots(bytes).catch(() => ({ caches: [], sheets: new Map(), dxfs: new Map(), ranges: new Map(), unsupported: ['ブック全体（部品が読めない）'] }) as KeptPivots);
+  if (pivots?.unsupported.length) old.push(PIVOT_MESSAGE);
+  for (const sh of wb.sheets) {
+    const r = pivots?.ranges.get(sh.name);
+    if (r?.length) sh.pivots = r;
+  }
   // 理由には場所（シート名・グラフの名前など）を付ける。場所を調べられなかった理由はそのまま出す
   // 調べられなかったら（壊れ気味の部品など）、箇所なしの今までの理由だけを出す
   const issues = old.length ? await findIssues(fileName, bytes).catch(() => []) : [];
   const reasons = [...issues.map(issueText), ...old.filter((r) => !issues.some((i) => i.message === r))];
-  return { wb, book, readOnlyReasons: reasons, issues, written: new Map(), tables, comments, externalLinks, chartsheets: chartsheets?.kept };
+  return { wb, book, readOnlyReasons: reasons, issues, written: new Map(), tables, comments, externalLinks, chartsheets: chartsheets?.kept, pivots };
 }
 
 /**
@@ -525,5 +534,6 @@ export async function writeXlsx(loaded: Loaded): Promise<Uint8Array> {
   const withTables = await restoreTables(withComments, loaded.tables, headerText);
   const drawings = new Map(loaded.wb.sheets.map((sh) => [sh.name, { shapes: sh.shapes, kept: sh.keptDrawing }]));
   const withDrawings = await writeDrawings(withTables, drawings);
-  return writeValidations(withDrawings, new Map(loaded.wb.sheets.map((sh) => [sh.name, sh.validations])));
+  const withValidations = await writeValidations(withDrawings, new Map(loaded.wb.sheets.map((sh) => [sh.name, sh.validations])));
+  return restorePivots(withValidations, loaded.pivots);
 }

@@ -1,4 +1,4 @@
-﻿# 読み取り専用になる部品（ピボットグラフのグラフシート・ピボットテーブル）と、書き戻せるシートの上のグラフを含む元ファイルを、Excel 自身（COM）で作る。
+﻿# 読み取り専用になる部品（独自のスタイルのピボットテーブルと、そのピボットグラフのグラフシート）と、書き戻せるシートの上のグラフを含む元ファイルを、Excel 自身（COM）で作る。
 # 「この部分を除いた別名のファイル」を作って、Excel で修復なしに開けるか・ほかが変わらないかを確かめるためのもの。
 # make-source.ps1 の元ファイルに、部品を足して保存し直す。
 # 使い方: powershell -NoProfile -ExecutionPolicy Bypass -File make-readonly-source.ps1 -Out <出力 .xlsx>
@@ -26,6 +26,11 @@ try {
   $pt = $pc.CreatePivotTable('集計!R3C1', '品名別')
   $pt.PivotFields('品名').Orientation = 1  # xlRowField
   [void]$pt.AddDataField($pt.PivotFields('金額'), '合計 / 金額', -4157)  # xlSum
+  # 独自のピボットスタイル。ツールは書き戻せないので、ピボット（とピボットグラフ）が読み取り専用の理由になる
+  $ts = $wb.TableStyles.Add('自分のピボット')
+  $ts.ShowAsAvailablePivotTableStyle = $true
+  $ts.ShowAsAvailableTableStyle = $false
+  $pt.TableStyle2 = $ts
 
   # ピボットグラフのグラフシート（最後に置く）。ふつうのグラフシートは書き戻せるので、ピボットグラフだけが読み取り専用の理由になる
   $cs = $wb.Charts.Add([Type]::Missing, $wb.Sheets.Item($wb.Sheets.Count)); $cs.Name = '数量グラフ'

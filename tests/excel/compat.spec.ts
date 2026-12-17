@@ -95,6 +95,11 @@ test('Excel で作ったファイルをツールで編集・保存しても Exce
     await s.setColWidths([{ sheet, col: 2, width: 12 }]);
     await s.setRowHeights([{ sheet, row: 3, height: 30 }]);
     await s.setMerges([{ sheet, range: 'A11:B11', on: true }]);
+    // ピボットテーブル（単価表!A8:B13）の中は編集させない（値が変わらないことは保存後の比較で見る）
+    const blocked: string[] = [];
+    const toast = s.onBlocked;
+    s.onBlocked = (msg: string) => { blocked.push(msg); toast(msg); };
+    await s.commit({ sheet: '単価表', row: 9, col: 2 }, '999');
     // 別シート（単価表）をマスタにしたプルダウンを、ツールで作る
     await s.setValidations([{ sheet, vid: '{12345678-1234-1234-1234-123456789ABC}', rule: { id: '{12345678-1234-1234-1234-123456789ABC}', sqref: 'G5', type: 'list', formula: '単価表!$A$1:$A$4', strict: true } }]);
     const shapes = s.workbook.sheet(sheet).shapes as any[];
@@ -106,10 +111,11 @@ test('Excel で作ったファイルをツールで編集・保存しても Exce
       { sheet, id: rect.id, shape: moved },
       { sheet, id: added.id, shape: added },
     ]);
-    return { save: await s.save(), kinds: shapes.map((x) => x.kind) };
+    return { save: await s.save(), kinds: shapes.map((x) => x.kind), blocked };
   });
   expect(res.error).toBeUndefined();
   expect(res.save.ok, JSON.stringify(res.save)).toBe(true);
+  expect(res.blocked).toEqual(['ピボットテーブル「品名別」の中は編集できません（Excel で行ってください）']);
 
   const b64 = await page.evaluate(
     async ({ folder, file }) => {
@@ -145,6 +151,10 @@ test('Excel で作ったファイルをツールで編集・保存しても Exce
   expect(after.open, after.error).toBe(true);
   const unexpected = diffs.filter((d) => kind(d.path) === '★想定外').map((d) => d.path);
   expect(unexpected, `想定外の違い（${DIR}/report.md）`).toEqual([]);
+  // ピボットテーブルは位置・元のデータごと残る（中身の違いは上の比較で見ている）
+  const pivotsOf = (d: any) => d.sheets.find((s: any) => s.name === '単価表').pivots;
+  expect(pivotsOf(before)).toHaveLength(1);
+  expect(pivotsOf(after)).toEqual(pivotsOf(before));
   // 入力規則：元の規則はそのまま残り、足した G5 は別シートを参照するリストとして Excel に読める
   const vBefore: string[] = before.sheets.find((s: any) => s.name === 'データ').validations;
   const vAfter: string[] = after.sheets.find((s: any) => s.name === 'データ').validations;
@@ -243,12 +253,14 @@ const STRUCT_ALLOWED: { path: string; why: string }[] = [
 ];
 
 /**
- * 読み取り専用になるファイル（ピボットグラフのグラフシート・ピボット）から、帯のボタンで「その部分を除いた別名のファイル」を作る。
+ * 読み取り専用になるファイル（独自のスタイルのピボットと、そのピボットグラフのグラフシート）から、帯のボタンで「その部分を除いた別名のファイル」を作る。
  * 作ったファイルが Excel で修復なしに開け、除いた部品のほかは元と変わらないかを確かめる
  */
 const REMOVED_ALLOWED: { path: string; why: string }[] = [
   { path: 'order', why: 'ピボットグラフのグラフシート（数量グラフ）を除いたため' },
   { path: 'chartsheets[数量グラフ]', why: 'ピボットグラフのグラフシートを除いたため' },
+  { path: 'sheets[集計].pivots', why: '書き戻せない（独自のスタイルの）ピボットテーブルを除いたため' },
+  { path: 'sheets[単価表].pivots', why: 'ピボットテーブルを除くときは、キャッシュを共有しうるのでブックのピボットをすべて除くため' },
 ];
 
 test('読み取り専用の部品を除いた別名のファイルが Excel で開け、ほかは元のまま', async ({ page }) => {
@@ -280,7 +292,9 @@ test('読み取り専用の部品を除いた別名のファイルが Excel で�
   // シートの上のグラフ・ふつうのグラフシートは部品ごと書き戻せるので、読み取り専用の理由にならない
   await expect(banner).not.toContainText('金額グラフ');
   await expect(banner).not.toContainText('単価の推移');
-  await expect(banner).toContainText('シート「集計」のピボットテーブル「品名別」');
+  await expect(banner).toContainText('シート「集計」のピボットテーブル「品名別」（独自のスタイル）');
+  // 書き戻せるピボットも、ピボットを除くときは一緒に除くので帯に出る
+  await expect(banner).toContainText('シート「単価表」のピボットテーブル「品名別」');
 
   page.once('dialog', (d) => void d.accept());
   await page.locator('[data-test=remove-parts]').click();

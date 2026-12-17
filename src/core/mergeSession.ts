@@ -11,6 +11,7 @@
  */
 import { normRange, overlaps, parseRange } from './cellMerge';
 import { Engine } from './formula';
+import { pivotEditMessage, pivotOverlap } from './pivots';
 import { toBytes } from './fs';
 import { formatNumber } from './format';
 import { type Change, type Choice, type Choices, cellKey, changedCells, contentHash, keepMineCell, mergeStyle, planMerge } from './merge';
@@ -318,6 +319,8 @@ export class MergeSession extends Session {
   }
 
   override async commit(pos: CellPos, input: string) {
+    const ng = validPos(pos) ? this.pivotBlockAt(pos) : undefined;
+    if (ng) return this.onBlocked(ng);
     const p = this.applyLocal(pos, input);
     if (!p) return;
     this.engine.invalidate();
@@ -325,7 +328,16 @@ export class MergeSession extends Session {
   }
 
   override async commitMany(items: CellInput[]) {
-    const changed = items.map((it) => this.applyLocal(it.pos, it.input, it.fmt, it.style)).filter((p): p is CellPos => !!p);
+    let blocked: string | undefined;
+    const changed = items
+      .filter((it) => {
+        const ng = validPos(it.pos) ? this.pivotBlockAt(it.pos) : undefined;
+        blocked ??= ng;
+        return !ng;
+      })
+      .map((it) => this.applyLocal(it.pos, it.input, it.fmt, it.style))
+      .filter((p): p is CellPos => !!p);
+    if (blocked) this.onBlocked(blocked);
     if (!changed.length) return;
     this.engine.invalidate();
     this.onCells(changed);
@@ -403,6 +415,11 @@ export class MergeSession extends Session {
       const range = typeof it.sheet === 'string' ? normRange(it.range) : null;
       const sh = range && this.loaded.wb.sheet(it.sheet);
       if (!range || !sh) continue;
+      const ng = this.pivotBlock(sh.name, parseRange(range)!);
+      if (ng) {
+        this.onBlocked(ng);
+        continue;
+      }
       const on = !!it.on;
       const k = mergeEditKey(sh.name, range);
       const base = this.mergeEdits.has(k) ? this.mergeEdits.get(k)!.base : hasMerge(sh, range);
@@ -542,14 +559,21 @@ export class MergeSession extends Session {
     const old = this.loaded.wb;
     const pulled = changedCells(old, next.wb, new Set(this.edits.keys())).length;
     const keepSet = new Set(keep);
+    // 相手がピボットテーブルを作った・広げた所には、自分の変更を書かない（ピボットの中は Excel でしか変えられない）
+    let blocked: string | undefined;
+    const pivotAt = (ns: Sheet, r: { r1: number; c1: number; r2: number; c2: number }) => {
+      const p = pivotOverlap(ns.pivots, r);
+      if (p) blocked ??= pivotEditMessage(p.name);
+      return !!p;
+    };
     for (const c of [...keep, ...drop, ...styleOnly]) {
       const ns = next.wb.sheet(c.pos.sheet);
       const e = this.edits.get(c.key);
-      if (!ns || c.theirs === null || !e) {
+      const { row, col } = c.pos;
+      if (!ns || c.theirs === null || !e || pivotAt(ns, { r1: row, c1: col, r2: row, c2: col })) {
         this.edits.delete(c.key);
         continue;
       }
-      const { row, col } = c.pos;
       const style = patchStyle(undefined, mergeStyle(e.baseStyle, c.mineStyle, c.theirsStyle) ?? {}, next.wb.defaultFont);
       ns.setStyle(row, col, style);
       const pos = { ...c.pos, sheet: ns.name };
@@ -596,6 +620,8 @@ export class MergeSession extends Session {
       if (!ns) continue;
       const theirs = hasMerge(ns, e.range);
       if (theirs === e.on) continue;
+      const rect = parseRange(e.range);
+      if (rect && pivotAt(ns, rect)) continue;
       putMerge(ns, e.range, e.on);
       this.mergeEdits.set(mergeEditKey(ns.name, e.range), { sheet: ns.name, range: e.range, on: e.on, base: theirs });
     }
@@ -626,6 +652,7 @@ export class MergeSession extends Session {
     this.fileHash = contentHash(file.bytes);
     this.goodBytes = file.bytes;
     this.onReload();
+    if (blocked) this.onBlocked(blocked);
     return pulled;
   }
 

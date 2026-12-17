@@ -41,6 +41,11 @@ class Pkg {
   }
 }
 
+/** 書き戻せないピボット（どのシートからも指されていないピボットテーブルの部品）を置く */
+const brokenPivot = (p: Pkg) => {
+  p.zip.file('xl/pivotTables/pivotTable9.xml', `${HEAD}<pivotTableDefinition xmlns="${MAIN}" name="迷子" cacheId="9"/>`);
+};
+
 const anchor = (body: string) =>
   `<xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>6</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>${body}<xdr:clientData/></xdr:twoCellAnchor>`;
 const chartFrame = (name: string, rid: string) =>
@@ -161,7 +166,7 @@ describe('findIssues / removeIssues', () => {
     expect(await zip.file(`xl/drawings/${target}`.replace('drawings/../', ''))!.async('uint8array')).toEqual(PNG);
   });
 
-  it('部品ごと残せない図形（SmartArt・解けない rId）は linkedShape、ピボットグラフは chart として挙げる', async () => {
+  it('部品ごと残せない図形（SmartArt・解けない rId）は linkedShape、ピボットを書き戻せないときのピボットグラフは chart として挙げる', async () => {
     const kinds = async (anchors: string, extra?: (p: Pkg) => Promise<void>) => {
       const p = await Pkg.book((b) => {
         b.addWorksheet('S').getCell('A1').value = 1;
@@ -177,8 +182,17 @@ describe('findIssues / removeIssues', () => {
     expect(await kinds(chartFrame('グラフ 1', 'rId7'))).toEqual([['linkedShape', ['シート「S」の図形「グラフ 1」']]]);
     // ピボットグラフ
     const pivotChart = `${HEAD}<c:chartSpace xmlns:c="${C}"><c:pivotSource><c:name>[a.xlsx]S!P</c:name></c:pivotSource><c:chart/></c:chartSpace>`;
-    const r = await kinds(chartFrame('グラフ 2', 'rId1'), (p) => p.add('xl/drawings/drawing1.xml', 'rId1', 'chart', '../charts/chart1.xml', 'xl/charts/chart1.xml', pivotChart, CT('drawingml.chart')));
-    expect(r).toEqual([['chart', ['シート「S」のグラフ「グラフ 2」']]]);
+    const addPivotChart = (p: Pkg) => p.add('xl/drawings/drawing1.xml', 'rId1', 'chart', '../charts/chart1.xml', 'xl/charts/chart1.xml', pivotChart, CT('drawingml.chart'));
+    // ピボットを書き戻せるなら、ピボットグラフも部品ごと残すので対象にしない
+    expect(await kinds(chartFrame('グラフ 2', 'rId1'), addPivotChart)).toEqual([]);
+    const r = await kinds(chartFrame('グラフ 2', 'rId1'), async (p) => {
+      await addPivotChart(p);
+      brokenPivot(p);
+    });
+    expect(r).toEqual([
+      ['chart', ['シート「S」のグラフ「グラフ 2」']],
+      ['pivot', ['ブック全体（どのシートにも無いピボットテーブル）']],
+    ]);
   });
 
   it('グラフシート（ピボットグラフ）：シートを外し、名前の localSheetId と activeTab を詰める', async () => {
@@ -196,10 +210,14 @@ describe('findIssues / removeIssues', () => {
         .replace('<sheets>', '<bookViews><workbookView activeTab="2"/></bookViews><sheets>')
         .replace(/<definedNames\s*\/>|(?=<calcPr)/, '<definedNames><definedName name="x" localSheetId="2">後ろ!$A$1</definedName><definedName name="y" localSheetId="1">\'グラフ1\'!$A$1</definedName></definedNames>'),
     );
+    expect(await findIssues('a.xlsx', await p.bytes())).toEqual([]);
+    brokenPivot(p);
     const src = await p.bytes();
     const issues = await findIssues('a.xlsx', src);
-    expect(issues).toHaveLength(1);
-    expect(issues[0].where).toEqual(['グラフシート「グラフ1」']);
+    expect(issues.map((i) => [i.kind, i.where])).toEqual([
+      ['chart', ['グラフシート「グラフ1」']],
+      ['pivot', ['ブック全体（どのシートにも無いピボットテーブル）']],
+    ]);
 
     const out = await removeIssues('a.xlsx', src);
     expect(await findIssues('a.xlsx', out)).toEqual([]);
@@ -215,7 +233,7 @@ describe('findIssues / removeIssues', () => {
     expect(loaded.readOnlyReasons).toEqual([]);
   });
 
-  it('ピボットテーブル：シートとブックの両方から外す', async () => {
+  it('書き戻せないピボットテーブル：シートとブックの両方から外す', async () => {
     const p = await Pkg.book((b) => {
       b.addWorksheet('元').getCell('A1').value = 'a';
       b.addWorksheet('集計').getCell('A3').value = '合計';
@@ -227,7 +245,7 @@ describe('findIssues / removeIssues', () => {
     await p.edit('xl/workbook.xml', (s) => s.replace('</sheets>', '</sheets><pivotCaches><pivotCache cacheId="5" r:id="rId60"/></pivotCaches>'));
     const src = await p.bytes();
     const issues = await findIssues('a.xlsx', src);
-    expect(issues.map((i) => i.where)).toEqual([['シート「集計」のピボットテーブル「ピボット1」']]);
+    expect(issues.map((i) => i.where)).toEqual([['シート「集計」のピボットテーブル「ピボット1」（部品が欠けている）']]);
 
     const out = await removeIssues('a.xlsx', src);
     expect(await findIssues('a.xlsx', out)).toEqual([]);
