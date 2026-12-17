@@ -32,6 +32,8 @@ try {
           series = @(Safe { $sc = $c.SeriesCollection(); for ($i = 1; $i -le $sc.Count; $i++) { $sc.Item($i).Formula } })
         }
       })
+    # スライサー・タイムライン（キャッシュの名前:種類（1 = スライサー、2 = タイムライン）:スライサーの名前）
+    $res.slicers = @(foreach ($sc in $wb.SlicerCaches) { "$($sc.Name):$($sc.SlicerCacheType):$(@(foreach ($sl in $sc.Slicers) { $sl.Name }) -join ',')" })
     $sheets = @()
     foreach ($s in $wb.Worksheets) {
       $sh = [ordered]@{ name = $s.Name }

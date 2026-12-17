@@ -10,6 +10,10 @@ import {
   shiftCell,
   shiftChartRefs,
   shiftDrawingXml,
+  digitWidth,
+  lineAt,
+  linePos,
+  lineSizes,
   shiftFormula,
   shiftIndex,
   shiftInput,
@@ -179,6 +183,43 @@ describe('シートの XML', () => {
     expect(x).toContain('<xdr:row>4</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>');
     expect(x).toContain('<xdr:row>6</xdr:row><xdr:rowOff>5</xdr:rowOff></xdr:to>');
     expect(shiftDrawingXml(d, ins(1, 1, 'col'))).toContain('<xdr:col>2</xdr:col><xdr:colOff>10</xdr:colOff>');
+  });
+  it('列幅・行の高さの換算と、位置 ⇔ 番号', () => {
+    expect(digitWidth('<fonts><font><sz val="11"/><name val="游ゴシック"/></font></fonts>')).toBe(8);
+    expect(digitWidth('<fonts><font><sz val="11"/><name val="Calibri"/></font></fonts>')).toBe(7);
+    // テーマのフォントは日本語用の書体で数える（ExcelJS が名前を Calibri に書き直しても）
+    const theme = '<a:minorFont><a:latin typeface="Calibri"/><a:font script="Jpan" typeface="游ゴシック"/></a:minorFont>';
+    expect(digitWidth('<fonts><font><sz val="11"/><name val="Calibri"/><scheme val="minor"/></font></fonts>', theme)).toBe(8);
+    // 游ゴシック：既定の列は 72px、幅 14.625 は 117px（Excel が 11.25 を 90px に置くのと同じ換算）、隠した列は 0
+    const cols = lineSizes('<sheetFormatPr defaultRowHeight="18.75"/><cols><col min="1" max="1" width="14.625" customWidth="1"/><col min="3" max="3" width="0" hidden="1"/></cols>', 'col', 8);
+    expect(cols.def).toBe(72 * 9525);
+    expect(cols.custom.get(1)).toBe(117 * 9525);
+    expect(linePos(cols, 4, 5)).toBe((117 + 72) * 9525 + 5);
+    expect(lineAt(cols, (117 + 72) * 9525 + 5, 16384)).toEqual({ line: 4, off: 5 });
+    expect(lineAt(cols, 10, 16384)).toEqual({ line: 1, off: 10 });
+    const rows = lineSizes('<sheetFormatPr defaultRowHeight="18.75"/><row r="2" ht="30" customHeight="1">', 'row', 8);
+    expect(linePos(rows, 3, 0)).toBe((18.75 + 30) * 12700);
+    expect(lineAt(rows, (18.75 + 30) * 12700 + 7, 1048576)).toEqual({ line: 3, off: 7 });
+  });
+  it('editAs="absolute" の図形は位置も大きさも変えず、"oneCell" は動かすが大きさを保つ', () => {
+    const anchor = (editAs: string) =>
+      `<xdr:twoCellAnchor editAs="${editAs}"><xdr:from><xdr:col>1</xdr:col><xdr:colOff>10</xdr:colOff><xdr:row>4</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>` +
+      '<xdr:to><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>8</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to></xdr:twoCellAnchor>';
+    // 列は既定 100、操作前は列3（1始まり）が 300。列1の前に1列挿入した後は、列2 が 300（元の列1が右へ）
+    const before = { def: 100, custom: new Map([[3, 300]]) };
+    const after = { def: 100, custom: new Map([[4, 300]]) };
+    const op = ins(1, 1, 'col');
+    // absolute：左端（110）・右端（500）の位置のまま → 列2 の 10、列4（300〜600）の 200
+    const a = shiftDrawingXml(anchor('absolute'), op, { before, after });
+    expect(a).toContain('<xdr:from><xdr:col>1</xdr:col><xdr:colOff>10</xdr:colOff>');
+    expect(a).toContain('<xdr:to><xdr:col>3</xdr:col><xdr:colOff>200</xdr:colOff>');
+    // oneCell：左端は列ごと右へ（列3 の 10 = 210）、幅（390）は保つ → 600 = 列5 の頭
+    const o = shiftDrawingXml(anchor('oneCell'), op, { before, after });
+    expect(o).toContain('<xdr:from><xdr:col>2</xdr:col><xdr:colOff>10</xdr:colOff>');
+    expect(o).toContain('<xdr:to><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff>');
+    // 行の操作は列に触らない。editAs が無い（twoCell）図形は両端とも動く
+    expect(shiftDrawingXml(anchor('absolute'), ins(1), { before, after })).toBe(anchor('absolute'));
+    expect(shiftDrawingXml(anchor('twoCell'), op, { before, after })).toContain('<xdr:to><xdr:col>4</xdr:col>');
   });
   it('グラフの参照（c:f・c15:f）は、操作したシートを指す所だけずらす', () => {
     const c =

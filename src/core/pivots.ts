@@ -191,7 +191,7 @@ export async function readPivots(bytes: Uint8Array): Promise<KeptPivots | undefi
 const AFTER_CACHES = ['smartTagPr', 'smartTagTypes', 'webPublishing', 'fileRecoveryPr', 'webPublishObjects', 'extLst'];
 
 /** <tableStyle> から接頭辞付きの属性（xr9:uid など。書き戻す styles.xml では名前空間が宣言されない）を除く */
-function cleanTableStyle(xml: string): string {
+export function cleanTableStyle(xml: string): string {
   // 引用符の中の > や「x:y=」に当たらないよう、タグも属性も値ごと読み進める
   return xml.replace(/<(?:[^>"']|"[^"]*"|'[^']*')+>/g, (tag) =>
     tag.replace(/\s([\w.:-]+)\s*=\s*("[^"]*"|'[^']*')/g, (m, name: string) => (name.includes(':') && !name.startsWith('xmlns:') ? '' : m)),
@@ -203,7 +203,7 @@ const remapDxf = (xml: string, map: Map<number, number>) =>
   map.size ? xml.replace(/(\sdxfId\s*=\s*")(\d+)(")/g, (m, a: string, n: string, b: string) => (map.has(Number(n)) ? `${a}${map.get(Number(n))}${b}` : m)) : xml;
 
 /** styles.xml の <tableStyles> に独自のスタイルを足す（同じ名前があれば足さない） */
-function appendTableStyles(stylesXml: string, styles: string[]): string {
+export function appendTableStyles(stylesXml: string, styles: string[]): string {
   if (!styles.length) return stylesXml;
   const root = parseXml(stylesXml).children.find((c) => c.local === 'styleSheet');
   if (!root) throw new Error('styles.xml が読めません');
@@ -227,7 +227,7 @@ function appendTableStyles(stylesXml: string, styles: string[]): string {
 }
 
 /** styles.xml の <dxfs> の末尾に足し、元の番号 → 新しい番号を返す */
-function appendDxfs(stylesXml: string, dxfs: Map<number, string>): { xml: string; map: Map<number, number> } {
+export function appendDxfs(stylesXml: string, dxfs: Map<number, string>): { xml: string; map: Map<number, number> } {
   const map = new Map<number, number>();
   if (!dxfs.size) return { xml: stylesXml, map };
   const root = parseXml(stylesXml).children.find((c) => c.local === 'styleSheet');

@@ -77,11 +77,20 @@ try {
   $s2.Range('D1:E1').Value2 = @('区分', '件数')
   $s2.Range('D2').Value2 = '甲'; $s2.Range('E2').Formula = '1'; $s2.Range('D3').Value2 = '乙'; $s2.Range('E3').Formula = '2'
   $lo = $s2.ListObjects.Add(1, $s2.Range('D1:E3'), [Type]::Missing, 1); $lo.Name = '区分表'
-  # ピボットテーブル（元のデータはデータ!A1:D5。単価表の行・列の操作と交わらない A8 に置く）
-  $pc = $wb.PivotCaches().Create(1, 'データ!R1C1:R5C4')
+  # 列の書式（Excel は dataDxfId として styles.xml の dxf を指す。ツールは dxf を足して番号を付け替える）
+  $lo.ListColumns.Item(2).DataBodyRange.NumberFormat = '0.0'
+  # ピボットテーブル（元のデータはデータ!A1:E5。単価表の行・列の操作と交わらない A8 に置く）
+  $pc = $wb.PivotCaches().Create(1, 'データ!R1C1:R5C5')
   $pt = $pc.CreatePivotTable('単価表!R8C1', '品名別')
   $pt.PivotFields('品名').Orientation = 1  # xlRowField
   [void]$pt.AddDataField($pt.PivotFields('数量'), '合計 / 数量', -4157)  # xlSum
+  # スライサー（テーブルの区分・ピボットの品名）とタイムライン（ピボットの日付）。ツールは部品ごと書き戻す
+  $ts = $wb.SlicerCaches.Add2($lo, '区分')
+  [void]$ts.Slicers.Add($s2, [Type]::Missing, '区分スライサー', '区分', 660, 10, 100, 120)
+  $ps = $wb.SlicerCaches.Add2($pt, '品名')
+  [void]$ps.Slicers.Add($s2, [Type]::Missing, '品名スライサー', '品名', 660, 140, 100, 120)
+  $tl = $wb.SlicerCaches.Add2($pt, '日付', [Type]::Missing, 2)  # xlTimeline
+  [void]$tl.Slicers.Add($s2, [Type]::Missing, '日付タイムライン', '日付', 660, 270, 260, 110)
 
   # --- 図形・画像 ---
   $r1 = $s1.Shapes.AddShape(1, 400, 30, 100, 40); $r1.Name = '四角1'; $r1.TextFrame2.TextRange.Text = '四角'

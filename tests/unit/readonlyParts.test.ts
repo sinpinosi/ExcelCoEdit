@@ -481,7 +481,7 @@ describe('findIssues / removeIssues', () => {
     );
     const src = await p.bytes();
     const issues = await findIssues('a.xlsx', src);
-    expect(issues.map((i) => i.where)).toEqual([['シート「S」のタイムライン「日付」']]);
+    expect(issues.map((i) => i.where)).toEqual([['タイムライン「NativeTimeline_日付」（つながるピボットテーブル・テーブルが無い）', 'シート「S」のタイムライン「日付」']]);
 
     const out = await removeIssues('a.xlsx', src);
     expect(await findIssues('a.xlsx', out)).toEqual([]);

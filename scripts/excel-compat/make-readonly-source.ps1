@@ -1,4 +1,4 @@
-﻿# 読み取り専用になる部品（独自のスタイルのピボットテーブルと、そのピボットグラフのグラフシート）と、書き戻せるシートの上のグラフを含む元ファイルを、Excel 自身（COM）で作る。
+﻿# 読み取り専用になる部品（条件付き書式付きのピボットテーブルと、そのスライサー・ピボットグラフのグラフシート）と、書き戻せるシートの上のグラフを含む元ファイルを、Excel 自身（COM）で作る。
 # 「この部分を除いた別名のファイル」を作って、Excel で修復なしに開けるか・ほかが変わらないかを確かめるためのもの。
 # make-source.ps1 の元ファイルに、部品を足して保存し直す。
 # 使い方: powershell -NoProfile -ExecutionPolicy Bypass -File make-readonly-source.ps1 -Out <出力 .xlsx>
@@ -28,6 +28,9 @@ try {
   [void]$pt.AddDataField($pt.PivotFields('金額'), '合計 / 金額', -4157)  # xlSum
   # ピボットの条件付き書式（データバー）。ツールは書き戻せないので、ピボット（とピボットグラフ）が読み取り専用の理由になる
   [void]$pt.DataBodyRange.FormatConditions.AddDatabar()
+  # そのピボットのスライサー（指す先を書き戻せないので、ブックのスライサー・タイムラインがすべて読み取り専用の理由になる）
+  $sc = $wb.SlicerCaches.Add2($pt, '品名')
+  [void]$sc.Slicers.Add($pv, [Type]::Missing, '集計スライサー', '品名', 300, 10, 100, 120)
 
   # ピボットグラフのグラフシート（最後に置く）。ふつうのグラフシートは書き戻せるので、ピボットグラフだけが読み取り専用の理由になる
   $cs = $wb.Charts.Add([Type]::Missing, $wb.Sheets.Item($wb.Sheets.Count)); $cs.Name = '数量グラフ'

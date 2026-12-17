@@ -11,11 +11,12 @@ import { normRange } from './cellMerge';
 import { fixWorkbookNames } from './definedNames';
 import { readDrawings, writeDrawings } from './drawing';
 import { readBookValidations, writeValidations } from './validation';
-import { readTables, restoreTables } from './tables';
+import { type KeptTables, readTables, restoreTables } from './tables';
 import { type KeptComments, readComments, restoreComments } from './comments';
 import { type KeptExternalLinks, readExternalLinks, restoreExternalLinks } from './externalLinks';
 import { type KeptChartsheets, readChartsheets, restoreChartsheets } from './chartsheets';
 import { PIVOT_MESSAGE, type KeptPivots, readPivots, restorePivots } from './pivots';
+import { SLICER_MESSAGE, type KeptSlicers, readSlicers, restoreSlicers } from './slicers';
 import { type Cell, type Value, Sheet, Workbook, addXlfn, isError } from './model';
 import { type CellStyle, type DefaultFont, diffStyle, readStyle, themeColors } from './style';
 import { findIssues, issueText, type Issue } from './readonlyParts';
@@ -34,8 +35,8 @@ export interface Loaded {
    * （引き継いだ列の塗りなどを消さない。付けた太字を外したときは外す）
    */
   written?: Map<string, CellStyle | undefined>;
-  /** 元のファイルのテーブル（名前 → XML）。ExcelJS が壊して書くので、保存のときに元の XML に差し替える */
-  tables?: Map<string, string>;
+  /** 元のファイルのテーブルと書式が指す dxf・独自の表スタイル。ExcelJS が壊して書くので、保存のときに元の XML に差し替える */
+  tables?: KeptTables;
   /** 元のファイルのメモ（コメント）の部品。ExcelJS が崩して書くので、保存のときに元の部品に差し替える */
   comments?: KeptComments;
   /** 元のファイルの他のブックへのリンクの部品。ExcelJS が捨てるので、保存のときに書き戻す */
@@ -44,6 +45,8 @@ export interface Loaded {
   chartsheets?: KeptChartsheets;
   /** 元のファイルのピボットテーブルの部品。ExcelJS が捨てるので、保存のときに書き戻す */
   pivots?: KeptPivots;
+  /** 元のファイルのスライサー・タイムラインの部品。ExcelJS が捨てるので、保存のときに書き戻す */
+  slicers?: KeptSlicers;
 }
 
 /* ---------- ZIP の中のファイル名（中央ディレクトリだけを読む） ---------- */
@@ -89,8 +92,7 @@ export function inspect(fileName: string, bytes: Uint8Array): { error?: string; 
   const has = (re: RegExp) => names.some((n) => re.test(n));
   const reasons: string[] = [];
   if (lower.endsWith('.xlsm') || has(/^xl\/vbaProject\.bin$/i)) reasons.push('マクロ付き（.xlsm）のため、書き戻すとマクロが消えるおそれがあります');
-  // シートの上のグラフは図形として部品ごと（drawing.ts）、グラフシートはシートごと（chartsheets.ts）、ピボットテーブルも部品ごと（pivots.ts）書き戻す
-  if (has(/^xl\/slicers\//i) || has(/^xl\/timelines\//i)) reasons.push('スライサーがあり、書き戻すと消えます');
+  // シートの上のグラフは図形として部品ごと（drawing.ts）、グラフシートはシートごと（chartsheets.ts）、ピボットテーブル（pivots.ts）とスライサー・タイムライン（slicers.ts）も部品ごと書き戻す
   // テーブルに結び付いた外部データの取り込み（クエリ）。ExcelJS は queryTable と接続を書き戻さない
   if (has(/^xl\/queryTables\//i) || has(/^xl\/connections\.xml$/i)) reasons.push('外部データの取り込み（クエリ・接続）があり、書き戻すと消えるおそれがあります');
   return { readOnlyReasons: reasons };
@@ -218,11 +220,13 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
     const r = pivots?.ranges.get(sh.name);
     if (r?.length) sh.pivots = r;
   }
+  const slicers = await readSlicers(bytes, pivots).catch(() => ({ book: [], names: [], sheets: new Map(), unsupported: ['ブック全体（部品が読めない）'], tableCols: new Map() }) as KeptSlicers);
+  if (slicers?.unsupported.length) old.push(SLICER_MESSAGE);
   // 理由には場所（シート名・グラフの名前など）を付ける。場所を調べられなかった理由はそのまま出す
   // 調べられなかったら（壊れ気味の部品など）、箇所なしの今までの理由だけを出す
   const issues = old.length ? await findIssues(fileName, bytes).catch(() => []) : [];
   const reasons = [...issues.map(issueText), ...old.filter((r) => !issues.some((i) => i.message === r))];
-  return { wb, book, readOnlyReasons: reasons, issues, written: new Map(), tables, comments, externalLinks, chartsheets: chartsheets?.kept, pivots };
+  return { wb, book, readOnlyReasons: reasons, issues, written: new Map(), tables, comments, externalLinks, chartsheets: chartsheets?.kept, pivots, slicers };
 }
 
 /**
@@ -535,5 +539,5 @@ export async function writeXlsx(loaded: Loaded): Promise<Uint8Array> {
   const drawings = new Map(loaded.wb.sheets.map((sh) => [sh.name, { shapes: sh.shapes, kept: sh.keptDrawing }]));
   const withDrawings = await writeDrawings(withTables, drawings);
   const withValidations = await writeValidations(withDrawings, new Map(loaded.wb.sheets.map((sh) => [sh.name, sh.validations])));
-  return restorePivots(withValidations, loaded.pivots);
+  return restoreSlicers(await restorePivots(withValidations, loaded.pivots), loaded.slicers);
 }

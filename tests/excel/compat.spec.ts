@@ -155,6 +155,9 @@ test('Excel で作ったファイルをツールで編集・保存しても Exce
   const pivotsOf = (d: any) => d.sheets.find((s: any) => s.name === '単価表').pivots;
   expect(pivotsOf(before)).toHaveLength(1);
   expect(pivotsOf(after)).toEqual(pivotsOf(before));
+  // スライサー・タイムライン（テーブル・ピボットにつながる）が残る
+  expect(before.slicers).toHaveLength(3);
+  expect(after.slicers).toEqual(before.slicers);
   // 入力規則：元の規則はそのまま残り、足した G5 は別シートを参照するリストとして Excel に読める
   const vBefore: string[] = before.sheets.find((s: any) => s.name === 'データ').validations;
   const vAfter: string[] = after.sheets.find((s: any) => s.name === 'データ').validations;
@@ -261,6 +264,13 @@ const REMOVED_ALLOWED: { path: string; why: string }[] = [
   { path: 'chartsheets[数量グラフ]', why: 'ピボットグラフのグラフシートを除いたため' },
   { path: 'sheets[集計].pivots', why: '書き戻せない（条件付き書式付きの）ピボットテーブルを除いたため' },
   { path: 'sheets[単価表].pivots', why: 'ピボットテーブルを除くときは、キャッシュを共有しうるのでブックのピボットをすべて除くため' },
+  { path: 'slicers', why: '書き戻せないピボットのスライサーがあるので、ブックのスライサー・タイムラインをすべて除いたため' },
+  { path: 'sheets[集計].shapes[集計スライサー]', why: 'スライサーを除いたため' },
+  { path: 'sheets[単価表].shapes[区分スライサー]', why: 'スライサーを除いたため' },
+  { path: 'sheets[単価表].shapes[品名スライサー]', why: 'スライサーを除いたため' },
+  { path: 'sheets[単価表].shapes[日付タイムライン]', why: 'タイムラインを除いたため' },
+  { path: 'names[スライサー_', why: 'スライサーのキャッシュを除いたので、その名前（#N/A）も除いたため' },
+  { path: 'names[NativeTimeline_', why: 'タイムラインのキャッシュを除いたので、その名前（#N/A）も除いたため' },
 ];
 
 test('読み取り専用の部品を除いた別名のファイルが Excel で開け、ほかは元のまま', async ({ page }) => {
@@ -295,6 +305,9 @@ test('読み取り専用の部品を除いた別名のファイルが Excel で�
   await expect(banner).toContainText('シート「集計」のピボットテーブル「品名別」（条件付き書式付き）');
   // 書き戻せるピボットも、ピボットを除くときは一緒に除くので帯に出る
   await expect(banner).toContainText('シート「単価表」のピボットテーブル「品名別」');
+  // 書き戻せないピボットのスライサーがあれば、ブックのスライサー・タイムラインをすべて除く
+  await expect(banner).toContainText('シート「集計」のスライサー「集計スライサー」');
+  await expect(banner).toContainText('シート「単価表」のタイムライン「日付タイムライン」');
 
   page.once('dialog', (d) => void d.accept());
   await page.locator('[data-test=remove-parts]').click();

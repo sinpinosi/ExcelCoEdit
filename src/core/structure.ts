@@ -564,22 +564,168 @@ export function shiftTargetSheet(xml: string, op: StructOp): string {
 
 /* ---------- 図形 ---------- */
 
-/** 図形の XML の from・to（0始まりの行・列）を付け替える */
-export function shiftDrawingXml(xml: string, op: StructOp): string {
+/**
+ * 行の高さ・列の幅（EMU）。1始まりの番号 → 大きさ。載っていない行・列は def
+ */
+export interface LineSizes {
+  def: number;
+  custom: Map<number, number>;
+}
+
+const EMU_PER_PX = 9525;
+const EMU_PER_PT = 12700;
+
+/**
+ * 既定のフォントの数字の幅（px）。Excel の列幅（文字数）を px にするのに使う。
+ * Calibri など欧文の 11pt は 7px、游ゴシック・ＭＳ Ｐゴシックなど和文の 11pt は 8px（Excel が書く列幅と図形の位置から逆算）。
+ * テーマのフォント（scheme が minor・major）は、日本語版の Excel ではテーマの日本語用の書体（script="Jpan"）で表示される
+ * （ExcelJS は既定のフォントの名前を Calibri と書き直すが、日本語版の Excel では游ゴシックの幅のまま）
+ */
+export function digitWidth(stylesXml: string, themeXml = ''): number {
+  const font = /<font\b[^>]*>([\s\S]*?)<\/font>/.exec(stylesXml)?.[1] ?? '';
+  let name = /<name\s+val="([^"]*)"/.exec(font)?.[1] ?? 'Calibri';
+  const scheme = /<scheme\s+val="(minor|major)"/.exec(font)?.[1];
+  if (scheme) {
+    const part = new RegExp(`<a:${scheme}Font>([\\s\\S]*?)</a:${scheme}Font>`).exec(themeXml)?.[1] ?? '';
+    name = /<a:font\s+script="Jpan"\s+typeface="([^"]+)"/.exec(part)?.[1] ?? /<a:latin\s+typeface="([^"]+)"/.exec(part)?.[1] ?? name;
+  }
+  const sz = Number(/<sz\s+val="([^"]*)"/.exec(font)?.[1] ?? 11) || 11;
+  const base = /^(Calibri|Aptos|Arial|Segoe UI|Tahoma|Verdana|Times New Roman|Cambria)/i.test(name) ? 7 : 8;
+  return Math.max(1, Math.round((base * sz) / 11));
+}
+
+/** シートの XML の、axis の向きの大きさ（行の高さ・列の幅）。隠した行・列は 0 */
+export function lineSizes(sheetXml: string, axis: 'row' | 'col', mdw: number): LineSizes {
+  const fmt = /<sheetFormatPr\b[^>]*>/.exec(sheetXml)?.[0] ?? '';
+  const custom = new Map<number, number>();
+  if (axis === 'row') {
+    const def = (Number(getAttr(fmt, 'defaultRowHeight')) || 15) * EMU_PER_PT;
+    for (const m of sheetXml.matchAll(/<row\b[^>]*>/g)) {
+      const r = Number(getAttr(m[0], 'r'));
+      if (!Number.isInteger(r)) continue;
+      const ht = getAttr(m[0], 'ht');
+      if (getAttr(m[0], 'hidden') === '1' || getAttr(m[0], 'hidden') === 'true') custom.set(r, 0);
+      else if (ht !== undefined && Number.isFinite(Number(ht))) custom.set(r, Number(ht) * EMU_PER_PT);
+    }
+    return { def, custom };
+  }
+  // ECMA-376 の列幅（文字数。余白込み）→ px。例：游ゴシック（8px）の 11.25 は 90px
+  const px = (w: number) => Math.trunc(((256 * w + Math.trunc(128 / mdw)) / 256) * mdw);
+  const dcw = getAttr(fmt, 'defaultColWidth');
+  const base = Number(getAttr(fmt, 'baseColWidth') ?? 8);
+  const def = (dcw !== undefined ? px(Number(dcw)) : Math.ceil((base * mdw + 5) / 8) * 8) * EMU_PER_PX;
+  const cols = /<cols>([\s\S]*?)<\/cols>/.exec(sheetXml)?.[1] ?? '';
+  for (const m of cols.matchAll(/<col\b[^>]*>/g)) {
+    const min = Number(getAttr(m[0], 'min'));
+    const max = Number(getAttr(m[0], 'max'));
+    if (!Number.isInteger(min) || !Number.isInteger(max) || max - min > 16384) continue;
+    const hidden = getAttr(m[0], 'hidden') === '1' || getAttr(m[0], 'hidden') === 'true';
+    const w = getAttr(m[0], 'width');
+    if (!hidden && w === undefined) continue;
+    const size = hidden ? 0 : px(Number(w)) * EMU_PER_PX;
+    if (Number.isFinite(size)) for (let c = min; c <= max; c++) custom.set(c, size);
+  }
+  return { def, custom };
+}
+
+/** 1始まりの line の先頭から off（EMU）の所の、シートの先頭からの位置 */
+export function linePos(s: LineSizes, line: number, off: number): number {
+  let p = (line - 1) * s.def + off;
+  for (const [k, v] of s.custom) if (k < line) p += v - s.def;
+  return p;
+}
+
+/** シートの先頭からの位置 → 1始まりの line と、その先頭からのずれ。max を超えるときは max の末尾に寄せる */
+export function lineAt(s: LineSizes, pos: number, max: number): { line: number; off: number } {
+  const keys = [...s.custom.keys()].filter((k) => k <= max).sort((a, b) => a - b);
+  let cur = 0;
+  let i = 1;
+  const inDefault = (until: number) => {
+    // i 〜 until-1 は既定の大きさ
+    const n = until - i;
+    if (n > 0 && s.def > 0 && pos < cur + n * s.def) {
+      const k = Math.floor((pos - cur) / s.def);
+      return { line: i + k, off: Math.round(pos - cur - k * s.def) };
+    }
+    cur += Math.max(0, n) * s.def;
+    return null;
+  };
+  for (const k of keys) {
+    const hit = inDefault(k);
+    if (hit) return hit;
+    const size = s.custom.get(k)!;
+    if (pos < cur + size) return { line: k, off: Math.round(pos - cur) };
+    cur += size;
+    i = k + 1;
+  }
+  const hit = inDefault(max + 1);
+  if (hit) return hit;
+  return { line: max, off: Math.round(Math.max(0, max >= i ? s.def : s.custom.get(max) ?? 0)) };
+}
+
+/** 操作の前と後の、操作する向きの行の高さ・列の幅 */
+export interface AnchorGeometry {
+  before: LineSizes;
+  after: LineSizes;
+}
+
+/**
+ * 図形の XML の from・to（0始まりの行・列）を付け替える。
+ * twoCellAnchor の editAs が "absolute"（セルに合わせて移動もサイズ変更もしない）なら位置をそのまま保ち、
+ * "oneCell"（移動するがサイズ変更はしない）なら from だけ動かして大きさを保つ（どちらも geo が要る。無ければ両端を動かす）
+ */
+export function shiftDrawingXml(xml: string, op: StructOp, geo?: AnchorGeometry): string {
   const tag = op.axis === 'row' ? 'row' : 'col';
-  return xml.replace(/<((?:\w+:)?)(from|to)>([\s\S]*?)<\/\1\2>/g, (whole, p: string, which: string, inner: string) => {
-    const re = new RegExp(`(<${p}${tag}>)(\\d+)(</${p}${tag}>)`);
-    const m = re.exec(inner);
-    if (!m) return whole;
-    const i = Number(m[2]) + 1;
-    const v = shiftIndex(i, op);
-    let body: string;
-    if (v === null) {
-      // 消えた行・列にかかる端は、消した所の始まりへ寄せる（位置のずれは 0）
-      const at = Math.min(op.at, axisMax(op)) - 1;
-      body = inner.replace(re, `$1${at}$3`).replace(new RegExp(`(<${p}${tag}Off>)-?\\d+(</${p}${tag}Off>)`), '$10$2');
-    } else body = inner.replace(re, `$1${v - 1}$3`);
-    return `<${p}${which}>${body}</${p}${which}>`;
+  const max = axisMax(op);
+  const shiftEnds = (part: string) =>
+    part.replace(/<((?:\w+:)?)(from|to)>([\s\S]*?)<\/\1\2>/g, (whole, p: string, which: string, inner: string) => {
+      const re = new RegExp(`(<${p}${tag}>)(\\d+)(</${p}${tag}>)`);
+      const m = re.exec(inner);
+      if (!m) return whole;
+      const i = Number(m[2]) + 1;
+      const v = shiftIndex(i, op);
+      let body: string;
+      if (v === null) {
+        // 消えた行・列にかかる端は、消した所の始まりへ寄せる（位置のずれは 0）
+        const at = Math.min(op.at, max) - 1;
+        body = inner.replace(re, `$1${at}$3`).replace(new RegExp(`(<${p}${tag}Off>)-?\\d+(</${p}${tag}Off>)`), '$10$2');
+      } else body = inner.replace(re, `$1${v - 1}$3`);
+      return `<${p}${which}>${body}</${p}${which}>`;
+    });
+  /** from・to の、操作する向きの番号（1始まり）とずれ。書き換える関数も返す */
+  const end = (inner: string, p: string) => {
+    const li = new RegExp(`<${p}${tag}>(\\d+)</${p}${tag}>`).exec(inner);
+    const of = new RegExp(`<${p}${tag}Off>(-?\\d+)</${p}${tag}Off>`).exec(inner);
+    if (!li || !of) return null;
+    return { line: Number(li[1]) + 1, off: Number(of[1]) };
+  };
+  const setEnd = (inner: string, p: string, v: { line: number; off: number }) =>
+    inner
+      .replace(new RegExp(`(<${p}${tag}>)\\d+(</${p}${tag}>)`), `$1${v.line - 1}$2`)
+      .replace(new RegExp(`(<${p}${tag}Off>)-?\\d+(</${p}${tag}Off>)`), `$1${Math.max(0, v.off)}$2`);
+
+  return xml.replace(/<((?:\w+:)?)twoCellAnchor\b([^>]*)>([\s\S]*?)<\/\1twoCellAnchor>|<((?:\w+:)?)oneCellAnchor\b[\s\S]*?<\/\4oneCellAnchor>/g, (whole, p: string | undefined, attrs: string | undefined, body: string | undefined) => {
+    if (p === undefined || !geo) return shiftEnds(whole);
+    const editAs = getAttr(`<a${attrs}>`, 'editAs');
+    if (editAs !== 'absolute' && editAs !== 'oneCell') return shiftEnds(whole);
+    const fromRe = new RegExp(`(<${p}from>)([\\s\\S]*?)(</${p}from>)`);
+    const toRe = new RegExp(`(<${p}to>)([\\s\\S]*?)(</${p}to>)`);
+    const fm = fromRe.exec(body!);
+    const tm = toRe.exec(body!);
+    const f = fm && end(fm[2], p);
+    const t = tm && end(tm[2], p);
+    if (!fm || !tm || !f || !t) return shiftEnds(whole);
+    const fromPos = linePos(geo.before, f.line, f.off);
+    const toPos = linePos(geo.before, t.line, t.off);
+    let newFrom: { line: number; off: number };
+    if (editAs === 'absolute') newFrom = lineAt(geo.after, fromPos, max);
+    else {
+      const v = shiftIndex(f.line, op);
+      newFrom = v === null ? { line: Math.min(op.at, max), off: 0 } : { line: v, off: f.off };
+    }
+    const newTo = lineAt(geo.after, linePos(geo.after, newFrom.line, newFrom.off) + (toPos - fromPos), max);
+    const nb = body!.replace(fromRe, (_m, o: string, inner: string, c: string) => o + setEnd(inner, p, newFrom) + c).replace(toRe, (_m, o: string, inner: string, c: string) => o + setEnd(inner, p, newTo) + c);
+    return `<${p}twoCellAnchor${attrs}>${nb}</${p}twoCellAnchor>`;
   });
 }
 
@@ -693,10 +839,15 @@ export async function applyStruct(bytes: Uint8Array, op: StructOp): Promise<Uint
     if (path === targetPath) xml = shiftTargetSheet(xml, op);
     zip.file(path, xml);
   }
-  // 図形
+  // 図形（editAs が absolute・oneCell の図形は、操作の前後の行の高さ・列の幅から位置と大きさを保つ）
+  const mdw = digitWidth((await zip.file('xl/styles.xml')?.async('string')) ?? '', (await zip.file('xl/theme/theme1.xml')?.async('string')) ?? '');
+  const geo: AnchorGeometry = {
+    before: lineSizes(sheetXml, op.axis, mdw),
+    after: lineSizes((await zip.file(targetPath)?.async('string')) ?? '', op.axis, mdw),
+  };
   for (const r of rels.filter((r) => isType(r.type, 'drawing'))) {
     const xml = await zip.file(r.path)?.async('string');
-    if (xml) zip.file(r.path, shiftDrawingXml(xml, op));
+    if (xml) zip.file(r.path, shiftDrawingXml(xml, op, geo));
   }
   // グラフの参照（c:f。シート名の付いた式なので、どのシートのグラフでもこのシートを指す所だけ変わる）
   for (const f of Object.values(zip.files)) {

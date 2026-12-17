@@ -9,6 +9,7 @@ import JSZip from 'jszip';
 import { parseXml, relsPathOf, type XNode } from './drawing';
 import { readExternalLinks } from './externalLinks';
 import { readPivots } from './pivots';
+import { readSlicers } from './slicers';
 import { CHART_URIS, CtEditor, LINKED_SHAPE_MESSAGE, graphicUris, rawRels, relRefs, relTag, relsXml, resolve, type Rel } from './parts';
 
 export type IssueKind = 'macro' | 'chart' | 'pivot' | 'slicer' | 'query' | 'picture' | 'linkedShape' | 'externalLink';
@@ -143,13 +144,13 @@ async function rootRelsOf(zip: JSZip): Promise<Rel[]> {
 /**
  * 図形のアンカー1つの種類（取り除く対象でなければ undefined）。
  * グラフ・画像・リンク付きの図形は、読み込み（drawing.ts）で指す部品ごと残して書き戻すので対象にしない。
- * 対象になるのは、スライサー、ピボットグラフ（ピボットを除くと指す先が無くなる）、
+ * 対象になるのは、書き戻せないスライサー（slicers.ts で書き戻せないものがあるときは全部）、ピボットグラフ（ピボットを除くと指す先が無くなる）、
  * 部品ごと残せない図形（SmartArt などグラフ以外の graphicData、指す部品が見つからない rId）
  */
-async function classifyAnchor(book: Book, raw: string, ns: Record<string, string>, rels: Map<string, Rel & { path: string }>, pivotBad: boolean): Promise<IssueKind | undefined> {
+async function classifyAnchor(book: Book, raw: string, ns: Record<string, string>, rels: Map<string, Rel & { path: string }>, pivotBad: boolean, slicerBad: boolean): Promise<IssueKind | undefined> {
   const uris = graphicUris(raw);
-  if (uris.some((u) => /slicer/i.test(u))) return 'slicer';
-  if (uris.some((u) => !CHART_URIS.includes(u))) return 'linkedShape';
+  if (slicerBad && uris.some((u) => /slicer/i.test(u))) return 'slicer';
+  if (uris.some((u) => !CHART_URIS.includes(u) && !/slicer/i.test(u))) return 'linkedShape';
   let pivotChart = false;
   for (const id of relRefs(raw, ns)) {
     const r = rels.get(id);
@@ -165,7 +166,7 @@ async function classifyAnchor(book: Book, raw: string, ns: Record<string, string
 const ANCHOR_LABEL: Partial<Record<IssueKind, string>> = { chart: 'グラフ', slicer: 'スライサー', picture: '画像', linkedShape: '図形' };
 
 /** シートの図形の部品のパスと、その中の取り除くアンカー */
-async function drawingAnchors(book: Book, sheet: SheetRef, pivotBad: boolean) {
+async function drawingAnchors(book: Book, sheet: SheetRef, pivotBad: boolean, slicerBad: boolean) {
   const out: { drawing: string; xml: string; anchors: { node: XNode; kind: IssueKind; name: string; group: boolean }[] }[] = [];
   for (const rel of await relsOf(book, sheet.path)) {
     if (relKind(rel.type) !== 'drawing' || rel.external) continue;
@@ -178,7 +179,7 @@ async function drawingAnchors(book: Book, sheet: SheetRef, pivotBad: boolean) {
     const rels = new Map((await relsOf(book, rel.path)).map((r) => [r.id, r]));
     for (const a of root.children) {
       const raw = xml.slice(a.start, a.end);
-      const kind = await classifyAnchor(book, raw, ns, rels, pivotBad);
+      const kind = await classifyAnchor(book, raw, ns, rels, pivotBad, slicerBad);
       const group = a.children.some((c) => c.local === 'grpSp');
       if (kind) anchors.push({ node: a, kind, name: /cNvPr\b[^>]*?\sname="([^"]*)"/.exec(raw)?.[1] ?? '', group });
     }
@@ -215,12 +216,20 @@ async function isIssueChartsheet(book: Book, s: SheetRef, pivotBad: boolean): Pr
 
 /* ---------- 調べる ---------- */
 
-/** 書き戻せないピボット（箇所の文）。読めなければブック全体 */
-async function pivotProblems(bytes: Uint8Array): Promise<string[]> {
+/** 書き戻せないピボットとスライサー・タイムライン（箇所の文）。読めなければブック全体 */
+async function pivotProblems(bytes: Uint8Array): Promise<{ pivot: string[]; slicer: string[] }> {
+  let pivots;
   try {
-    return (await readPivots(bytes))?.unsupported ?? [];
+    pivots = await readPivots(bytes);
   } catch {
-    return ['ブック全体（ピボットの部品が読めない）'];
+    // スライサーが指す先も確かめられないので、スライサーもまとめて除く
+    const slicer = Object.keys((await JSZip.loadAsync(bytes)).files).some((n) => /^xl\/(?:slicers|timelines)\//i.test(n)) ? ['ブック全体（ピボットの部品が読めない）'] : [];
+    return { pivot: ['ブック全体（ピボットの部品が読めない）'], slicer };
+  }
+  try {
+    return { pivot: pivots?.unsupported ?? [], slicer: (await readSlicers(bytes, pivots))?.unsupported ?? [] };
+  } catch {
+    return { pivot: pivots?.unsupported ?? [], slicer: ['ブック全体（スライサーの部品が読めない）'] };
   }
 }
 
@@ -249,9 +258,12 @@ export async function findIssues(fileName: string, bytes: Uint8Array): Promise<I
 
   // ピボットテーブルは読み込み（pivots.ts）で部品ごと残して書き戻すので、書き戻せないものがあるときだけ対象にする。
   // 取り除くときは全部のピボット（とピボットグラフ）を除くので、書き戻せるものも並べる
-  const pivotWhere = await pivotProblems(bytes);
-  const pivotBad = pivotWhere.length > 0;
-  for (const w of pivotWhere) add('pivot', w);
+  // スライサー・タイムラインも同じ（slicers.ts）。書き戻せないものがあれば全部を除く
+  const problems = await pivotProblems(bytes);
+  const pivotBad = problems.pivot.length > 0;
+  const slicerBad = problems.slicer.length > 0;
+  for (const w of problems.pivot) add('pivot', w);
+  for (const w of problems.slicer) add('slicer', w);
 
   for (const s of book.sheets) {
     if (s.kind === 'chartsheet') {
@@ -259,7 +271,7 @@ export async function findIssues(fileName: string, bytes: Uint8Array): Promise<I
       continue;
     }
     if (s.kind !== 'worksheet' || !s.path) continue;
-    for (const d of await drawingAnchors(book, s, pivotBad)) for (const a of d.anchors)
+    for (const d of await drawingAnchors(book, s, pivotBad, slicerBad)) for (const a of d.anchors)
         add(a.kind, a.group ? `シート${q(s.name)}のグループ${q(a.name)}（${ANCHOR_LABEL[a.kind]}を含むので、グループごと除きます）` : `シート${q(s.name)}の${ANCHOR_LABEL[a.kind]}${q(a.name)}`);
     for (const rel of await relsOf(book, s.path)) {
       if (rel.external) continue;
@@ -268,7 +280,7 @@ export async function findIssues(fileName: string, bytes: Uint8Array): Promise<I
         const name = /<pivotTableDefinition\b[^>]*?\sname="([^"]*)"/.exec((await text(book, rel.path)) ?? '')?.[1] ?? '';
         const w = `シート${q(s.name)}のピボットテーブル${q(name)}`;
         if (pivotBad && !where.get('pivot')?.some((x) => x.startsWith(w))) add('pivot', w);
-      } else if (kind === 'slicer' || kind === 'timeline') {
+      } else if (slicerBad && (kind === 'slicer' || kind === 'timeline')) {
         const xml = (await text(book, rel.path)) ?? '';
         const label = kind === 'slicer' ? 'スライサー' : 'タイムライン';
         for (const m of xml.matchAll(new RegExp(`<(?:\\w+:)?${kind}\\b[^>]*?\\sname="([^"]*)"`, 'g'))) add('slicer', `シート${q(s.name)}の${label}${q(m[1])}`);
@@ -293,7 +305,7 @@ export async function findIssues(fileName: string, bytes: Uint8Array): Promise<I
     blocked.set('query', 'データモデル（Power Pivot）は取り除けないため');
   }
   // 部品の場所だけで見つかったもの（どのシートからも指されていない）
-  if (!where.has('slicer') && (has(/^xl\/slicers\//i) || has(/^xl\/timelines\//i))) add('slicer', 'ブック全体');
+  if (slicerBad && !where.has('slicer') && (has(/^xl\/slicers\//i) || has(/^xl\/timelines\//i))) add('slicer', 'ブック全体');
   if (!where.has('query') && (has(/^xl\/queryTables\//i) || has(/^xl\/connections\.xml$/i))) add('query', 'ブック全体');
 
   const ext = await readExternalLinks(bytes);
@@ -455,8 +467,9 @@ export async function removeIssues(fileName: string, bytes: Uint8Array): Promise
   const ng = issues.find((i) => !i.removable);
   if (ng) throw new Error(`${ng.message}。${ng.why ?? ''}取り除けません`);
   const kinds = new Set(issues.map((i) => i.kind));
-  // ピボットは書き戻せないものがあるときだけ除く（書き戻せるなら残す）
+  // ピボットとスライサーは書き戻せないものがあるときだけ除く（書き戻せるなら残す）
   const dropPivot = kinds.has('pivot');
+  const dropSlicer = kinds.has('slicer');
   const book = (await loadBook(bytes))!;
   const zip = book.zip;
   const before = await reachable(zip);
@@ -466,7 +479,7 @@ export async function removeIssues(fileName: string, bytes: Uint8Array): Promise
   const dropNames = new Set<string>();
   for (const r of book.wbRels) {
     const kind = relKind(r.type);
-    if (kind !== 'slicerCache' && kind !== 'timelineCache') continue;
+    if (!dropSlicer || (kind !== 'slicerCache' && kind !== 'timelineCache')) continue;
     const name = /<(?:\w+:)?(?:slicerCacheDefinition|timelineCacheDefinition)\b[^>]*?\sname="([^"]*)"/.exec((await text(book, (r as Rel & { path: string }).path)) ?? '')?.[1];
     if (name) dropNames.add(unescape(name).toLowerCase());
   }
@@ -474,7 +487,7 @@ export async function removeIssues(fileName: string, bytes: Uint8Array): Promise
   // シートごと：図形のアンカー、ピボット・スライサー・クエリの rels と extLst
   for (const s of book.sheets) {
     if (s.kind !== 'worksheet' || !s.path) continue;
-    for (const d of await drawingAnchors(book, s, dropPivot)) {
+    for (const d of await drawingAnchors(book, s, dropPivot, dropSlicer)) {
       if (!d.anchors.length) continue;
       const xml = cut(d.xml, d.anchors.map((a) => a.node));
       zip.file(realOf(d.drawing), xml);
@@ -493,11 +506,11 @@ export async function removeIssues(fileName: string, bytes: Uint8Array): Promise
       t = t.replace(/(<(?:\w+:)?tableColumn\b[^>]*?)\squeryTableFieldId="\d+"/g, '$1');
       zip.file(realOf(rel.path), t);
     }
-    const DROP = new Set(['slicer', 'timeline', 'queryTable', ...(dropPivot ? ['pivotTable'] : [])]);
+    const DROP = new Set(['queryTable', ...(dropSlicer ? ['slicer', 'timeline'] : []), ...(dropPivot ? ['pivotTable'] : [])]);
     if (sheetRels.some((r) => DROP.has(relKind(r.type)))) {
       const gone = new Set(sheetRels.filter((r) => DROP.has(relKind(r.type))).map((r) => r.id));
       let xml = (await text(book, s.path)) ?? '';
-      xml = dropExts(xml, /slicerList|timelineRefs|<(?:\w+:)?timelines?\b/);
+      if (dropSlicer) xml = dropExts(xml, /slicerList|timelineRefs|<(?:\w+:)?timelines?\b/);
       if (sheetRels.some((r) => gone.has(r.id) && relKind(r.type) === 'pivotTable')) {
         // ピボットを指す選択範囲と、ピボットに付いた条件付き書式の印（指す先が無いと Excel が修復する）
         xml = xml.replace(/<((?:\w+:)?)pivotSelection\b[^>]*?(?:\/>|>[\s\S]*?<\/\1pivotSelection>)/g, '');
@@ -511,7 +524,7 @@ export async function removeIssues(fileName: string, bytes: Uint8Array): Promise
   // ブック
   let wb = book.wbXml;
   const wbRoot = () => parseXml(wb).children.find((c) => c.local === 'workbook')!;
-  const WB_DROP = new Set(['slicerCache', 'timelineCache', 'connections', 'vbaProject', 'calcChain']);
+  const WB_DROP = new Set(['connections', 'vbaProject', 'calcChain', ...(dropSlicer ? ['slicerCache', 'timelineCache'] : [])]);
   if (dropPivot) WB_DROP.add('pivotCacheDefinition');
   if (kinds.has('externalLink')) WB_DROP.add('externalLink');
   const goneRels = new Set(book.wbRels.filter((r) => WB_DROP.has(relKind(r.type))).map((r) => r.id));
@@ -520,7 +533,7 @@ export async function removeIssues(fileName: string, bytes: Uint8Array): Promise
     const spans = root.children.filter((c) => (dropPivot && c.local === 'pivotCaches') || (kinds.has('externalLink') && c.local === 'externalReferences'));
     wb = cut(wb, spans);
   }
-  wb = dropExts(wb, /pivotCaches|slicerCaches|timelineCache/);
+  wb = dropExts(wb, dropSlicer ? /pivotCaches|slicerCaches|timelineCache/ : /pivotCaches/);
 
   // グラフシート：<sheet> を外し、シートの番号（localSheetId・activeTab・firstSheet）を詰める
   // 他のブックを参照する名前（それを使う名前も）。名前を消すので、その名前を使う式も値にする

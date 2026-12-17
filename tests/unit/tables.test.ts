@@ -51,4 +51,55 @@ describe('テーブルの書き戻し', () => {
     expect(xml).not.toContain('hiddenButton="1"');
     expect(xml).toContain('name="個数"');
   });
+
+  it('列の書式（dataDxfId）・独自の表スタイルが指す dxf を styles.xml に足して番号を付け替え、元に無い番号は外す', async () => {
+    const book = new ExcelJS.Workbook();
+    const ws = book.addWorksheet('表');
+    ws.addTable({ name: '区分表', ref: 'A1', headerRow: true, columns: [{ name: '区分' }, { name: '件数' }], rows: [['甲', 1], ['乙', 2]] });
+    const zip = await JSZip.loadAsync(await book.xlsx.writeBuffer());
+    const part = Object.keys(zip.files).find((n) => /^xl\/tables\/.+\.xml$/.test(n))!;
+    zip.file(
+      part,
+      XML.replace(/D1:E3/g, 'A1:B3')
+        .replace('<tableColumn id="1" name="区分"/>', '<tableColumn id="1" name="区分" headerRowDxfId="9"/>')
+        .replace('<tableColumn id="2" name="件数"/>', '<tableColumn id="2" name="件数" dataDxfId="1"/>')
+        .replace('TableStyleMedium2', '私の表'),
+    );
+    // dxf 0：使わない、1：列の書式、2：独自の表スタイル
+    const dxfs = ['<dxf><font><i/></font></dxf>', '<dxf><numFmt numFmtId="164" formatCode="0.0"/></dxf>', '<dxf><fill><patternFill><bgColor rgb="FF00FF00"/></patternFill></fill></dxf>'];
+    const st = (await zip.file('xl/styles.xml')!.async('string'))
+      .replace(/<dxfs[^>]*\/>|<dxfs[^>]*>[\s\S]*?<\/dxfs>/, `<dxfs count="3">${dxfs.join('')}</dxfs>`)
+      .replace(/<tableStyles[^>]*\/>|<tableStyles[^>]*>[\s\S]*?<\/tableStyles>/, '<tableStyles count="1"><tableStyle name="私の表" pivot="0" count="1"><tableStyleElement type="wholeTable" dxfId="2"/></tableStyle></tableStyles>');
+    expect(st).toContain('私の表');
+    zip.file('xl/styles.xml', st);
+    const loaded = await readXlsx('t.xlsx', new Uint8Array(await zip.generateAsync({ type: 'uint8array' })));
+
+    const out = await JSZip.loadAsync(await writeXlsx(loaded));
+    const xml = await out.file(Object.keys(out.files).find((n) => /^xl\/tables\/.+\.xml$/.test(n))!)!.async('string');
+    const styles = await out.file('xl/styles.xml')!.async('string');
+    const outDxfs = [...styles.matchAll(/<dxf>[\s\S]*?<\/dxf>/g)].map((m) => m[0]);
+    expect(Number(/<dxfs count="(\d+)"/.exec(styles)?.[1])).toBe(outDxfs.length);
+    const col = Number(/<tableColumn id="2" name="件数" dataDxfId="(\d+)"\/>/.exec(xml)?.[1]);
+    expect(outDxfs[col]).toBe(dxfs[1]);
+    expect(xml).toContain('<tableColumn id="1" name="区分"/>');
+    const style = /<tableStyle name="私の表"[^>]*><tableStyleElement type="wholeTable" dxfId="(\d+)"\/><\/tableStyle>/.exec(styles);
+    expect(outDxfs[Number(style?.[1])]).toBe(dxfs[2]);
+    expect(outDxfs).not.toContain(dxfs[0]);
+  });
+  it('独自の表スタイルが元の styles.xml に無い dxf を指していたら、その dxfId を外す', async () => {
+    const book = new ExcelJS.Workbook();
+    const ws = book.addWorksheet('表');
+    ws.addTable({ name: '区分表', ref: 'A1', headerRow: true, columns: [{ name: '区分' }, { name: '件数' }], rows: [['甲', 1], ['乙', 2]] });
+    const zip = await JSZip.loadAsync(await book.xlsx.writeBuffer());
+    const part = Object.keys(zip.files).find((n) => /^xl\/tables\/.+\.xml$/.test(n))!;
+    zip.file(part, XML.replace(/D1:E3/g, 'A1:B3').replace('TableStyleMedium2', '私の表'));
+    const st = (await zip.file('xl/styles.xml')!.async('string'))
+      .replace(/<dxfs[^>]*\/>|<dxfs[^>]*>[\s\S]*?<\/dxfs>/, '<dxfs count="1"><dxf><font><i/></font></dxf></dxfs>')
+      .replace(/<tableStyles[^>]*\/>|<tableStyles[^>]*>[\s\S]*?<\/tableStyles>/, '<tableStyles count="1"><tableStyle name="私の表" pivot="0" count="1"><tableStyleElement type="wholeTable" dxfId="7"/></tableStyle></tableStyles>');
+    zip.file('xl/styles.xml', st);
+    const loaded = await readXlsx('t.xlsx', new Uint8Array(await zip.generateAsync({ type: 'uint8array' })));
+    const out = await JSZip.loadAsync(await writeXlsx(loaded));
+    const styles = await out.file('xl/styles.xml')!.async('string');
+    expect(styles).toContain('<tableStyle name="私の表" pivot="0" count="1"><tableStyleElement type="wholeTable"/></tableStyle>');
+  });
 });
