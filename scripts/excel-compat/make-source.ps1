@@ -88,6 +88,11 @@ try {
   $uc = $s2.ChartObjects().Add(400, 120, 240, 150); $uc.Name = '単価グラフ'
   $uc.Chart.ChartType = 51  # xlColumnClustered
   $uc.Chart.SetSourceData($s2.Range('A1:B4'))
+  # グラフシート（データと単価表の間）。後ろの単価表の印刷範囲（名前の localSheetId）がずれないか、行・列の操作で系列の参照がずれるかも比べる
+  $cs = $wb.Charts.Add([Type]::Missing, $s1); $cs.Name = '単価の推移'
+  $cs.ChartType = 4  # xlLine
+  $cs.SetSourceData($s2.Range('A1:B4'))
+  $s2.PageSetup.PrintArea = '$A$1:$B$4'
 
   # --- 他のブックへのリンク（保存後にリンク元を消し、つながっていない状態にする） ---
   $lb = $x.Workbooks.Add()

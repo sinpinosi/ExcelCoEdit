@@ -304,7 +304,11 @@ describe('save 方式（MergeSession）', () => {
     await a.commit(P(1, 1), '10');
     later();
     const zip = await JSZip.loadAsync(await sampleXlsx());
-    zip.file('xl/chartsheets/sheet1.xml', '<chartsheet/>');
+    // 部品が欠けたグラフシート（書き戻せないので読み取り専用になる）
+    const rels = await zip.file('xl/_rels/workbook.xml.rels')!.async('string');
+    zip.file('xl/_rels/workbook.xml.rels', rels.replace('</Relationships>', '<Relationship Id="rId77" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet" Target="chartsheets/sheet1.xml"/></Relationships>'));
+    const wbXml = await zip.file('xl/workbook.xml')!.async('string');
+    zip.file('xl/workbook.xml', wbXml.replace('</sheets>', '<sheet name="グラフ1" sheetId="99" r:id="rId77"/></sheets>'));
     const withChart = await zip.generateAsync({ type: 'uint8array' });
     await root.write('売上.xlsx', withChart);
     expect(await a.save()).toMatchObject({ ok: false, reason: 'readonly' });

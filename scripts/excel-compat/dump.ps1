@@ -24,6 +24,14 @@ try {
     $res.names = @(foreach ($n in $wb.Names) { [ordered]@{ name = $n.Name; ref = $n.RefersTo } })
     # 他のブックへのリンク（1 = xlExcelLinks）。ファイル名だけ比べる
     $res.links = @(foreach ($l in @(Safe { $wb.LinkSources(1) })) { if ($l) { Split-Path $l -Leaf } })
+    # シートの並び（グラフシートも含む）と、グラフシートのグラフの系列の式
+    $res.order = @(foreach ($s in $wb.Sheets) { $s.Name })
+    $res.chartsheets = @(foreach ($c in $wb.Charts) {
+        [ordered]@{
+          name = $c.Name; type = $c.ChartType; visible = $c.Visible
+          series = @(Safe { $sc = $c.SeriesCollection(); for ($i = 1; $i -le $sc.Count; $i++) { $sc.Item($i).Formula } })
+        }
+      })
     $sheets = @()
     foreach ($s in $wb.Worksheets) {
       $sh = [ordered]@{ name = $s.Name }

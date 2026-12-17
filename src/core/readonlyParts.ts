@@ -188,6 +188,30 @@ async function drawingAnchors(book: Book, sheet: SheetRef) {
 
 const q = (s: string) => `「${s}」`;
 
+/**
+ * 取り除く対象のグラフシート。グラフシートは読み込み（chartsheets.ts）で部品ごと残して書き戻すので、
+ * 対象は部品が欠けているもの（書き戻せない）と、ピボットグラフ（ピボットを除くと指す先が無くなる）だけ
+ */
+async function isIssueChartsheet(book: Book, s: SheetRef): Promise<boolean> {
+  if (s.kind !== 'chartsheet') return false;
+  if (!s.path || (await text(book, s.path)) === undefined) return true;
+  const seen = new Set<string>();
+  const stack = [s.path];
+  while (stack.length) {
+    const p = stack.pop()!;
+    if (seen.has(p.toLowerCase())) continue;
+    seen.add(p.toLowerCase());
+    for (const r of await relsOf(book, p)) {
+      if (r.external) continue;
+      const body = await text(book, r.path);
+      if (body === undefined) return true; // 子の部品が欠けている
+      if (relKind(r.type) === 'chart' && /<(?:[\w.-]+:)?pivotSource\b/.test(body)) return true;
+      stack.push(r.path);
+    }
+  }
+  return false;
+}
+
 /* ---------- 調べる ---------- */
 
 export async function findIssues(fileName: string, bytes: Uint8Array): Promise<Issue[]> {
@@ -215,7 +239,7 @@ export async function findIssues(fileName: string, bytes: Uint8Array): Promise<I
 
   for (const s of book.sheets) {
     if (s.kind === 'chartsheet') {
-      add('chart', `グラフシート${q(s.name)}`);
+      if (await isIssueChartsheet(book, s)) add('chart', `グラフシート${q(s.name)}`);
       continue;
     }
     if (s.kind !== 'worksheet' || !s.path) continue;
@@ -252,7 +276,6 @@ export async function findIssues(fileName: string, bytes: Uint8Array): Promise<I
     blocked.set('query', 'データモデル（Power Pivot）は取り除けないため');
   }
   // 部品の場所だけで見つかったもの（どのシートからも指されていない）
-  if (!where.has('chart') && has(/^xl\/chartsheets\//i)) add('chart', 'ブック全体');
   if (!where.has('pivot') && has(/^xl\/pivotTables\//i)) add('pivot', 'ブック全体');
   if (!where.has('slicer') && (has(/^xl\/slicers\//i) || has(/^xl\/timelines\//i))) add('slicer', 'ブック全体');
   if (!where.has('query') && (has(/^xl\/queryTables\//i) || has(/^xl\/connections\.xml$/i))) add('query', 'ブック全体');
@@ -487,7 +510,8 @@ export async function removeIssues(fileName: string, bytes: Uint8Array): Promise
     : new Set<string>();
   const hitExternal = (f: string) => usesExternal(f) || usesName(f, extNames);
 
-  const chartSheets = book.sheets.filter((s) => s.kind === 'chartsheet');
+  const chartSheets: SheetRef[] = [];
+  for (const s of book.sheets) if (await isIssueChartsheet(book, s)) chartSheets.push(s);
   for (const s of chartSheets) goneRels.add(s.rid);
   const removedIdx = chartSheets.map((s) => s.index);
   const shift = (i: number) => i - removedIdx.filter((k) => k < i).length;

@@ -181,14 +181,14 @@ describe('findIssues / removeIssues', () => {
     expect(r).toEqual([['chart', ['シート「S」のグラフ「グラフ 2」']]]);
   });
 
-  it('グラフシート：シートを外し、名前の localSheetId と activeTab を詰める', async () => {
+  it('グラフシート（ピボットグラフ）：シートを外し、名前の localSheetId と activeTab を詰める', async () => {
     const p = await Pkg.book((b) => {
       b.addWorksheet('表').getCell('A1').value = 1;
       b.addWorksheet('後ろ').getCell('A1').value = 2;
     });
     await p.add('xl/workbook.xml', 'rId77', 'chartsheet', 'chartsheets/sheet1.xml', 'xl/chartsheets/sheet1.xml', `${HEAD}<chartsheet xmlns="${MAIN}" xmlns:r="${R}"><sheetViews><sheetView workbookViewId="0"/></sheetViews><drawing r:id="rId1"/></chartsheet>`, CT('spreadsheetml.chartsheet'));
     await p.add('xl/chartsheets/sheet1.xml', 'rId1', 'drawing', '../drawings/drawing5.xml', 'xl/drawings/drawing5.xml', drawingXml(chartFrame('グラフ 2', 'rId1').replace('twoCellAnchor', 'absoluteAnchor')), CT('drawing'));
-    await p.add('xl/drawings/drawing5.xml', 'rId1', 'chart', '../charts/chart5.xml', 'xl/charts/chart5.xml', CHART_XML, CT('drawingml.chart'));
+    await p.add('xl/drawings/drawing5.xml', 'rId1', 'chart', '../charts/chart5.xml', 'xl/charts/chart5.xml', `${HEAD}<c:chartSpace xmlns:c="${C}"><c:pivotSource><c:name>[a.xlsx]表!P</c:name></c:pivotSource><c:chart/></c:chartSpace>`, CT('drawingml.chart'));
     await p.edit('xl/workbook.xml', (s) =>
       s
         .replace(/(<sheet [^>]*name="表"[^>]*\/>)/, '$1<sheet name="グラフ1" sheetId="9" r:id="rId77"/>')
@@ -307,7 +307,8 @@ describe('findIssues / removeIssues', () => {
       b.addWorksheet('表').getCell('A1').value = 1;
       b.addWorksheet('後ろ').getCell('A1').value = 2;
     });
-    await p.add('xl/workbook.xml', 'rId77', 'chartsheet', 'chartsheets/sheet1.xml', 'xl/chartsheets/sheet1.xml', `${HEAD}<chartsheet xmlns="${MAIN}" xmlns:r="${R}"><sheetViews><sheetView workbookViewId="0"/></sheetViews></chartsheet>`, CT('spreadsheetml.chartsheet'));
+    // 部品が欠けたグラフシート（書き戻せないので除く対象）
+    await p.edit('xl/_rels/workbook.xml.rels', (s) => s.replace('</Relationships>', `<Relationship Id="rId77" Type="${R}/chartsheet" Target="chartsheets/sheet1.xml"/></Relationships>`));
     await p.edit('xl/workbook.xml', (s) =>
       s
         .replace(/(<sheet [^>]*name="表"[^>]*\/>)/, '$1<sheet name="グラフ1" sheetId="9" r:id="rId77"/>')

@@ -14,6 +14,7 @@ import { readBookValidations, writeValidations } from './validation';
 import { readTables, restoreTables } from './tables';
 import { type KeptComments, readComments, restoreComments } from './comments';
 import { type KeptExternalLinks, readExternalLinks, restoreExternalLinks } from './externalLinks';
+import { type KeptChartsheets, readChartsheets, restoreChartsheets } from './chartsheets';
 import { type Cell, type Value, Sheet, Workbook, addXlfn, isError } from './model';
 import { type CellStyle, type DefaultFont, diffStyle, readStyle, themeColors } from './style';
 import { findIssues, issueText, type Issue } from './readonlyParts';
@@ -38,6 +39,8 @@ export interface Loaded {
   comments?: KeptComments;
   /** 元のファイルの他のブックへのリンクの部品。ExcelJS が捨てるので、保存のときに書き戻す */
   externalLinks?: KeptExternalLinks;
+  /** 元のファイルのグラフシートの部品。ExcelJS が捨てるので、保存のときに元の位置に書き戻す */
+  chartsheets?: KeptChartsheets;
 }
 
 /* ---------- ZIP の中のファイル名（中央ディレクトリだけを読む） ---------- */
@@ -83,8 +86,7 @@ export function inspect(fileName: string, bytes: Uint8Array): { error?: string; 
   const has = (re: RegExp) => names.some((n) => re.test(n));
   const reasons: string[] = [];
   if (lower.endsWith('.xlsm') || has(/^xl\/vbaProject\.bin$/i)) reasons.push('マクロ付き（.xlsm）のため、書き戻すとマクロが消えるおそれがあります');
-  // シートの上のグラフは図形として部品ごと書き戻す（drawing.ts）。グラフシートは ExcelJS がシートごと落とす
-  if (has(/^xl\/chartsheets\//i)) reasons.push('グラフシートがあり、書き戻すとグラフシートが消えます');
+  // シートの上のグラフは図形として部品ごと（drawing.ts）、グラフシートはシートごと（chartsheets.ts）書き戻す
   if (has(/^xl\/pivotTables\//i)) reasons.push('ピボットテーブルがあり、書き戻すと壊れるおそれがあります');
   if (has(/^xl\/slicers\//i) || has(/^xl\/timelines\//i)) reasons.push('スライサーがあり、書き戻すと消えます');
   // テーブルに結び付いた外部データの取り込み（クエリ）。ExcelJS は queryTable と接続を書き戻さない
@@ -136,9 +138,13 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
   if (!ole && !(bytes[0] === 0x50 && bytes[1] === 0x4b)) throw new BrokenXlsxError(fileName);
   const check = inspect(fileName, bytes);
   if (check.error) throw new Error(check.error);
+  // グラフシートは ExcelJS に渡さない（localSheetId をワークシートだけの並びとして読むため）
+  const chartsheets = await readChartsheets(bytes).catch(() => {
+    throw new BrokenXlsxError(fileName);
+  });
   const book = new ExcelJS.Workbook();
   try {
-    await book.xlsx.load(bytes.slice().buffer as ArrayBuffer);
+    await book.xlsx.load((chartsheets?.forExcelJS ?? bytes).slice().buffer as ArrayBuffer);
   } catch {
     throw new BrokenXlsxError(fileName);
   }
@@ -201,11 +207,13 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
   if (externalLinks) wb.externals = externalLinks.books;
   const old = [...check.readOnlyReasons, ...drawings.readOnly];
   if (externalLinks?.broken) old.push('他のブックへのリンクの部品が欠けていて、書き戻すと壊れるおそれがあります');
+  if (chartsheets?.kept.broken) old.push('グラフシートの部品が欠けていて、書き戻すとグラフシートが消えます');
+  if (chartsheets?.kept.unsupported) old.push(chartsheets.kept.unsupported);
   // 理由には場所（シート名・グラフの名前など）を付ける。場所を調べられなかった理由はそのまま出す
   // 調べられなかったら（壊れ気味の部品など）、箇所なしの今までの理由だけを出す
   const issues = old.length ? await findIssues(fileName, bytes).catch(() => []) : [];
   const reasons = [...issues.map(issueText), ...old.filter((r) => !issues.some((i) => i.message === r))];
-  return { wb, book, readOnlyReasons: reasons, issues, written: new Map(), tables, comments, externalLinks };
+  return { wb, book, readOnlyReasons: reasons, issues, written: new Map(), tables, comments, externalLinks, chartsheets: chartsheets?.kept };
 }
 
 /**
@@ -510,7 +518,9 @@ export async function writeXlsx(loaded: Loaded): Promise<Uint8Array> {
     if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE'; // Excel の表示と同じ
     return v == null || typeof v === 'object' ? null : String(v);
   };
-  const withLinks = await restoreExternalLinks(await fixWorkbookNames(new Uint8Array(buf as ArrayBuffer)), loaded.externalLinks);
+  // グラフシートは名前の番号（localSheetId）を直した後に戻す（fixWorkbookNames はワークシートだけの並びで番号を付ける）
+  const withCharts = await restoreChartsheets(await fixWorkbookNames(new Uint8Array(buf as ArrayBuffer)), loaded.chartsheets);
+  const withLinks = await restoreExternalLinks(withCharts, loaded.externalLinks);
   const withComments = await restoreComments(withLinks, loaded.comments);
   const withTables = await restoreTables(withComments, loaded.tables, headerText);
   const drawings = new Map(loaded.wb.sheets.map((sh) => [sh.name, { shapes: sh.shapes, kept: sh.keptDrawing }]));

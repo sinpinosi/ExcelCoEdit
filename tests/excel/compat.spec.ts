@@ -243,10 +243,12 @@ const STRUCT_ALLOWED: { path: string; why: string }[] = [
 ];
 
 /**
- * 読み取り専用になるファイル（グラフ・グラフシート・ピボット）から、帯のボタンで「その部分を除いた別名のファイル」を作る。
+ * 読み取り専用になるファイル（ピボットグラフのグラフシート・ピボット）から、帯のボタンで「その部分を除いた別名のファイル」を作る。
  * 作ったファイルが Excel で修復なしに開け、除いた部品のほかは元と変わらないかを確かめる
  */
 const REMOVED_ALLOWED: { path: string; why: string }[] = [
+  { path: 'order', why: 'ピボットグラフのグラフシート（数量グラフ）を除いたため' },
+  { path: 'chartsheets[数量グラフ]', why: 'ピボットグラフのグラフシートを除いたため' },
 ];
 
 test('読み取り専用の部品を除いた別名のファイルが Excel で開け、ほかは元のまま', async ({ page }) => {
@@ -275,8 +277,9 @@ test('読み取り専用の部品を除いた別名のファイルが Excel で�
   // 帯に箇所（シート名と名前）が出る
   const banner = page.locator('[data-test=remove-parts]').locator('xpath=..');
   await expect(banner).toContainText('グラフシート「数量グラフ」');
-  // シートの上のグラフは部品ごと書き戻せるので、読み取り専用の理由にならない
+  // シートの上のグラフ・ふつうのグラフシートは部品ごと書き戻せるので、読み取り専用の理由にならない
   await expect(banner).not.toContainText('金額グラフ');
+  await expect(banner).not.toContainText('単価の推移');
   await expect(banner).toContainText('シート「集計」のピボットテーブル「品名別」');
 
   page.once('dialog', (d) => void d.accept());
@@ -320,4 +323,7 @@ test('読み取り専用の部品を除いた別名のファイルが Excel で�
   expect(after.sheets.find((s: any) => s.name === 'データ').shapes.some((x: any) => x.name === '金額グラフ')).toBe(true);
   expect(after.sheets.find((s: any) => s.name === '集計').cells).toEqual(before.sheets.find((s: any) => s.name === '集計').cells);
   expect(after.links).toEqual(before.links);
+  // ふつうのグラフシートは残り、ピボットグラフのグラフシートだけ消える
+  expect(after.order).toEqual(before.order.filter((n: string) => n !== '数量グラフ'));
+  expect(after.chartsheets.map((c: any) => c.name)).toEqual(['単価の推移']);
 });

@@ -1,4 +1,4 @@
-﻿# 読み取り専用になる部品（グラフ・グラフシート・ピボットテーブル）を含む元ファイルを、Excel 自身（COM）で作る。
+﻿# 読み取り専用になる部品（ピボットグラフのグラフシート・ピボットテーブル）と、書き戻せるシートの上のグラフを含む元ファイルを、Excel 自身（COM）で作る。
 # 「この部分を除いた別名のファイル」を作って、Excel で修復なしに開けるか・ほかが変わらないかを確かめるためのもの。
 # make-source.ps1 の元ファイルに、部品を足して保存し直す。
 # 使い方: powershell -NoProfile -ExecutionPolicy Bypass -File make-readonly-source.ps1 -Out <出力 .xlsx>
@@ -20,17 +20,17 @@ try {
   $co.Chart.ChartType = 51  # xlColumnClustered
   $co.Chart.SetSourceData($s1.Range('A1:A5,D1:D5'))
 
-  # グラフシート（最後に置く）
-  $cs = $wb.Charts.Add([Type]::Missing, $wb.Sheets.Item($wb.Sheets.Count)); $cs.Name = '数量グラフ'
-  $cs.ChartType = 5  # xlPie
-  $cs.SetSourceData($s1.Range('A1:B5'))
-
   # ピボットテーブル（新しいシートに）
   $pv = $wb.Worksheets.Add([Type]::Missing, $wb.Worksheets.Item('単価表')); $pv.Name = '集計'
   $pc = $wb.PivotCaches().Create(1, 'データ!R1C1:R5C4')
   $pt = $pc.CreatePivotTable('集計!R3C1', '品名別')
   $pt.PivotFields('品名').Orientation = 1  # xlRowField
   [void]$pt.AddDataField($pt.PivotFields('金額'), '合計 / 金額', -4157)  # xlSum
+
+  # ピボットグラフのグラフシート（最後に置く）。ふつうのグラフシートは書き戻せるので、ピボットグラフだけが読み取り専用の理由になる
+  $cs = $wb.Charts.Add([Type]::Missing, $wb.Sheets.Item($wb.Sheets.Count)); $cs.Name = '数量グラフ'
+  $cs.ChartType = 5  # xlPie
+  $cs.SetSourceData($pt.TableRange1)
 
   $s1.Activate(); [void]$s1.Range('A1').Select()
   $wb.Save()
