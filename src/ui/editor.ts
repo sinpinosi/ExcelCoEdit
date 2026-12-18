@@ -415,6 +415,7 @@ export class Editor {
     void this.checkUnsaved();
     this.timers.push(setInterval(() => void this.checkUnsaved(), 5000));
     document.addEventListener('keydown', this.onCtrlS, true);
+    document.addEventListener('keydown', this.onCtrlPlusMinus, true);
   }
 
   /** 別のファイルを開く前に、この画面のタイマーとページ全体のイベントを外す */
@@ -422,6 +423,7 @@ export class Editor {
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
     document.removeEventListener('keydown', this.onCtrlS, true);
+    document.removeEventListener('keydown', this.onCtrlPlusMinus, true);
     window.removeEventListener('resize', this.onResize);
     document.removeEventListener('mousedown', this.onDocDown, true);
     this.fmtRO?.disconnect();
@@ -454,6 +456,28 @@ export class Editor {
     e.preventDefault();
     if (document.querySelector('.merge-back') || this.structBusy) return;
     void this.save(false);
+  };
+
+  /**
+   * Ctrl + ＋ / −：行（列）をまるごと選んでいれば挿入・削除する。ページ全体で受ける
+   * （挿入・削除の間は表を inert にしていてキーが表に届かないため。連打しても、その間はブラウザの拡大・縮小にしない）
+   */
+  private onCtrlPlusMinus = (e: KeyboardEvent) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    if (this.structBusy) {
+      // 処理中は拡大・縮小のキー（日本語配列の Ctrl+; と英語配列の Ctrl+= も）を止める
+      if (['+', '-', ';', '='].includes(e.key)) e.preventDefault();
+      return;
+    }
+    if (e.key !== '+' && e.key !== '-') return;
+    if (this.edit || document.querySelector('.merge-back')) return;
+    // 数式バーなどの入力欄では、ブラウザの動きのまま
+    const t = e.target as HTMLElement | null;
+    if (t && t !== this.wrap && t.closest('input, textarea, select, [contenteditable]')) return;
+    if (this.structByKey(e.key === '+')) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
   };
 
   /** save 方式で .xlsx を読み直した：同じ名前のシートを選び直し、選択とスクロールはそのまま */
@@ -2077,12 +2101,6 @@ export class Editor {
     const right = span ? span.c2 + 1 : col + 1;
     const ctrl = e.ctrlKey || e.metaKey;
     const shift = e.shiftKey;
-    // Ctrl + ＋：選んでいる行（列）の上（左）に同じ数だけ挿入、Ctrl + −：選んでいる行（列）を削除（テンキーも）。
-    // 行・列をまるごと選んでいないときは、ブラウザの拡大・縮小のまま
-    if (ctrl && !e.altKey && (e.key === '+' || e.key === '-') && this.structByKey(e.key === '+')) {
-      e.preventDefault();
-      return;
-    }
     // 1画面に入る行の数（行の高さがまちまちでも、今見えている行の数）
     const page = Math.max(1, this.rowAt(this.wrap.scrollTop + this.wrap.clientHeight - HEAD_H) - this.rowAt(this.wrap.scrollTop) - 1);
     // Shift を押していれば範囲の動かす側の角を、押していなければアクティブセルを動かす

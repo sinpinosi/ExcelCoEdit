@@ -127,6 +127,15 @@ test('行を挿入すると、他の人の未保存の変更は保存のとき�
 test('行を選んで Ctrl + ＋ で挿入、Ctrl + − で削除できる', async () => {
   await a.locator('.grid-layer .rh', { hasText: /^1$/ }).click();
   await a.keyboard.press('Control+NumpadAdd');
+  // 処理中に連打しても、ブラウザの拡大・縮小にしない（表は inert なので、キーはページ全体に来る）
+  const prevented = await a.evaluate(() =>
+    ['-', '+', ';'].map((key) => {
+      const ev = new KeyboardEvent('keydown', { key, ctrlKey: true, cancelable: true, bubbles: true });
+      document.body.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    }),
+  );
+  expect(prevented).toEqual([true, true, true]);
   await expect(a.locator('[data-test=toast]')).toContainText('行を挿入しました', { timeout: 10000 });
   await expect(cell(a, 'A2')).toHaveText('商品');
   await a.locator('.grid-layer .rh', { hasText: /^1$/ }).click();
