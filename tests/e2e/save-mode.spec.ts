@@ -123,3 +123,20 @@ test('行を挿入すると、他の人の未保存の変更は保存のとき�
   expect(got.cells.A2).toBe('商品');
   expect(got.cells.C3).toBe(7);
 });
+
+test('行を選んで Ctrl + ＋ で挿入、Ctrl + − で削除できる', async () => {
+  await a.locator('.grid-layer .rh', { hasText: /^1$/ }).click();
+  await a.keyboard.press('Control+NumpadAdd');
+  await expect(a.locator('[data-test=toast]')).toContainText('行を挿入しました', { timeout: 10000 });
+  await expect(cell(a, 'A2')).toHaveText('商品');
+  await a.locator('.grid-layer .rh', { hasText: /^1$/ }).click();
+  a.once('dialog', (d) => void d.accept());
+  await a.keyboard.press('Control+Minus');
+  await expect(a.locator('[data-test=toast]')).toContainText('行を削除しました', { timeout: 10000 });
+  await expect(cell(a, 'A1')).toHaveText('商品');
+  // セルだけを選んでいるときは何もしない（ブラウザの縮小のまま）
+  await cell(a, 'B2').click();
+  await a.keyboard.press('Control+Minus');
+  await expect(cell(a, 'A1')).toHaveText('商品');
+  expect(checkXlsx(await readXlsxB64(a, folder)).cells.A1).toBe('商品');
+});

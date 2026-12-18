@@ -824,6 +824,12 @@ export class MergeSession extends Session {
       } finally {
         await this.releaseLock(lock.token);
       }
+      // ここから先は利用者に聞く。呼び出し元から預かったロックも外す（聞いている間、他の人の保存を止めない。
+      // 長く聞いている間に他の人が古いロックとして取り直すと、預かった印のまま書いてしまうため）。呼び出し元は取り直す
+      if (lock.token === this.heldLock) {
+        this.heldLock = null;
+        await this.releaseLock(lock.token);
+      }
       // .xlsx が壊れていた：ロックを外してから、この画面の内容で上書きするかを聞く
       if (askBroken) {
         const ok = await this.confirmBroken(`${this.fileName} が壊れていて読めません（このツールで読めないだけのこともあります）。`);
@@ -869,19 +875,50 @@ export class MergeSession extends Session {
 
   private async structOnce(op: StructOp): Promise<SaveResult> {
     if (this.readOnlyReasons.length) return { ok: false, reason: 'readonly', detail: this.readOnlyReasons.join('\n') };
-    if (!isStructOp(op) || !this.loaded.wb.sheet(op.sheet)) return { ok: false, reason: 'nothing' };
+    const sheet0 = this.loaded.wb.sheet(op.sheet);
+    if (!isStructOp(op) || !sheet0) return { ok: false, reason: 'nothing' };
     // 選んだ時点の並び。この後で他の人の行・列の操作を取り込んだら、選んだ位置がずれるので当てない
     const ep0 = this.ep;
-    if (this.unsavedTotal) {
-      const r = await this.saveOnce(false);
-      if (!r.ok && r.reason !== 'nothing') return r;
-    }
-    const unsaved: SaveResult = { ok: false, reason: 'busy', detail: '保存していない変更があります。保存してから、もう一度行・列を挿入・削除してください' };
-    if (this.unsavedTotal) return unsaved;
     await this.ensureWork();
-    const lock = await this.takeLock();
-    if (!lock.ok) return lock.busy;
+    // 未保存の変更が無ければ、ロックの確認を待つ間に当てておく（断るときは待たずに返す）。
+    // ロックを取った後で手元のブックが同じなら、それをそのまま書く
+    const loaded0 = this.loaded;
+    const ver0 = this.localVer;
+    const hash0 = this.fileHash;
+    const good0 = this.goodBytes;
+    // 断るのは手元のブックが最新のときだけ（他の人が書き換えていたら、読み直してから当て直す）
+    const pre = this.unsavedTotal
+      ? Promise.resolve(null)
+      : this.tryStruct({ sheet: sheet0.name, axis: op.axis, at: op.at, n: op.n }).then(async (t) => {
+          if (!('refused' in t)) return t;
+          const f = await this.dir.read(this.fileName);
+          return f && !this.fileChanged(f) ? t : null;
+        });
+    const got = await this.lockAlongside(pre, (t) => (t && 'refused' in t ? t.refused : null));
+    if ('refused' in got) return got.refused;
+    if (!got.lock.ok) return got.lock.busy;
+    let lock: { token: string } = got.lock;
+    const unsaved: SaveResult = { ok: false, reason: 'busy', detail: '保存していない変更があります。保存してから、もう一度行・列を挿入・削除してください' };
     try {
+      if (this.unsavedTotal) {
+        // 未保存の変更を先に保存する。取ったロックの中で行い、確認の待ちを2回にしない
+        this.heldLock = lock.token;
+        let kept = false;
+        try {
+          const r = await this.saveOnce(false);
+          kept = this.heldLock === lock.token;
+          if (!r.ok && r.reason !== 'nothing') return r;
+        } finally {
+          this.heldLock = null;
+        }
+        if (this.unsavedTotal) return unsaved;
+        if (!kept) {
+          // 保存の途中で利用者に聞くためにロックを外した：取り直す
+          const again = await this.takeLock();
+          if (!again.ok) return again.busy;
+          lock = again;
+        }
+      }
       const cur = await this.dir.read(this.fileName);
       if (!cur) return { ok: false, reason: 'conflict', detail: `${this.fileName} が見つかりません` };
       if (this.fileChanged(cur)) {
@@ -902,14 +939,10 @@ export class MergeSession extends Session {
       const sheet = this.loaded.wb.sheet(op.sheet);
       if (!sheet) return { ok: false, reason: 'nothing' };
       const sop: StructOp = { sheet: sheet.name, axis: op.axis, at: op.at, n: op.n };
-      // applyStruct は writeXlsx が書いた形を前提にするので、変更が無くても書き出し直す
-      let next: Uint8Array;
-      try {
-        next = await applyStruct(await this.buildBook([]), sop);
-      } catch (e) {
-        if (e instanceof StructError) return { ok: false, reason: 'cancelled', detail: e.message };
-        throw e;
-      }
+      const early = got.pre && 'next' in got.pre && this.loaded === loaded0 && this.localVer === ver0 && this.fileHash === hash0 && this.goodBytes === good0 ? got.pre : null;
+      const made = early ?? (await this.tryStruct(sop));
+      if ('refused' in made) return made.refused;
+      const next = made.next;
       // 控え → 履歴 → .xlsx の順に書く。履歴は今の .xlsx に当たっている所までにして足す
       const backup = await this.backupIfDue(cur.bytes, false);
       const list = await this.readStructs();
@@ -928,6 +961,17 @@ export class MergeSession extends Session {
       return { ok: true, backup };
     } finally {
       await this.releaseLock(lock.token);
+    }
+  }
+
+  /** 手元のブック（未保存の変更は含めない）に行・列の操作を当てる。できないときは断る文言を返す */
+  private async tryStruct(sop: StructOp): Promise<{ next: Uint8Array } | { refused: SaveResult }> {
+    try {
+      // applyStruct は writeXlsx が書いた形を前提にするので、変更が無くても書き出し直す
+      return { next: await applyStruct(await this.buildBook([]), sop) };
+    } catch (e) {
+      if (e instanceof StructError) return { refused: { ok: false, reason: 'cancelled', detail: e.message } };
+      throw e;
     }
   }
 }

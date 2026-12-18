@@ -259,6 +259,8 @@ const same = (hashA: string | undefined, modA: number, hashB: string | undefined
   hashA && hashB ? hashA === hashB : modA === modB;
 const sameXlsx = (s: SaveState, modified: number, hash: string) => same(s.xlsxHash, s.xlsxModified, hash, modified);
 
+export type LockResult = { ok: true; token: string } | { ok: false; busy: SaveResult };
+
 export type SaveResult =
   /** backup: 作った控えの名前（自動保存で控えを作らなかったときは空） */
   /** lost: シートが無くなっていて保存できなかったセルの数（save 方式） */
@@ -654,6 +656,10 @@ export class Session {
   protected now: () => number;
   protected sleep: (ms: number) => Promise<void>;
   protected confirmMs: number;
+  /** 取ったロックの中から保存を呼ぶ間だけ、そのロックの印を置く（takeLock がそれを返す） */
+  protected heldLock: string | null = null;
+  /** 裏で片付けているロック（lockAlongside が断ったとき） */
+  private lockTail: Promise<unknown> = Promise.resolve();
   private aliveMs: number;
   readonly timing: Timing;
 
@@ -1675,8 +1681,17 @@ export class Session {
     }
   }
 
-  /** save.lock を取る（1分より古い印は無視する）。書いてから confirmMs 待ち、自分の印のままなら取れた */
-  protected async takeLock(): Promise<{ ok: true; token: string } | { ok: false; busy: SaveResult }> {
+  /**
+   * save.lock を取る（1分より古い印は無視する）。書いてから confirmMs 待ち、自分の印のままなら取れた。
+   * heldLock があれば（取ったロックの中から保存を呼ぶとき）それを返す。裏で片付け中のロックがあれば先に待つ
+   */
+  protected async takeLock(): Promise<LockResult> {
+    if (this.heldLock) {
+      // 預かった印がまだ save.lock にあるときだけ使い回す（時間切れで他の人が取り直していたら書かない）
+      if ((await this.readLock())?.token === this.heldLock) return { ok: true, token: this.heldLock };
+      return { ok: false, busy: { ok: false, reason: 'busy' } };
+    }
+    await this.lockTail;
     const lock = await this.readLock();
     if (lock && this.serverNow() - lock.lastModified < 60000) return { ok: false, busy: { ok: false, reason: 'busy', detail: lock.name || undefined } };
     const token = `${this.id}:${this.serverNow()}:${Math.random().toString(36).slice(2)}`;
@@ -1692,7 +1707,34 @@ export class Session {
 
   /** 自分のロックのときだけ消す（時間切れで他の人が取り直していたら残す） */
   protected async releaseLock(token: string) {
+    if (token === this.heldLock) return;
     if ((await this.readLock())?.token === token) await this.work.remove('save.lock');
+  }
+
+  /**
+   * ロックを取りながら、確認を待つ間に pre を進める。pre が断ったら（refusal が結果を返したら）待たずに返し、
+   * 取りかけのロックは裏で片付ける（次に取るときは片付けを待つ）
+   */
+  protected async lockAlongside<T>(pre: Promise<T>, refusal: (t: T) => SaveResult | null): Promise<{ lock: LockResult; pre: T } | { refused: SaveResult }> {
+    const lockP = this.takeLock();
+    // pre を待つ間に失敗しても、拾われない失敗として出さない（結果は下で受け取る）
+    lockP.catch(() => {});
+    const drop = () => {
+      this.lockTail = lockP.then((l) => (l.ok ? this.releaseLock(l.token) : undefined)).catch(() => {});
+    };
+    let t: T;
+    try {
+      t = await pre;
+    } catch (e) {
+      drop();
+      throw e;
+    }
+    const r = refusal(t);
+    if (r) {
+      drop();
+      return { refused: r };
+    }
+    return { lock: await lockP, pre: t };
   }
 
   /**

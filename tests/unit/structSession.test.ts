@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import ExcelJS from 'exceljs';
-import { MemDir, toText } from '../../src/core/fs';
+import { MemDir, toBytes, toText } from '../../src/core/fs';
 import { MergeSession } from '../../src/core/mergeSession';
 import { Session, plainOp, shiftRecord } from '../../src/core/session';
 import type { StructOp } from '../../src/core/structure';
@@ -289,6 +289,96 @@ describe('行・列の挿入・削除（save）', () => {
     expect(JSON.parse(toText((await work.read('struct.json'))!.bytes)).map(plainOp)).toEqual([ins(1)]);
     expect((await b.structure(ins(1))).ok).toBe(true);
     expect((await fileSheet(root)).get(3, 1)?.v).toBe(1);
+  });
+
+  it('未保存の変更があっても、ロックの確認の待ちは1回で済む', async () => {
+    const { t, root, sessions: [a] } = await setupSave(['a']);
+    await a.commit(P(1, 1), '100');
+    const t0 = t.now;
+    expect((await a.structure(ins(1))).ok).toBe(true);
+    expect(t.now - t0).toBe(1500);
+    expect(a.unsavedCount).toBe(0);
+    const sh = await fileSheet(root);
+    expect(sh.get(2, 1)?.v).toBe(100);
+    expect(await (await root.getDir('売上.xlsx.coedit')).read('save.lock')).toBeNull();
+  });
+
+  it('先に保存するときにぶつかったら、選んでいる間はロックを外し、選んだ後に取り直して挿入する', async () => {
+    const { root, sessions: [a, b] } = await setupSave(['a', 'b']);
+    await a.commit(P(1, 1), '100');
+    await b.commit(P(1, 1), '200');
+    expect((await b.save()).ok).toBe(true);
+    const work = await root.getDir('売上.xlsx.coedit');
+    let asked = 0;
+    a.resolveConflicts = async (cs) => {
+      asked++;
+      expect(await work.read('save.lock')).toBeNull();
+      return new Map(cs.map((x) => [x.key, 'mine'] as const));
+    };
+    expect((await a.structure(ins(1))).ok).toBe(true);
+    expect(asked).toBe(1);
+    expect((await fileSheet(root)).get(2, 1)?.v).toBe(100);
+    expect(await work.read('save.lock')).toBeNull();
+  });
+
+  it('選んでいる間に他の人がロックを取ったら、書かずに busy を返す', async () => {
+    const { t, root, sessions: [a, b] } = await setupSave(['a', 'b']);
+    await a.commit(P(1, 1), '100');
+    await b.commit(P(1, 1), '200');
+    expect((await b.save()).ok).toBe(true);
+    const work = await root.getDir('売上.xlsx.coedit');
+    a.resolveConflicts = async (cs) => {
+      // 長く選んでいる間に、他の人がロックを取った
+      t.now += 61000;
+      await work.write('save.lock', toBytes(JSON.stringify({ id: 'c', name: 'C', token: 'c-token' })));
+      return new Map(cs.map((x) => [x.key, 'mine'] as const));
+    };
+    const r = await a.structure(ins(1));
+    expect(r.ok).toBe(false);
+    expect(!r.ok && r.reason).toBe('busy');
+    const sh = await fileSheet(root);
+    expect(sh.get(1, 1)?.v).toBe(200);
+    expect(JSON.parse(toText((await work.read('save.lock'))!.bytes)).token).toBe('c-token');
+  });
+
+  it('できない操作は、ロックの確認を待たずに断る。取りかけのロックは後で片付け、次の操作は通る', async () => {
+    const t = { now: 1_800_000_000_000 };
+    const root = new MemDir('share', () => t.now);
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('S');
+    ws.getCell('A1').value = 1;
+    wb.addWorksheet('N').getCell('A2').note = 'メモ';
+    await root.write('売上.xlsx', new Uint8Array((await wb.xlsx.writeBuffer()) as ArrayBuffer));
+    const gates: (() => void)[] = [];
+    const a = new MergeSession({
+      dir: root,
+      fileName: '売上.xlsx',
+      id: 'a',
+      name: 'A',
+      now: () => t.now,
+      sleep: (ms) =>
+        new Promise<void>((r) =>
+          gates.push(() => {
+            t.now += ms;
+            r();
+          }),
+        ),
+    });
+    await a.open();
+    const r = await a.structure({ ...del(2), sheet: 'N' });
+    expect(r.ok).toBe(false);
+    expect(!r.ok && r.detail).toMatch(/メモ/);
+    // まだ確認を待っている（ロックの印は残っている）
+    expect(gates.length).toBe(1);
+    const work = await root.getDir('売上.xlsx.coedit');
+    expect(await work.read('save.lock')).not.toBeNull();
+    const next = a.structure(ins(1));
+    gates.shift()!();
+    // 片付けを待ってから次のロックを取る（自分の印を他の人の保存と取り違えて busy にしない）
+    while (!gates.length) await new Promise((res) => setTimeout(res, 0));
+    gates.shift()!();
+    expect((await next).ok).toBe(true);
+    expect(await work.read('save.lock')).toBeNull();
   });
 
   it('struct.json が壊れていたら、空とみなして履歴を消さずに止める', async () => {

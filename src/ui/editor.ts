@@ -1552,6 +1552,37 @@ export class Editor {
     m.focus();
   }
 
+  /** 行（列）をまるごと選んでいれば、その分を挿入・削除する（Ctrl + ＋ / −）。選んでいなければ false */
+  private structByKey(insert: boolean): boolean {
+    const g = this.range();
+    const allCols = g.c1 === 1 && g.c2 === MAX_COL;
+    const allRows = g.r1 === 1 && g.r2 === MAX_ROW;
+    if (allCols === allRows) return false;
+    if (this.structBusy || this.inserting) return true;
+    const axis: 'row' | 'col' = allCols ? 'row' : 'col';
+    const a = axis === 'row' ? g.r1 : g.c1;
+    const n = (axis === 'row' ? g.r2 : g.c2) - a + 1;
+    const unit = axis === 'row' ? '行' : '列';
+    if (this.session.readOnlyReasons.length) {
+      this.toast('読み取り専用のため変更できません', 3000);
+      return true;
+    }
+    // 保存中は runStruct が何もせず戻るので、削除を確かめる前に知らせる
+    if (this.saving) {
+      this.toast('保存中です。終わってから、もう一度押してください', 3000);
+      return true;
+    }
+    // 右クリックのメニューと同じく、図形の選択は外す
+    if (this.selShape) this.selectShape(null);
+    if (!insert) {
+      const name = (k: number) => (axis === 'row' ? String(k) : colToName(k));
+      const span = n === 1 ? name(a) : `${name(a)}〜${name(a + n - 1)}`;
+      if (!confirm(`${unit} ${span} を削除します。よろしいですか？\n（他の人の画面にも反映されます。元に戻す（Ctrl+Z）では戻せません）`)) return true;
+    }
+    void this.runStruct({ sheet: this.sheet.name, axis, at: a, n: insert ? n : -n });
+    return true;
+  }
+
   /** 行・列を挿入・削除する。終わるまで表の操作を止める（画面の付け替えは onStruct で行う） */
   private async runStruct(op: StructOp) {
     if (this.structBusy || this.saving) return;
@@ -2046,6 +2077,12 @@ export class Editor {
     const right = span ? span.c2 + 1 : col + 1;
     const ctrl = e.ctrlKey || e.metaKey;
     const shift = e.shiftKey;
+    // Ctrl + ＋：選んでいる行（列）の上（左）に同じ数だけ挿入、Ctrl + −：選んでいる行（列）を削除（テンキーも）。
+    // 行・列をまるごと選んでいないときは、ブラウザの拡大・縮小のまま
+    if (ctrl && !e.altKey && (e.key === '+' || e.key === '-') && this.structByKey(e.key === '+')) {
+      e.preventDefault();
+      return;
+    }
     // 1画面に入る行の数（行の高さがまちまちでも、今見えている行の数）
     const page = Math.max(1, this.rowAt(this.wrap.scrollTop + this.wrap.clientHeight - HEAD_H) - this.rowAt(this.wrap.scrollTop) - 1);
     // Shift を押していれば範囲の動かす側の角を、押していなければアクティブセルを動かす
