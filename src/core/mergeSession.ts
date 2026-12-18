@@ -776,6 +776,7 @@ export class MergeSession extends Session {
           const written = new Map(this.loaded.written);
           try {
             await this.writeBook(
+              lock.token,
               snap.map((x) => x.pos),
               snapCols,
               snapRows,
@@ -894,6 +895,8 @@ export class MergeSession extends Session {
           const f = await this.dir.read(this.fileName);
           return f && !this.fileChanged(f) ? t : null;
         });
+    // 当てられたら、ロックの確認を待つ間に結果を先に見せる
+    this.startPreview(pre.then((t) => (t && 'next' in t ? t.next : null)));
     const got = await this.lockAlongside(pre, (t) => (t && 'refused' in t ? t.refused : null));
     if ('refused' in got) return got.refused;
     if (!got.lock.ok) return got.lock.busy;
@@ -947,15 +950,19 @@ export class MergeSession extends Session {
       const backup = await this.backupIfDue(cur.bytes, false);
       const list = await this.readStructs();
       const records: StructRec[] = [...list.slice(0, epFor(list, contentHash(cur.bytes))), { ...sop, before: contentHash(cur.bytes), after: contentHash(next) }];
+      await this.checkLock(lock.token);
       await this.work.write('struct.json', toBytes(JSON.stringify(records)));
+      await this.checkLock(lock.token);
       await this.dir.write(this.fileName, next);
       this.lastWritten = next;
-      this.loaded = await readXlsx(this.fileName, next);
+      this.loaded = await this.readWritten(next);
       this.engine = new Engine(this.loaded.wb);
       this.fileHash = contentHash(next);
       this.goodBytes = next;
       this.ep = records.length;
       this.structs = records;
+      // 先に見せていた結果は、書いた手元のブックに替える
+      this.endPreview();
       this.onReload();
       this.onStruct([sop], sop);
       return { ok: true, backup };

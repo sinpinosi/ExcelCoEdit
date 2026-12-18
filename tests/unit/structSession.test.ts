@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import ExcelJS from 'exceljs';
 import { MemDir, toBytes, toText } from '../../src/core/fs';
 import { MergeSession } from '../../src/core/mergeSession';
-import { Session, plainOp, shiftRecord } from '../../src/core/session';
+import { LOCK_LOST, Session, lockWaitMs, plainOp, shiftRecord } from '../../src/core/session';
 import type { StructOp } from '../../src/core/structure';
 import { readXlsx } from '../../src/core/xlsxio';
 
@@ -53,6 +53,19 @@ const val = (s: Session | MergeSession, row: number, col: number) => s.engine.va
 const P = (row: number, col: number) => ({ sheet: 'S', row, col });
 const ins = (at: number, n = 1, axis: 'row' | 'col' = 'row'): StructOp => ({ sheet: 'S', axis, at, n });
 const del = (at: number, n = 1, axis: 'row' | 'col' = 'row'): StructOp => ({ sheet: 'S', axis, at, n: -n });
+
+/** 確認の読み込みで自分の印を見せた直後に、他の人（c）の印へ替える（相手の書き込みが確認の待ちより遅れて届いた） */
+async function stealAfterConfirm(root: MemDir) {
+  const work = (await root.getDir('売上.xlsx.coedit')) as MemDir;
+  const read = work.read.bind(work);
+  let n = 0;
+  work.read = async (name: string) => {
+    const f = await read(name);
+    if (name === 'save.lock' && f && ++n === 1) await work.write('save.lock', toBytes(JSON.stringify({ id: 'c', name: 'C', token: 'c-token' })));
+    return f;
+  };
+  return work;
+}
 
 describe('行・列の挿入・削除（realtime）', () => {
   it('挿入すると自分も相手も読み直し、保存前の編集も新しい位置に残る', async () => {
@@ -148,6 +161,54 @@ describe('行・列の挿入・削除（realtime）', () => {
     expect(JSON.parse(toText((await work.read('struct.json'))!.bytes)).map(plainOp)).toEqual([ins(1)]);
     // 取り込んだ後なら当てられる
     expect((await b.structure(ins(1))).ok).toBe(true);
+  });
+
+  it('確認の後で他の人の印に替わっていたら、.xlsx も履歴も書かずに止める', async () => {
+    const { root, sessions: [a] } = await setup(['a']);
+    const before = (await root.read('売上.xlsx'))!.bytes;
+    const work = await stealAfterConfirm(root);
+    await expect(a.structure(ins(1))).rejects.toThrow(LOCK_LOST);
+    expect((await root.read('売上.xlsx'))!.bytes).toEqual(before);
+    expect(await work.read('struct.json')).toBeNull();
+    expect(JSON.parse(toText((await work.read('save.lock'))!.bytes)).token).toBe('c-token');
+    // 先に見せていた結果は、画面が片付ける（endPreview の後に届いた結果は捨てる）
+    a.endPreview();
+    await new Promise((res) => setTimeout(res, 50));
+    expect(a.endPreview()).toBe(false);
+    expect(val(a, 1, 1)).toBe(1);
+  });
+
+  it('履歴を書く間に他の人の印に替わったら、.xlsx は書かない', async () => {
+    const { root, sessions: [a] } = await setup(['a']);
+    const before = (await root.read('売上.xlsx'))!.bytes;
+    const work = (await root.getDir('売上.xlsx.coedit')) as MemDir;
+    const write = work.write.bind(work);
+    work.write = async (name: string, bytes: Uint8Array) => {
+      await write(name, bytes);
+      if (name === 'struct.json') await write('save.lock', toBytes(JSON.stringify({ id: 'c', name: 'C', token: 'c-token' })));
+    };
+    await expect(a.structure(ins(1))).rejects.toThrow(LOCK_LOST);
+    expect((await root.read('売上.xlsx'))!.bytes).toEqual(before);
+    expect(JSON.parse(toText((await work.read('state.json'))!.bytes)).ep ?? 0).toBe(0);
+  });
+
+  it('ロックの確認を待つ間に、挿入の結果を先に見せる（手元のブックは書き終わるまで変えない）', async () => {
+    const { t, root, sessions: [a] } = await setup(['a']);
+    const gates: (() => void)[] = [];
+    (a as any).sleep = (ms: number) => new Promise<void>((r) => gates.push(() => { t.now += ms; r(); }));
+    let shown = 0;
+    a.onPreview = () => shown++;
+    const p = a.structure(ins(1));
+    while (!gates.length || !shown) await new Promise((res) => setTimeout(res, 0));
+    expect(a.workbook.sheet('S')!.get(2, 1)?.v).toBe(1);
+    expect(a.viewEngine.value(a.workbook.sheet('S')!, 2, 2).value).toBe(6);
+    expect(a.engine.value(a.loaded.wb.sheet('S')!, 1, 1).value).toBe(1);
+    expect((await fileSheet(root)).get(1, 1)?.v).toBe(1);
+    gates.shift()!();
+    expect((await p).ok).toBe(true);
+    expect(shown).toBe(1);
+    expect(a.endPreview()).toBe(false);
+    expect(val(a, 2, 1)).toBe(1);
   });
 });
 
@@ -291,12 +352,12 @@ describe('行・列の挿入・削除（save）', () => {
     expect((await fileSheet(root)).get(3, 1)?.v).toBe(1);
   });
 
-  it('未保存の変更があっても、ロックの確認の待ちは1回で済む', async () => {
+  it('未保存の変更があっても、ロックの確認の待ちは1回で済む（読み書きが速ければ 0.5 秒）', async () => {
     const { t, root, sessions: [a] } = await setupSave(['a']);
     await a.commit(P(1, 1), '100');
     const t0 = t.now;
     expect((await a.structure(ins(1))).ok).toBe(true);
-    expect(t.now - t0).toBe(1500);
+    expect(t.now - t0).toBe(500);
     expect(a.unsavedCount).toBe(0);
     const sh = await fileSheet(root);
     expect(sh.get(2, 1)?.v).toBe(100);
@@ -381,6 +442,56 @@ describe('行・列の挿入・削除（save）', () => {
     expect(await work.read('save.lock')).toBeNull();
   });
 
+  it('確認の後で他の人の印に替わっていたら、.xlsx も履歴も書かずに止める', async () => {
+    const { root, sessions: [a] } = await setupSave(['a']);
+    const before = (await root.read('売上.xlsx'))!.bytes;
+    const work = await stealAfterConfirm(root);
+    await expect(a.structure(ins(1))).rejects.toThrow(LOCK_LOST);
+    expect((await root.read('売上.xlsx'))!.bytes).toEqual(before);
+    expect(await work.read('struct.json')).toBeNull();
+    expect(JSON.parse(toText((await work.read('save.lock'))!.bytes)).token).toBe('c-token');
+  });
+
+  it('保存でも、確認の後で他の人の印に替わっていたら書かない', async () => {
+    const { root, sessions: [a] } = await setupSave(['a']);
+    await a.commit(P(1, 1), '100');
+    const before = (await root.read('売上.xlsx'))!.bytes;
+    await stealAfterConfirm(root);
+    await expect(a.save()).rejects.toThrow(LOCK_LOST);
+    expect((await root.read('売上.xlsx'))!.bytes).toEqual(before);
+    expect(a.unsavedCount).toBe(1);
+  });
+
+  it('ロックの確認を待つ間に、挿入の結果を先に見せ、書いた後はその読み込みを使い回す', async () => {
+    const { t, root, mk } = await setupSave([]);
+    const gates: (() => void)[] = [];
+    const a = mk('a');
+    (a as any).sleep = (ms: number) => new Promise<void>((r) => gates.push(() => { t.now += ms; r(); }));
+    await a.open();
+    let shown = 0;
+    a.onPreview = () => shown++;
+    const p = a.structure(ins(1));
+    while (!gates.length || !shown) await new Promise((res) => setTimeout(res, 0));
+    const wb = a.workbook;
+    expect(wb.sheet('S')!.get(2, 1)?.v).toBe(1);
+    expect((await fileSheet(root)).get(1, 1)?.v).toBe(1);
+    gates.shift()!();
+    expect((await p).ok).toBe(true);
+    expect(a.endPreview()).toBe(false);
+    expect(a.workbook).toBe(wb);
+    expect(val(a, 2, 1)).toBe(1);
+  });
+
+  it('当てられない操作は先に見せない', async () => {
+    const { sessions: [a] } = await setupSave(['a']);
+    let shown = 0;
+    a.onPreview = () => shown++;
+    const r = await a.structure({ sheet: 'X', axis: 'row', at: 1, n: 1 });
+    expect(r.ok).toBe(false);
+    expect(shown).toBe(0);
+    expect(a.endPreview()).toBe(false);
+  });
+
   it('struct.json が壊れていたら、空とみなして履歴を消さずに止める', async () => {
     const { root, sessions: [a, b] } = await setupSave(['a', 'b']);
     await a.structure(ins(1));
@@ -400,5 +511,14 @@ describe('記録の付け替え（shiftRecord）', () => {
     expect(shiftRecord({ sheet: 'S', row: 3, height: 20 }, [op('col', 1, -1)])).toEqual({ sheet: 'S', row: 3, height: 20 });
     expect(shiftRecord({ sheet: 'S', col: 3, width: 20 }, [op('col', 1, -1)])).toEqual({ sheet: 'S', col: 2, width: 20 });
     expect(shiftRecord({ sheet: 'S', col: 3, width: 20 }, [op('col', 3, -1)])).toBeNull();
+  });
+});
+
+describe('ロックの確認の待ち（lockWaitMs）', () => {
+  it('読み書きにかかった時間の3倍。最短 0.5 秒、confirmMs を超えない', () => {
+    expect(lockWaitMs(0, 1500)).toBe(500);
+    expect(lockWaitMs(200, 1500)).toBe(600);
+    expect(lockWaitMs(1000, 1500)).toBe(1500);
+    expect(lockWaitMs(100, 300)).toBe(300);
   });
 });

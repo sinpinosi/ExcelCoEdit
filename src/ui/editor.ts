@@ -405,6 +405,9 @@ export class Editor {
       session.onReload = () => this.reloadBook();
     }
     session.onStruct = (ops, mine) => this.afterStruct(ops, mine);
+    // 行・列の挿入・削除の結果を、書き終わる前に見せる（操作は書き終わるまで止めたまま）
+    // フィルターの範囲は先見せの並びで伸ばさない（できなかったときに戻せないため）
+    session.onPreview = () => this.reloadBook(false);
     session.onAutoSaved = (r) => {
       if (r.ok || r.reason === 'nothing') this.unsaved = this.stillUnsaved();
       this.toastPulled(r);
@@ -481,7 +484,7 @@ export class Editor {
   };
 
   /** save 方式で .xlsx を読み直した：同じ名前のシートを選び直し、選択とスクロールはそのまま */
-  private reloadBook() {
+  private reloadBook(grow = true) {
     const wb = this.session.workbook;
     const sh = wb.sheet(this.sheet.name);
     if (!sh || sh.hidden) {
@@ -493,7 +496,7 @@ export class Editor {
     this.merges = readMerges(sh);
     this.nRows = Math.max(sh.maxRow + 100, this.nRows);
     this.nCols = Math.max(sh.maxCol + 10, this.nCols);
-    this.growFilter();
+    if (grow) this.growFilter();
     this.layoutCols();
     this.layoutRows();
     this.renderTabs();
@@ -806,7 +809,7 @@ export class Editor {
     const r2 = Math.min(this.nRows, this.rowAt(top + h) + 1);
     const c1 = this.colAt(left);
     const c2 = Math.min(this.nCols, this.colAt(left + w) + 1);
-    const engine = this.session.engine;
+    const engine = this.session.viewEngine;
     const sh = this.sheet;
     const peers = this.peersHere();
     const lockAt = new Map<string, PeerPresence>();
@@ -1632,6 +1635,8 @@ export class Editor {
     } catch (e) {
       this.toast(`${op.axis === 'row' ? '行' : '列'}を${op.n > 0 ? '挿入' : '削除'}できませんでした：${(e as Error).message ?? e}`, 6000);
     } finally {
+      // 先に見せた結果が残っていたら（できなかったとき）、手元のブックに戻す
+      if (this.session.endPreview()) this.reloadBook();
       this.structBusy = false;
       if (root) root.inert = false;
       this.unsaved = this.session instanceof MergeSession ? this.session.unsavedCount > 0 : await this.session.hasUnsaved().catch(() => this.unsaved);
@@ -1750,7 +1755,7 @@ export class Editor {
   private async autoFitCols(col: number) {
     const cols = this.colTargets(col);
     const sh = this.sheet;
-    const engine = this.session.engine;
+    const engine = this.session.viewEngine;
     const def = this.session.workbook.defaultFont;
     // 測る文字を列ごとに集める（2列以上にまたがる結合セルは測らない。Excel と同じ）
     const box = document.createElement('div');
@@ -1877,7 +1882,7 @@ export class Editor {
     const rows = this.rowTargets(row);
     const want = new Set(rows);
     const sh = this.sheet;
-    const engine = this.session.engine;
+    const engine = this.session.viewEngine;
     const def = this.session.workbook.defaultFont;
     // 2行以上にまたがる結合セルは測らない（Excel と同じ）。折り返すセルは列の幅のままで高さを測る
     const box = document.createElement('div');
@@ -2844,7 +2849,7 @@ export class Editor {
       sheets,
       lookIn: r.lookIn,
       shapes: r.shapes,
-      shown: (sh, row, col, cell) => displayText(this.session.engine.value(sh, row, col).value, cell.fmt),
+      shown: (sh, row, col, cell) => displayText(this.session.viewEngine.value(sh, row, col).value, cell.fmt),
       // フィルターで隠している行は探さない（Excel と同じ）
       skipRow: (sh, row) => !!this.filters.get(sh.name.toLowerCase())?.hidden.has(row),
     });
@@ -2877,7 +2882,7 @@ export class Editor {
       const sh = wb.sheet(h.sheet)!;
       if (isShapeHit(h)) return { hit: h, sheet: sh.name, where: '図形', text: this.findShape(h.shape, sh.name)?.text ?? '' };
       const cell = sh.get(h.row, h.col);
-      const text = r.lookIn === 'values' && cell ? displayText(this.session.engine.value(sh, h.row, h.col).value, cell.fmt) : inputText(cell);
+      const text = r.lookIn === 'values' && cell ? displayText(this.session.viewEngine.value(sh, h.row, h.col).value, cell.fmt) : inputText(cell);
       return { hit: h, sheet: sh.name, where: toAddr(h.row, h.col), text };
     });
     return { rows, msg: rows.length ? `${rows.length} 件見つかりました` : Editor.NOT_FOUND };
@@ -3512,7 +3517,7 @@ export class Editor {
   /** リストの項目（式で決まるリストなど、読めなければ null） */
   private listOf(v: Validation, sheet: Sheet, limit?: number): string[] | null {
     const wb = this.session.workbook;
-    const engine = this.session.engine;
+    const engine = this.session.viewEngine;
     return listItems(
       v,
       sheet.name,
@@ -3755,7 +3760,7 @@ export class Editor {
       const sline: (CellStyle | undefined)[] = [];
       for (let c = g.c1; c <= c2; c++) {
         const cell = this.sheet.get(r, c);
-        line.push(cell ? displayText(this.session.engine.value(this.sheet, r, c).value, cell.fmt) : '');
+        line.push(cell ? displayText(this.session.viewEngine.value(this.sheet, r, c).value, cell.fmt) : '');
         cline.push(cell ? { ...cell } : undefined);
         sline.push(this.sheet.style(r, c));
       }
@@ -4162,7 +4167,7 @@ export class Editor {
   /** (r, c) の画面に出している文字 */
   private shownText = (r: number, c: number) => {
     const cell = this.sheet.get(r, c);
-    return cell ? displayText(this.session.engine.value(this.sheet, r, c).value, cell.fmt) : '';
+    return cell ? displayText(this.session.viewEngine.value(this.sheet, r, c).value, cell.fmt) : '';
   };
 
   /** 表の下に書き足した行まで、フィルターの範囲を伸ばす（隠す行はもう一度絞り込むまでそのまま。Excel と同じ） */
@@ -4218,7 +4223,7 @@ export class Editor {
     return {
       text: this.shownText,
       num: (r, c) => {
-        const v = this.session.engine.value(this.sheet, r, c).value;
+        const v = this.session.viewEngine.value(this.sheet, r, c).value;
         return typeof v === 'number' ? v : null;
       },
       style: (r, c) => this.sheet.style(r, c),

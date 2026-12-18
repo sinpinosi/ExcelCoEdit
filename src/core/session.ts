@@ -214,6 +214,19 @@ export const STRUCT_MOVED: SaveResult = {
   detail: '他の人が行・列を挿入・削除したため、位置が変わりました。画面を確かめて、もう一度選んでください',
 };
 
+/**
+ * save.lock を書いてから、取られていないか確かめるまで待つ時間。
+ * 同時に取ろうとした人の書き込みが届くのを待てばよいので、自分の読み書きにかかった時間の3倍（最短 0.5 秒）にし、
+ * confirmMs（既定 1.5 秒）を超えない。サーバが速ければ早く確かめられる（倍率・最短は推測で決めた値）。
+ * 相手の書き込みがこれより遅れて届いたときは、.xlsx を書く直前の checkLock で止める
+ */
+export function lockWaitMs(took: number, confirmMs: number): number {
+  return Math.min(confirmMs, Math.max(500, took * 3));
+}
+
+/** 書く直前に save.lock が他の人の印に替わっていた */
+export const LOCK_LOST = '他の人も同時に保存を始めたため、書き込みをやめました。少し待ってから、もう一度行ってください';
+
 const sameName = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
 /** 古い ep の記録を、今の行・列の位置へ付け替える。消えた行・列の記録は null */
@@ -277,7 +290,7 @@ export interface SessionOptions {
   /** 時計（テストで差し替える） */
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
-  /** ロックの確認を待つ時間 */
+  /** 確認を待つ時間（セルの編集の開始）。save.lock の確認はこれを上限に、読み書きが速ければ縮める（lockWaitMs） */
   confirmMs?: number;
   /** これより古い presence の人は居ないものとする（省くと presenceMs の3倍＋1秒） */
   aliveMs?: number;
@@ -647,6 +660,12 @@ export class Session {
   /** 行・列の挿入・削除でブックを読み直した（画面は編集・元に戻すの履歴を捨てて描き直す）。ops は当たった操作（順に）。
    * mine は、自分が書いた操作（ops の中の最初の同じ操作がそれ。他の人の同じ操作と見分けるため、書けたときだけ渡す） */
   onStruct: (ops: StructOp[], mine?: StructOp) => void = () => {};
+  /** 行・列の挿入・削除の結果を、書き終わる前に見せ始めた（画面は workbook・viewEngine を読み直す） */
+  onPreview: () => void = () => {};
+
+  /** 書き終わる前に見せている挿入・削除の結果（見せるだけ。手元のブックは変えない） */
+  private preview: { wb: Workbook; engine: Engine } | null = null;
+  private previewGen = 0;
 
   /** 'save' 方式（MergeSession）は他の人の位置・鍵を扱わない */
   readonly mode: 'realtime' | 'save' = 'realtime';
@@ -727,8 +746,54 @@ export class Session {
     this.me = { id: this.id, name: this.name, color: this.color, sel: null, editing: null };
   }
 
+  /** 画面に出すブック（挿入・削除の結果を先に見せている間はそちら） */
   get workbook(): Workbook {
-    return this.loaded.wb;
+    return this.preview?.wb ?? this.loaded.wb;
+  }
+  /** 画面に出す値の計算（workbook と対になる） */
+  get viewEngine(): Engine {
+    return this.preview?.engine ?? this.engine;
+  }
+
+  /** 挿入・削除を当てた .xlsx を読めたら、書き終わる前に見せる（endPreview の後に届いたものは捨てる） */
+  protected startPreview(bytes: Promise<Uint8Array | null>) {
+    const gen = ++this.previewGen;
+    void bytes
+      .then(async (b) => {
+        if (!b || gen !== this.previewGen) return;
+        const loaded = readXlsx(this.fileName, b);
+        this.previewRead = { bytes: b, loaded };
+        const l = await loaded;
+        if (gen !== this.previewGen) return;
+        this.preview = { wb: l.wb, engine: new Engine(l.wb) };
+        this.onPreview();
+      })
+      .catch(() => {});
+  }
+
+  /** 先に見せるために読んでいる .xlsx（書いた中身が同じなら、読み直さずに使う） */
+  private previewRead: { bytes: Uint8Array; loaded: Promise<Loaded> } | null = null;
+
+  /** 書いた .xlsx を読む。先に見せるために同じ中身を読んでいれば、それを使う（endPreview より前に呼ぶ） */
+  protected async readWritten(bytes: Uint8Array): Promise<Loaded> {
+    const r = this.previewRead;
+    if (r && r.bytes === bytes) {
+      try {
+        return await r.loaded;
+      } catch {
+        // 読み損ねていたら読み直す
+      }
+    }
+    return readXlsx(this.fileName, bytes);
+  }
+
+  /** 先に見せていた結果をやめる。見せていたら true（画面は手元のブックを読み直す） */
+  endPreview(): boolean {
+    this.previewGen++;
+    this.previewRead = null;
+    const had = !!this.preview;
+    this.preview = null;
+    return had;
   }
   get readOnlyReasons(): string[] {
     return this.loaded.readOnlyReasons;
@@ -868,6 +933,8 @@ export class Session {
     });
     // 履歴が手元の続きなら、増えた分だけを渡す（切り詰められていたら位置を付け替えられないので空）
     const same = before.every((x, i) => JSON.stringify(x) === JSON.stringify(this.structs[i]));
+    // 挿入・削除の結果を先に見せていたら、読み直した手元のブックに替えてから知らせる
+    this.endPreview();
     this.onStruct(same && this.ep >= from ? this.structs.slice(from).map(plainOp) : [], mine);
   }
 
@@ -1577,7 +1644,7 @@ export class Session {
       const r = await this.prepareSave(force);
       if (!r.ok) return r.result;
       const backup = await this.backupIfDue(r.cur, auto && !force);
-      const lm = await this.writeBook(this.touched.values(), this.touchedCols.values(), this.touchedRows.values(), this.touchedMerges);
+      const lm = await this.writeBook(lock.token, this.touched.values(), this.touchedCols.values(), this.touchedRows.values(), this.touchedMerges);
       await this.writeState(lm, contentHash(this.lastWritten!), r.offsets, this.ep);
       return { ok: true, backup };
     } finally {
@@ -1630,7 +1697,18 @@ export class Session {
     if (this.readOnlyReasons.length) return { ok: false, reason: 'readonly', detail: this.readOnlyReasons.join('\n') };
     if (!isStructOp(op) || !this.loaded.wb.sheet(op.sheet)) return { ok: false, reason: 'nothing' };
     const ep0 = this.ep;
-    const lock = await this.takeLock();
+    // ロックの確認を待つ間に当てて、結果を先に見せる（書くのはロックを取ってから当て直したもの）
+    const early = this.buildBook(this.touched.values(), this.touchedCols.values(), this.touchedRows.values(), this.touchedMerges)
+      .then((src) => applyStruct(src, op))
+      .catch(() => null);
+    this.startPreview(early);
+    let lock: LockResult;
+    try {
+      lock = await this.takeLock();
+    } finally {
+      // buildBook は手元のブックに書き込んでから書き出すので、この後の書き出し（断った後の保存も）と重ねない
+      await early;
+    }
     if (!lock.ok) return lock.busy;
     let done: StructOp | null = null;
     try {
@@ -1653,7 +1731,10 @@ export class Session {
       // 控え → 履歴 → .xlsx → state の順に書く（途中で切れても、state の ep までの履歴は必ずある）
       const backup = await this.backupIfDue(r.cur, false);
       const structs: StructRec[] = [...this.structs, { ...sop, before: contentHash(r.cur), after: contentHash(next) }];
+      await this.checkLock(lock.token);
       await this.work.write('struct.json', toBytes(JSON.stringify(structs)));
+      // 履歴を書く間に替わっていないかも確かめる（履歴だけ先に書いて止まっても、state の ep より後ろなので当たらない）
+      await this.checkLock(lock.token);
       await this.dir.write(this.fileName, next);
       this.lastWritten = next;
       const lm = (await this.dir.lastModified(this.fileName)) ?? 0;
@@ -1664,6 +1745,8 @@ export class Session {
       await this.releaseLock(lock.token);
       // 自分も、書いた .xlsx を読み直す（まだ書き戻されていない他の人の記録は付け替えて当て直す）
       // 読み直しに失敗しても .xlsx は書き換わっているので、成功として返す（次の回に読み直す）
+      // 先に見せていた結果は、読み直して onStruct を呼ぶ直前に手元のブックへ替える（reload の中）。
+      // 読み直しに失敗したら先見せが残るので、画面（runStruct の後片付け）が手元のブックに戻す
       if (done) await this.reload(done).catch(() => {
         this.needReload = true;
       });
@@ -1682,7 +1765,7 @@ export class Session {
   }
 
   /**
-   * save.lock を取る（1分より古い印は無視する）。書いてから confirmMs 待ち、自分の印のままなら取れた。
+   * save.lock を取る（1分より古い印は無視する）。書いてから lockWaitMs 待ち、自分の印のままなら取れた。
    * heldLock があれば（取ったロックの中から保存を呼ぶとき）それを返す。裏で片付け中のロックがあれば先に待つ
    */
   protected async takeLock(): Promise<LockResult> {
@@ -1692,6 +1775,7 @@ export class Session {
       return { ok: false, busy: { ok: false, reason: 'busy' } };
     }
     await this.lockTail;
+    const start = this.now();
     const lock = await this.readLock();
     if (lock && this.serverNow() - lock.lastModified < 60000) return { ok: false, busy: { ok: false, reason: 'busy', detail: lock.name || undefined } };
     const token = `${this.id}:${this.serverNow()}:${Math.random().toString(36).slice(2)}`;
@@ -1700,7 +1784,7 @@ export class Session {
     const written = await this.work.lastModified('save.lock');
     // ファイルサーバの時計との差を測り直す（save 方式は presence を書かないので、ここでしか測れない）
     if (written !== null) this.skew = written - Math.round((before + this.now()) / 2);
-    await this.sleep(this.confirmMs);
+    await this.sleep(lockWaitMs(this.now() - start, this.confirmMs));
     if ((await this.readLock())?.token !== token) return { ok: false, busy: { ok: false, reason: 'busy' } };
     return { ok: true, token };
   }
@@ -1709,6 +1793,15 @@ export class Session {
   protected async releaseLock(token: string) {
     if (token === this.heldLock) return;
     if ((await this.readLock())?.token === token) await this.work.remove('save.lock');
+  }
+
+  /**
+   * .xlsx を書く直前に、save.lock がまだ自分の印か確かめる。違えば書かずに止める
+   * （同時に取ろうとした人の書き込みが、確認の待ちより遅れて届いたとき。時間切れで取り直されたとき）。
+   * token は呼び出しごとに自分が取った印（同じ画面の自動保存と挿入・削除が並んだときに、互いの印で通さない）
+   */
+  protected async checkLock(token: string) {
+    if ((await this.readLock())?.token !== token) throw new Error(LOCK_LOST);
   }
 
   /**
@@ -1756,23 +1849,39 @@ export class Session {
 
   /** 変更したセルを .xlsx に書き戻し、書いた後の更新時刻を返す */
   protected async writeBook(
+    token: string,
     cells: Iterable<CellPos>,
     cols: Iterable<{ sheet: string; col: number }> = [],
     rows: Iterable<{ sheet: string; row: number }> = [],
     merges: Iterable<string> = [],
   ): Promise<number> {
     const bytes = await this.buildBook(cells, cols, rows, merges);
+    await this.checkLock(token);
     await this.dir.write(this.fileName, bytes);
     this.lastWritten = bytes;
     return (await this.dir.lastModified(this.fileName)) ?? 0;
   }
 
+  /** buildBook を1本に並べる（手元のブックに書き込んでから書き出すので、先見せ用と保存用が重なると混ざる） */
+  private bookQueue: Promise<unknown> = Promise.resolve();
+
   /** 変更したセルを当てた .xlsx の中身（書き込みはしない） */
-  protected async buildBook(
+  protected buildBook(
     cells: Iterable<CellPos>,
     cols: Iterable<{ sheet: string; col: number }> = [],
     rows: Iterable<{ sheet: string; row: number }> = [],
     merges: Iterable<string> = [],
+  ): Promise<Uint8Array> {
+    const run = this.bookQueue.then(() => this.buildBookNow([...cells], [...cols], [...rows], [...merges]));
+    this.bookQueue = run.catch(() => {});
+    return run;
+  }
+
+  private async buildBookNow(
+    cells: CellPos[],
+    cols: { sheet: string; col: number }[],
+    rows: { sheet: string; row: number }[],
+    merges: string[],
   ): Promise<Uint8Array> {
     const value = (p: CellPos): Value => {
       const sh = this.loaded.wb.sheet(p.sheet);
