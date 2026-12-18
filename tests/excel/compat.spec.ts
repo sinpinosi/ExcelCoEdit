@@ -40,6 +40,7 @@ const EDITED = [
   'sheets[データ].merges', // A11:B11 を結合
   'sheets[データ].shapes[四角1]', // 動かした
   'sheets[データ].validations', // G5 にプルダウンを足した（下で中身を確かめる）
+  'sheets[取込].cells.F1', // Power Query のテーブルの見出しを書き換えた
 ];
 /** 編集していないのに変わるが、許すもの（理由も書く） */
 const MOVED_BY_SIZE = 'B 列の幅・3 行目の高さを変えたため。セル基準の位置（anchor）は元のままで、Excel で同じ操作をしても同じく動く';
@@ -91,6 +92,7 @@ test('Excel で作ったファイルをツールで編集・保存しても Exce
       { pos: { sheet, row: 3, col: 2 }, style: { bold: true, fill: '#ffff00' } },
       { pos: { sheet, row: 9, col: 1 }, input: '追加した行' },
       { pos: { sheet, row: 9, col: 4 }, input: '=D6*2' },
+      { pos: { sheet: '取込', row: 1, col: 6 }, input: '個数' },
     ]);
     await s.setColWidths([{ sheet, col: 2, width: 12 }]);
     await s.setRowHeights([{ sheet, row: 3, height: 30 }]);
@@ -158,6 +160,16 @@ test('Excel で作ったファイルをツールで編集・保存しても Exce
   // スライサー・タイムライン（テーブル・ピボットにつながる）が残る
   expect(before.slicers).toHaveLength(3);
   expect(after.slicers).toEqual(before.slicers);
+  // クエリ・接続：接続・Power Query・外部データの範囲が残る（見出しを書き換えたテーブルも）
+  expect(before.connections).toHaveLength(2);
+  expect(after.connections).toEqual(before.connections);
+  expect(before.queries).toHaveLength(1);
+  expect(after.queries).toEqual(before.queries);
+  const qOf = (d: any) => d.sheets.find((s: any) => s.name === '取込');
+  expect(qOf(before).queryTables).toHaveLength(1);
+  expect(qOf(before).tableQueries).toHaveLength(1);
+  expect(qOf(after).queryTables).toEqual(qOf(before).queryTables);
+  expect(qOf(after).tableQueries).toEqual(qOf(before).tableQueries);
   // 入力規則：元の規則はそのまま残り、足した G5 は別シートを参照するリストとして Excel に読める
   const vBefore: string[] = before.sheets.find((s: any) => s.name === 'データ').validations;
   const vAfter: string[] = after.sheets.find((s: any) => s.name === 'データ').validations;

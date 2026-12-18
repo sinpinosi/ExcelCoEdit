@@ -323,7 +323,7 @@ function appendExts(xml: string, rootLocal: string, exts: string[], before: stri
 }
 
 /** workbook.xml で <definedNames> より後に来る要素 */
-const AFTER_NAMES = ['calcPr', 'oleSize', 'customWorkbookViews', 'pivotCaches', 'smartTagPr', 'smartTagTypes', 'webPublishing', 'fileRecoveryPr', 'webPublishObjects', 'extLst'];
+export const AFTER_NAMES = ['calcPr', 'oleSize', 'customWorkbookViews', 'pivotCaches', 'smartTagPr', 'smartTagTypes', 'webPublishing', 'fileRecoveryPr', 'webPublishObjects', 'extLst'];
 
 /** workbook.xml にキャッシュの名前を足す（同じ名前があれば足さない） */
 function addNames(xml: string, names: KeptSlicers['names']): string {

@@ -34,6 +34,9 @@ try {
       })
     # スライサー・タイムライン（キャッシュの名前:種類（1 = スライサー、2 = タイムライン）:スライサーの名前）
     $res.slicers = @(foreach ($sc in $wb.SlicerCaches) { "$($sc.Name):$($sc.SlicerCacheType):$(@(foreach ($sl in $sc.Slicers) { $sl.Name }) -join ',')" })
+    # 接続（名前:種類）・Power Query（名前:式）
+    $res.connections = @(foreach ($c in $wb.Connections) { "$($c.Name):$($c.Type)" })
+    $res.queries = @(foreach ($q in $wb.Queries) { "$($q.Name):$($q.Formula)" })
     $sheets = @()
     foreach ($s in $wb.Worksheets) {
       $sh = [ordered]@{ name = $s.Name }
@@ -61,6 +64,9 @@ try {
       $sh.hyperlinks = @(foreach ($hl in $s.Hyperlinks) { "$($hl.Range.Address(0,0)):$($hl.Address)" })
       $sh.tables = @(foreach ($lo in $s.ListObjects) { "$($lo.Name):$($lo.Range.Address(0,0))" })
       $sh.pivots = @(foreach ($pt in $s.PivotTables()) { "$($pt.Name):$($pt.TableRange2.Address(0,0)):$(Safe { $pt.SourceData })" })
+      # 外部データの範囲（テーブルなしのもの:範囲:接続の文字列。テーブルのものは ListObject.QueryTable）
+      $sh.queryTables = @(foreach ($q in $s.QueryTables) { "$($q.Name):$($q.ResultRange.Address(0,0)):$(Safe { $q.Connection })" })
+      $sh.tableQueries = @(foreach ($lo in $s.ListObjects) { if ($lo.SourceType -eq 0 -or $lo.SourceType -eq 3) { "$($lo.Name):$(Safe { $lo.QueryTable.CommandText }):$(Safe { $lo.QueryTable.WorkbookConnection.Name })" } })
       $sh.autoFilter = [bool]$s.AutoFilterMode
       $sh.tabColor = $s.Tab.Color
       $sh.orientation = $s.PageSetup.Orientation

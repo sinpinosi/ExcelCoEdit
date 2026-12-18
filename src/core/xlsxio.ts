@@ -17,6 +17,7 @@ import { type KeptExternalLinks, readExternalLinks, restoreExternalLinks } from 
 import { type KeptChartsheets, readChartsheets, restoreChartsheets } from './chartsheets';
 import { PIVOT_MESSAGE, type KeptPivots, readPivots, restorePivots } from './pivots';
 import { SLICER_MESSAGE, type KeptSlicers, readSlicers, restoreSlicers } from './slicers';
+import { QUERY_MESSAGE, type KeptQueries, readQueries, restoreQueries } from './queries';
 import { type Cell, type Value, Sheet, Workbook, addXlfn, isError } from './model';
 import { type CellStyle, type DefaultFont, diffStyle, readStyle, themeColors } from './style';
 import { findIssues, issueText, type Issue } from './readonlyParts';
@@ -47,6 +48,8 @@ export interface Loaded {
   pivots?: KeptPivots;
   /** 元のファイルのスライサー・タイムラインの部品。ExcelJS が捨てるので、保存のときに書き戻す */
   slicers?: KeptSlicers;
+  /** 元のファイルのクエリ・接続の部品。ExcelJS が捨てるので、保存のときに書き戻す */
+  queries?: KeptQueries;
 }
 
 /* ---------- ZIP の中のファイル名（中央ディレクトリだけを読む） ---------- */
@@ -93,8 +96,7 @@ export function inspect(fileName: string, bytes: Uint8Array): { error?: string; 
   const reasons: string[] = [];
   if (lower.endsWith('.xlsm') || has(/^xl\/vbaProject\.bin$/i)) reasons.push('マクロ付き（.xlsm）のため、書き戻すとマクロが消えるおそれがあります');
   // シートの上のグラフは図形として部品ごと（drawing.ts）、グラフシートはシートごと（chartsheets.ts）、ピボットテーブル（pivots.ts）とスライサー・タイムライン（slicers.ts）も部品ごと書き戻す
-  // テーブルに結び付いた外部データの取り込み（クエリ）。ExcelJS は queryTable と接続を書き戻さない
-  if (has(/^xl\/queryTables\//i) || has(/^xl\/connections\.xml$/i)) reasons.push('外部データの取り込み（クエリ・接続）があり、書き戻すと消えるおそれがあります');
+  // 外部データの取り込み（クエリ・接続）も部品ごと書き戻す（queries.ts。書き戻せない形だけ readXlsx で読み取り専用にする）
   return { readOnlyReasons: reasons };
 }
 
@@ -222,11 +224,21 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
   }
   const slicers = await readSlicers(bytes, pivots).catch(() => ({ book: [], names: [], sheets: new Map(), unsupported: ['ブック全体（部品が読めない）'], tableCols: new Map() }) as KeptSlicers);
   if (slicers?.unsupported.length) old.push(SLICER_MESSAGE);
+  const queries = await readQueries(bytes).catch(() => ({ book: [], tables: new Map(), sheets: new Map(), names: [], unsupported: ['ブック全体（部品が読めない）'] }) as KeptQueries);
+  // クエリの付いたテーブルを ExcelJS が読めていなければ、保存で付け先が無くなる（restoreQueries の例外）ので先に断る
+  if (queries?.tables.size) {
+    const loadedTables = new Set<string>();
+    book.eachSheet((ws) => {
+      for (const n of Object.keys((ws as unknown as { tables: Record<string, unknown> }).tables ?? {})) loadedTables.add(n);
+    });
+    for (const n of queries.tables.keys()) if (!loadedTables.has(n)) queries.unsupported.push(`テーブル「${n}」（読み込めない）`);
+  }
+  if (queries?.unsupported.length) old.push(QUERY_MESSAGE);
   // 理由には場所（シート名・グラフの名前など）を付ける。場所を調べられなかった理由はそのまま出す
   // 調べられなかったら（壊れ気味の部品など）、箇所なしの今までの理由だけを出す
   const issues = old.length ? await findIssues(fileName, bytes).catch(() => []) : [];
   const reasons = [...issues.map(issueText), ...old.filter((r) => !issues.some((i) => i.message === r))];
-  return { wb, book, readOnlyReasons: reasons, issues, written: new Map(), tables, comments, externalLinks, chartsheets: chartsheets?.kept, pivots, slicers };
+  return { wb, book, readOnlyReasons: reasons, issues, written: new Map(), tables, comments, externalLinks, chartsheets: chartsheets?.kept, pivots, slicers, queries };
 }
 
 /**
@@ -539,5 +551,5 @@ export async function writeXlsx(loaded: Loaded): Promise<Uint8Array> {
   const drawings = new Map(loaded.wb.sheets.map((sh) => [sh.name, { shapes: sh.shapes, kept: sh.keptDrawing }]));
   const withDrawings = await writeDrawings(withTables, drawings);
   const withValidations = await writeValidations(withDrawings, new Map(loaded.wb.sheets.map((sh) => [sh.name, sh.validations])));
-  return restoreSlicers(await restorePivots(withValidations, loaded.pivots), loaded.slicers);
+  return restoreQueries(await restoreSlicers(await restorePivots(withValidations, loaded.pivots), loaded.slicers), loaded.queries);
 }

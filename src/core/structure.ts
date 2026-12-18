@@ -804,6 +804,36 @@ export async function applyStruct(bytes: Uint8Array, op: StructOp): Promise<Uint
     }
     pivots.push({ path: r.path, xml });
   }
+  // テーブルなしの外部データの範囲（queryTable）。範囲は queryTable の name と同じ名前の定義。
+  // 列の並びは queryTableField と結び付くので交わる列の操作は断り、見出しの行や範囲が丸ごと消える行の削除も断る
+  const queryRels = rels.filter((r) => isType(r.type, 'queryTable'));
+  if (queryRels.length) {
+    const wbXml = (await zip.file('xl/workbook.xml')?.async('string')) ?? '';
+    const sheetIdx = [...wbXml.matchAll(/<(?:[\w.-]+:)?sheet(?=[\s/>])[^>]*>/g)].findIndex((m) => sameSheet(getAttr(m[0], 'name'), target));
+    for (const r of queryRels) {
+      const qhead = /<(?:[\w.-]+:)?queryTable(?=[\s/>])[^>]*>/.exec((await zip.file(r.path)?.async('string')) ?? '')?.[0] ?? '';
+      const qname = getAttr(qhead, 'name') ?? '';
+      // 見出し（列の名前）の行があるか。既定はあり
+      const headers = !/^(0|false)$/i.test(getAttr(qhead, 'headers') ?? '');
+      // 範囲が分からなければ、どの列が交わるか判断できないので列の操作は断る
+      let found = false;
+      for (const m of wbXml.matchAll(/<(?:[\w.-]+:)?definedName(?=[\s>])([^>]*)>([^<]*)</g)) {
+        const name = getAttr(m[0], 'name') ?? '';
+        const local = getAttr(m[0], 'localSheetId');
+        if (name.toLowerCase() !== qname.toLowerCase() || (local !== undefined && Number(local) !== sheetIdx)) continue;
+        const body = unesc(m[2]);
+        const at = body.lastIndexOf('!');
+        const sheet = body.slice(0, at).replace(/^'(.*)'$/, '$1').replace(/''/g, "'");
+        const q = at > 0 && sameSheet(sheet, target) ? parseRange(body.slice(at + 1)) : null;
+        if (!q) continue;
+        found = true;
+        if (op.axis === 'col' && crosses(q.c1, q.c2)) throw new StructError(`外部データの範囲「${qname}」に交わる列の${verb}はできません（Excel で行ってください）`);
+        if (op.axis === 'row' && op.n < 0 && op.at <= q.r1 && end >= q.r2) throw new StructError(`外部データの範囲「${qname}」の行をすべて削除することはできません（Excel で行ってください）`);
+        if (op.axis === 'row' && op.n < 0 && headers && op.at <= q.r1 && end >= q.r1) throw new StructError(`外部データの範囲「${qname}」の見出しの行は削除できません（Excel で行ってください）`);
+      }
+      if (!found && op.axis === 'col') throw new StructError(`外部データの範囲${qname ? `「${qname}」` : ''}の場所が分からないため、列の${verb}はできません（Excel で行ってください）`);
+    }
+  }
   // このシートの範囲を元のデータにするピボットのキャッシュ。見出しの行・列の並びが変わる操作は断る
   const caches: { path: string; xml: string }[] = [];
   for (const r of (await readRels(zip, 'xl/workbook.xml')).filter((r) => isType(r.type, 'pivotCacheDefinition'))) {

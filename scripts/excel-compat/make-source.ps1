@@ -17,6 +17,9 @@ $g = [Drawing.Graphics]::FromImage($bmp); $g.Clear([Drawing.Color]::SteelBlue); 
 $bmp.Save($png, [Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
 $linkSrc = Join-Path (Split-Path $Out) 'リンク元.xlsx'
 if (Test-Path $linkSrc) { Remove-Item $linkSrc }
+# 外部データの取り込み（テキスト）の元。保存後に消し、つながっていない状態にする
+$csv = Join-Path (Split-Path $Out) 'compat-src.csv'
+[IO.File]::WriteAllText($csv, "name,qty`r`napple,3`r`norange,5`r`n", [Text.Encoding]::UTF8)
 
 $x = New-Object -ComObject Excel.Application
 $x.DisplayAlerts = $false
@@ -122,6 +125,23 @@ try {
   [void]$wb.Names.Add('外部空白', "='[リンク元.xlsx]My Sheet'!`$B`$3")
   $lb.Close($false)
 
+  # --- クエリ・接続（取込シート）。ツールは接続・queryTable・Power Query の部品ごと書き戻す ---
+  $s3 = $wb.Worksheets.Add([Type]::Missing, $s2); $s3.Name = '取込'
+  # テキストの取り込み（テーブルなしの外部データ範囲。名前 取込 → ExternalData_ の名前が付く）
+  $qt = $s3.QueryTables.Add("TEXT;$csv", $s3.Range('A1'))
+  $qt.TextFileCommaDelimiter = $true
+  $qt.TextFileParseType = 1
+  $qt.Name = '取込'
+  [void]$qt.Refresh($false)
+  # Power Query（固定の表を読み込むクエリと、その結果のテーブル）
+  $m = "let`r`n    T = #table({`"区分`",`"件数`"},{{`"甲`",1},{`"乙`",2}})`r`nin`r`n    T"
+  [void]$wb.Queries.Add('固定表', $m)
+  $pq = $s3.ListObjects.Add(0, 'OLEDB;Provider=Microsoft.Mashup.OleDb.1;Data Source=$Workbook$;Location=固定表;Extended Properties=""', [Type]::Missing, 1, $s3.Range('E1'))
+  $pq.QueryTable.CommandType = 2
+  $pq.QueryTable.CommandText = 'SELECT * FROM [固定表]'
+  $pq.QueryTable.ListObject.DisplayName = '固定表'
+  [void]$pq.QueryTable.Refresh($false)
+
   $s1.Activate(); $s1.Range('A1').Select()
   $wb.SaveAs($Out, 51)
   $wb.Close($false)
@@ -130,4 +150,5 @@ try {
   $x.Quit(); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($x)
   Remove-Item $png -ErrorAction SilentlyContinue
   Remove-Item $linkSrc -ErrorAction SilentlyContinue
+  Remove-Item $csv -ErrorAction SilentlyContinue
 }

@@ -10,6 +10,7 @@ import { parseXml, relsPathOf, type XNode } from './drawing';
 import { readExternalLinks } from './externalLinks';
 import { readPivots } from './pivots';
 import { readSlicers } from './slicers';
+import { readQueries } from './queries';
 import { CHART_URIS, CtEditor, LINKED_SHAPE_MESSAGE, graphicUris, rawRels, relRefs, relTag, relsXml, resolve, type Rel } from './parts';
 
 export type IssueKind = 'macro' | 'chart' | 'pivot' | 'slicer' | 'query' | 'picture' | 'linkedShape' | 'externalLink';
@@ -264,6 +265,10 @@ export async function findIssues(fileName: string, bytes: Uint8Array): Promise<I
   const slicerBad = problems.slicer.length > 0;
   for (const w of problems.pivot) add('pivot', w);
   for (const w of problems.slicer) add('slicer', w);
+  // クエリ・接続も読み込み（queries.ts）で部品ごと残して書き戻す。書き戻せないものがあれば全部を並べて除く
+  const queryProblems = await readQueries(bytes).then((k) => k?.unsupported ?? [], () => ['ブック全体（部品が読めない）']);
+  const queryBad = queryProblems.length > 0;
+  for (const w of queryProblems) if (w !== 'データモデル（Power Pivot）') add('query', w);
 
   for (const s of book.sheets) {
     if (s.kind === 'chartsheet') {
@@ -284,6 +289,8 @@ export async function findIssues(fileName: string, bytes: Uint8Array): Promise<I
         const xml = (await text(book, rel.path)) ?? '';
         const label = kind === 'slicer' ? 'スライサー' : 'タイムライン';
         for (const m of xml.matchAll(new RegExp(`<(?:\\w+:)?${kind}\\b[^>]*?\\sname="([^"]*)"`, 'g'))) add('slicer', `シート${q(s.name)}の${label}${q(m[1])}`);
+      } else if (!queryBad) {
+        continue;
       } else if (kind === 'queryTable') {
         add('query', `シート${q(s.name)}の外部データの範囲`);
       } else if (kind === 'table') {
@@ -296,7 +303,7 @@ export async function findIssues(fileName: string, bytes: Uint8Array): Promise<I
     }
   }
   const conn = book.wbRels.find((r) => relKind(r.type) === 'connections');
-  if (conn) {
+  if (conn && queryBad) {
     const cx = (await text(book, (conn as Rel & { path: string }).path)) ?? '';
     for (const m of cx.matchAll(/<connection\b[^>]*?\sname="([^"]*)"/g)) add('query', `接続${q(m[1])}`);
   }
@@ -306,7 +313,7 @@ export async function findIssues(fileName: string, bytes: Uint8Array): Promise<I
   }
   // 部品の場所だけで見つかったもの（どのシートからも指されていない）
   if (slicerBad && !where.has('slicer') && (has(/^xl\/slicers\//i) || has(/^xl\/timelines\//i))) add('slicer', 'ブック全体');
-  if (!where.has('query') && (has(/^xl\/queryTables\//i) || has(/^xl\/connections\.xml$/i))) add('query', 'ブック全体');
+  if (queryBad && !where.has('query') && (has(/^xl\/queryTables\//i) || has(/^xl\/connections\.xml$/i))) add('query', 'ブック全体');
 
   const ext = await readExternalLinks(bytes);
   if (ext?.broken) add('externalLink', 'ブック全体（他のブックへのリンク）');
@@ -475,6 +482,8 @@ export async function removeIssues(fileName: string, bytes: Uint8Array): Promise
   const before = await reachable(zip);
   const realOf = (p: string) => book.files.get(p.toLowerCase()) ?? p;
 
+  // クエリ・接続は、書き戻せないもの（readQueries の unsupported）があって除くときだけ外す
+  const dropQuery = kinds.has('query');
   // 名前（definedName）で消すもの：スライサー・タイムラインの名前、クエリの範囲の名前
   const dropNames = new Set<string>();
   for (const r of book.wbRels) {
@@ -497,7 +506,7 @@ export async function removeIssues(fileName: string, bytes: Uint8Array): Promise
     const sheetPath = realOf(s.path);
     const sheetRels = await relsOf(book, s.path);
     for (const rel of sheetRels) {
-      if (relKind(rel.type) !== 'table' || rel.external) continue;
+      if (!dropQuery || relKind(rel.type) !== 'table' || rel.external) continue;
       const tRels = await relsOf(book, rel.path);
       if (!tRels.some((t) => relKind(t.type) === 'queryTable')) continue;
       await dropRels(zip, realOf(rel.path), (t) => relKind(t.type) === 'queryTable');
@@ -506,7 +515,7 @@ export async function removeIssues(fileName: string, bytes: Uint8Array): Promise
       t = t.replace(/(<(?:\w+:)?tableColumn\b[^>]*?)\squeryTableFieldId="\d+"/g, '$1');
       zip.file(realOf(rel.path), t);
     }
-    const DROP = new Set(['queryTable', ...(dropSlicer ? ['slicer', 'timeline'] : []), ...(dropPivot ? ['pivotTable'] : [])]);
+    const DROP = new Set([...(dropQuery ? ['queryTable'] : []), ...(dropSlicer ? ['slicer', 'timeline'] : []), ...(dropPivot ? ['pivotTable'] : [])]);
     if (sheetRels.some((r) => DROP.has(relKind(r.type)))) {
       const gone = new Set(sheetRels.filter((r) => DROP.has(relKind(r.type))).map((r) => r.id));
       let xml = (await text(book, s.path)) ?? '';
@@ -524,7 +533,7 @@ export async function removeIssues(fileName: string, bytes: Uint8Array): Promise
   // ブック
   let wb = book.wbXml;
   const wbRoot = () => parseXml(wb).children.find((c) => c.local === 'workbook')!;
-  const WB_DROP = new Set(['connections', 'vbaProject', 'calcChain', ...(dropSlicer ? ['slicerCache', 'timelineCache'] : [])]);
+  const WB_DROP = new Set([...(dropQuery ? ['connections'] : []), 'vbaProject', 'calcChain', ...(dropSlicer ? ['slicerCache', 'timelineCache'] : [])]);
   if (dropPivot) WB_DROP.add('pivotCacheDefinition');
   if (kinds.has('externalLink')) WB_DROP.add('externalLink');
   const goneRels = new Set(book.wbRels.filter((r) => WB_DROP.has(relKind(r.type))).map((r) => r.id));
