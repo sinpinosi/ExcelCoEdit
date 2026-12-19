@@ -61,6 +61,16 @@ export function resolveMerges(base: string[], changes: { range: string; on: bool
   return out;
 }
 
+/** 結合の一覧を1範囲分変える（結合するときは、重なる結合を外す）。新しい一覧を返す */
+export function putMerge(merges: string[], range: string, on: boolean): string[] {
+  const r = parseRange(range)!;
+  const rest = merges.filter((m) => {
+    const x = parseRange(m);
+    return on ? !x || !overlaps(x, r) : normRange(m) !== range;
+  });
+  return on ? [...rest, range] : rest;
+}
+
 /** 範囲に一部だけ重なる結合があれば、それを含むまで広げる（Excel と同じ） */
 export function expandToMerges(r: Rect, merges: Rect[]): Rect {
   const x = { ...r };

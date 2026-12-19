@@ -43,7 +43,7 @@ if (cmd === 'make') {
       merges: ws.model.merges ?? [],
       vals: ['A2', 'B2', 'A3', 'B3'].map((a) => ws.getCell(a).value ?? null),
       // 行・列の挿入・削除の後の位置
-      cells: Object.fromEntries(['A1', 'A2', 'A4', 'B2', 'C3', 'D5'].map((a) => [a, ws.getCell(a).value ?? null])),
+      cells: Object.fromEntries(['A1', 'A2', 'C1', 'A4', 'B2', 'C3', 'D5'].map((a) => [a, ws.getCell(a).value ?? null])),
       drawings,
       validations,
     }),

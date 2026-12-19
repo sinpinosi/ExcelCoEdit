@@ -124,28 +124,31 @@ test('行を挿入すると、他の人の未保存の変更は保存のとき�
   expect(got.cells.C3).toBe(7);
 });
 
-test('行を選んで Ctrl + ＋ で挿入、Ctrl + − で削除できる', async () => {
+test('行を選んで Ctrl + ＋ で挿入、Ctrl + − で削除できる。結果はすぐ出て、待たずに入力でき、削除は Ctrl + Z で戻せる', async () => {
   await a.locator('.grid-layer .rh', { hasText: /^1$/ }).click();
   await a.keyboard.press('Control+NumpadAdd');
-  // 処理中に連打しても、ブラウザの拡大・縮小にしない（表は inert なので、キーはページ全体に来る）
-  const prevented = await a.evaluate(() =>
-    ['-', '+', ';'].map((key) => {
-      const ev = new KeyboardEvent('keydown', { key, ctrlKey: true, cancelable: true, bubbles: true });
-      document.body.dispatchEvent(ev);
-      return ev.defaultPrevented;
-    }),
-  );
-  expect(prevented).toEqual([true, true, true]);
+  // 書き終わるのを待たずに画面に出て、そのまま入力できる
+  await expect(cell(a, 'A2')).toHaveText('商品', { timeout: 1000 });
+  await typeInto(a, 'C1', '5');
   await expect(a.locator('[data-test=toast]')).toContainText('行を挿入しました', { timeout: 10000 });
+  await expect(cell(a, 'C1')).toHaveText('5');
   await expect(cell(a, 'A2')).toHaveText('商品');
-  await a.locator('.grid-layer .rh', { hasText: /^1$/ }).click();
+  // 「商品」の行を消して、元に戻す
+  await a.locator('.grid-layer .rh', { hasText: /^2$/ }).click();
   a.once('dialog', (d) => void d.accept());
   await a.keyboard.press('Control+Minus');
+  await expect(cell(a, 'A2')).not.toHaveText('商品', { timeout: 1000 });
   await expect(a.locator('[data-test=toast]')).toContainText('行を削除しました', { timeout: 10000 });
-  await expect(cell(a, 'A1')).toHaveText('商品');
+  await a.keyboard.press('Control+z');
+  await expect(cell(a, 'A2')).toHaveText('商品', { timeout: 1000 });
+  await expect(a.locator('[data-test=status]')).not.toContainText('挿入・削除しています', { timeout: 10000 });
+  await a.keyboard.press('Control+s');
+  await expect(a.locator('[data-test=toast]')).toContainText('保存しました', { timeout: 10000 });
+  const got = checkXlsx(await readXlsxB64(a, folder));
+  expect(got.cells.A2).toBe('商品');
+  expect(got.cells.C1).toBe(5);
   // セルだけを選んでいるときは何もしない（ブラウザの縮小のまま）
-  await cell(a, 'B2').click();
+  await cell(a, 'B3').click();
   await a.keyboard.press('Control+Minus');
-  await expect(cell(a, 'A1')).toHaveText('商品');
-  expect(checkXlsx(await readXlsxB64(a, folder)).cells.A1).toBe('商品');
+  await expect(cell(a, 'A2')).toHaveText('商品');
 });

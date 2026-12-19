@@ -12,6 +12,7 @@ import { colToName, nameToCol } from './addr';
 import { readRels, sheetPaths } from './drawing';
 import { findRefs } from './refs';
 import { pivotRange } from './pivots';
+import { Sheet, Workbook } from './model';
 
 export const MAX_ROW = 1048576;
 export const MAX_COL = 16384;
@@ -997,5 +998,77 @@ export function shiftRule<R extends { sqref: string; formula?: string }>(op: Str
   }
   // リストの '"a,b"' のような文字は参照を持たないので、そのまま返る
   if (f !== undefined) out = { ...out, formula: shiftFormula(f, own, op) };
+  return out;
+}
+
+/* ---------- 手元のブックの付け替え（書き込みを待たずに結果を見せる） ---------- */
+
+/**
+ * 開いているブックに挿入・削除を当てた複製を作る（元のブックは変えない）。
+ * セル・書式・幅・高さ・結合・図形・入力規則・ピボットの範囲と、全シートの数式を付け替える。
+ * 挿入した行・列に書式は写さない（applyStruct と同じ）。編集できない図形（keptDrawing）はそのまま持つ
+ */
+export function shiftWorkbook(wb: Workbook, op: StructOp): Workbook {
+  const out = new Workbook();
+  out.externals = wb.externals;
+  out.defaultFont = wb.defaultFont;
+  const row = op.axis === 'row';
+  const max = (m: number) => {
+    if (m < op.at) return m;
+    return op.n > 0 ? Math.min(axisMax(op), m + op.n) : Math.max(op.at - 1, m + op.n);
+  };
+  for (const sh of wb.sheets) {
+    const mine = sameSheet(sh.name, op.sheet);
+    const ns = new Sheet(sh.name);
+    ns.hidden = sh.hidden;
+    ns.keptDrawing = sh.keptDrawing;
+    ns.maxRow = sh.maxRow;
+    ns.maxCol = sh.maxCol;
+    for (const [r, c, cell] of sh.entries()) {
+      const p = mine ? shiftCell(op, sh.name, r, c) : { row: r, col: c };
+      if (!p) continue;
+      ns.cells.set(Sheet.key(p.row, p.col), cell.f ? { ...cell, f: shiftFormula(cell.f, sh.name, op) } : cell);
+    }
+    if (mine) {
+      for (const [r, c, s] of sh.styledCells()) {
+        const p = shiftCell(op, sh.name, r, c);
+        if (p) ns.styles.set(Sheet.key(p.row, p.col), s);
+      }
+      const lines = (from: Map<number, number>, to: Map<number, number>, axis: 'row' | 'col') => {
+        for (const [i, v] of from) {
+          const j = shiftLine(op, sh.name, axis, i);
+          if (j !== null) to.set(j, v);
+        }
+      };
+      lines(sh.colWidths, ns.colWidths, 'col');
+      lines(sh.rowHeights, ns.rowHeights, 'row');
+      ns.merges = sh.merges.flatMap((m) => {
+        const r = parseRange(m);
+        if (!r) return [m];
+        const n = shiftRect(r, op);
+        return n && (n.r1 !== n.r2 || n.c1 !== n.c2) ? [rangeText(n)] : [];
+      });
+      ns.shapes = sh.shapes.map((s) => shiftShape(op, sh.name, s));
+      ns.pivots = sh.pivots?.flatMap((p) => {
+        const n = shiftRect(p, op);
+        return n ? [{ ...p, ...n }] : [];
+      });
+      if (row) ns.maxRow = max(sh.maxRow);
+      else ns.maxCol = max(sh.maxCol);
+    } else {
+      ns.styles = new Map(sh.styles);
+      ns.colWidths = new Map(sh.colWidths);
+      ns.rowHeights = new Map(sh.rowHeights);
+      ns.merges = [...sh.merges];
+      ns.shapes = [...sh.shapes];
+      ns.pivots = sh.pivots && [...sh.pivots];
+    }
+    // 入力規則の式は他のシートを指すことがあるので、全シートで付け替える
+    ns.validations = sh.validations.flatMap((v) => {
+      const n = shiftRule(op, sh.name, v);
+      return n ? [n] : [];
+    });
+    out.sheets.push(ns);
+  }
   return out;
 }

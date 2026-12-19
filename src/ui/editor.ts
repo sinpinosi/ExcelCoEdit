@@ -28,7 +28,7 @@ import { displayText, unsupportedIn } from '../core/formula';
 import { type FillOut, copyCell, fillCopy, fillSeries } from '../core/fill';
 import { type Cell, type Sheet, cellToInput, isError, parseInput } from '../core/model';
 import { MergeSession } from '../core/mergeSession';
-import { type CellInput, type CellPos, type PeerPresence, type SaveResult, MAX_COL_WIDTH, MAX_ROW_HEIGHT, Session } from '../core/session';
+import { type CellInput, type CellPos, type PeerPresence, type SaveResult, MAX_COL_WIDTH, MAX_ROW_HEIGHT, STRUCT_CHAINED, Session } from '../core/session';
 import { type FormulaRef, type PointedRef, REF_COLORS, findRefs, pointSpan, refColors } from '../core/refs';
 import { parseTsv, toTsv } from '../core/tsv';
 import { type CellStyle, type StylePatch, STYLE_KEYS, diffStyle, patchStyle, resolveColor, sameStyle, styleCss } from '../core/style';
@@ -155,8 +155,22 @@ interface RuleStep {
 interface GroupStep {
   group: Step[];
 }
+/** 削除する前の中身（元に戻すときに書き戻す）。位置は削除する前のもの */
+interface StructSaved {
+  cells: CellInput[];
+  sizes: { line: number; size: number | undefined }[];
+  merges: string[];
+  rules: Validation[];
+  /** 削除する前の #REF! を含む数式の数 */
+  refs?: number;
+}
+/** 行・列の挿入・削除1回分。saved は削除したときの中身 */
+interface StructStep {
+  struct: StructOp;
+  saved?: StructSaved;
+}
 /** 元に戻す・やり直すの1回分 */
-type Step = Change[] | ColStep | RowStep | MergeStep | FilterStep | ShapeStep | RuleStep | GroupStep;
+type Step = Change[] | ColStep | RowStep | MergeStep | FilterStep | ShapeStep | RuleStep | GroupStep | StructStep;
 const cloneRule = (v: Validation | null | undefined): Validation | null => (v ? { ...v } : null);
 /** 図形の中身を比べるための文字列（無い図形は空） */
 const shapeKeyOf = (s: Shape | null | undefined) => (s ? shapeSig(s) : '');
@@ -295,6 +309,12 @@ export class Editor {
   private undoChain: Promise<void> = Promise.resolve();
   /** 新しい操作を記録するたびに増やす（元に戻している途中に新しい操作が入ったかを見る） */
   private recordGen = 0;
+  /** 自分の挿入・削除（元に戻す・やり直すを含む）を始めるたびに増やす */
+  private structSeq = 0;
+  /** 他の人の挿入・削除で位置が動いた回数（afterStruct で others のときに増やす） */
+  private structOthers = 0;
+  /** できなかった元に戻す・やり直すの挿入・削除。afterStruct が履歴を捨てた後に戻し入れる */
+  private structKeep: { redo: boolean; step: StructStep }[] = [];
   /** このツールでコピーした範囲（同じ文字列を貼るときは、数式をずらし表示形式も付けて貼る） */
   private clip: { text: string; r1: number; c1: number; cells: (Cell | undefined)[][]; styles: (CellStyle | undefined)[][]; rows?: number[] } | null = null;
   /** 書式のコピーで取った書式（sticky はダブルクリックで続けて貼るとき） */
@@ -317,8 +337,6 @@ export class Editor {
   private dvMenu!: HTMLElement;
   /** 行・列見出しの右クリックで出す、挿入・削除のメニュー */
   private headMenu!: HTMLElement;
-  /** 行・列を挿入・削除している途中（終わるまで表の操作を止める） */
-  private structBusy = false;
   private findPanel!: FindPanel;
   /** ■をドラッグしている間の、埋める先の範囲（点線で見せる） */
   private fillPreview: Merge | null = null;
@@ -404,8 +422,8 @@ export class Editor {
         confirm(`${detail}\n他の人の保存が途中で失敗したおそれがあります。この画面の内容で上書きしますか？\n（壊れたファイルは控えに残します。この画面で読み込んだ後の他の人の変更は入りません）`);
       session.onReload = () => this.reloadBook();
     }
-    session.onStruct = (ops, mine) => this.afterStruct(ops, mine);
-    // 行・列の挿入・削除の結果を、書き終わる前に見せる（操作は書き終わるまで止めたまま）
+    session.onStruct = (ops, others) => this.afterStruct(ops, others);
+    // 行・列の挿入・削除の結果を、書き終わる前に見せる（書き終わるのを待たずに次の操作ができる）
     // フィルターの範囲は先見せの並びで伸ばさない（できなかったときに戻せないため）
     session.onPreview = () => this.reloadBook(false);
     session.onAutoSaved = (r) => {
@@ -457,21 +475,13 @@ export class Editor {
     if (!(e.ctrlKey || e.metaKey) || e.altKey || e.key.toLowerCase() !== 's') return;
     // 選ぶ画面を開いている間も、ブラウザの「ページを保存」は出さない
     e.preventDefault();
-    if (document.querySelector('.merge-back') || this.structBusy) return;
+    if (document.querySelector('.merge-back')) return;
     void this.save(false);
   };
 
-  /**
-   * Ctrl + ＋ / −：行（列）をまるごと選んでいれば挿入・削除する。ページ全体で受ける
-   * （挿入・削除の間は表を inert にしていてキーが表に届かないため。連打しても、その間はブラウザの拡大・縮小にしない）
-   */
+  /** Ctrl + ＋ / −：行（列）をまるごと選んでいれば挿入・削除する。ページ全体で受ける（ブラウザの拡大・縮小より先に） */
   private onCtrlPlusMinus = (e: KeyboardEvent) => {
     if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
-    if (this.structBusy) {
-      // 処理中は拡大・縮小のキー（日本語配列の Ctrl+; と英語配列の Ctrl+= も）を止める
-      if (['+', '-', ';', '='].includes(e.key)) e.preventDefault();
-      return;
-    }
     if (e.key !== '+' && e.key !== '-') return;
     if (this.edit || document.querySelector('.merge-back')) return;
     // 数式バーなどの入力欄では、ブラウザの動きのまま
@@ -500,6 +510,7 @@ export class Editor {
     this.layoutCols();
     this.layoutRows();
     this.renderTabs();
+    this.refreshStatus();
     this.refreshBar();
     this.render();
   }
@@ -1225,7 +1236,7 @@ export class Editor {
     });
     this.saveBtn.disabled = this.saving || s.readOnlyReasons.length > 0;
     const dirty = s instanceof MergeSession ? `未保存の変更 ${s.unsavedCount} 個` : '未保存の変更あり';
-    this.status.textContent = this.structBusy ? '行・列を挿入・削除しています…' : this.saving ? '保存中…' : this.unsaved ? dirty : '保存済み';
+    this.status.textContent = s.structPending ? '行・列を挿入・削除しています…' : this.saving ? '保存中…' : this.unsaved ? dirty : '保存済み';
     this.status.className = 'status' + (this.unsaved ? ' dirty' : '');
   }
 
@@ -1513,7 +1524,7 @@ export class Editor {
     // 見出しの外・左上の角は、ブラウザのメニューのまま
     if (onRow === onCol) return;
     e.preventDefault();
-    if (this.structBusy || this.inserting) return;
+    if (this.inserting) return;
     if (this.edit) void this.finishEdit(true);
     if (this.shapeEdit) this.closeShapeText(true);
     if (this.selShape) this.selectShape(null);
@@ -1542,7 +1553,7 @@ export class Editor {
       {
         label: `${unit} ${span} を削除`,
         op: { sheet: this.sheet.name, axis, at: a, n: -n },
-        ask: `${unit} ${span} を削除します。よろしいですか？\n（他の人の画面にも反映されます。元に戻す（Ctrl+Z）では戻せません）`,
+        ask: `${unit} ${span} を削除します。よろしいですか？\n（他の人の画面にも反映されます）`,
       },
     ];
     const ro = this.session.readOnlyReasons.length > 0;
@@ -1585,7 +1596,7 @@ export class Editor {
     const allCols = g.c1 === 1 && g.c2 === MAX_COL;
     const allRows = g.r1 === 1 && g.r2 === MAX_ROW;
     if (allCols === allRows) return false;
-    if (this.structBusy || this.inserting) return true;
+    if (this.inserting) return true;
     const axis: 'row' | 'col' = allCols ? 'row' : 'col';
     const a = axis === 'row' ? g.r1 : g.c1;
     const n = (axis === 'row' ? g.r2 : g.c2) - a + 1;
@@ -1604,72 +1615,173 @@ export class Editor {
     if (!insert) {
       const name = (k: number) => (axis === 'row' ? String(k) : colToName(k));
       const span = n === 1 ? name(a) : `${name(a)}〜${name(a + n - 1)}`;
-      if (!confirm(`${unit} ${span} を削除します。よろしいですか？\n（他の人の画面にも反映されます。元に戻す（Ctrl+Z）では戻せません）`)) return true;
+      if (!confirm(`${unit} ${span} を削除します。よろしいですか？\n（他の人の画面にも反映されます）`)) return true;
     }
     void this.runStruct({ sheet: this.sheet.name, axis, at: a, n: insert ? n : -n });
     return true;
   }
 
-  /** 行・列を挿入・削除する。終わるまで表の操作を止める（画面の付け替えは onStruct で行う） */
+  /**
+   * 行・列を挿入・削除する。結果はすぐ画面に出し、書き終わるのを待たずに次の操作ができる。
+   * 削除は先に中身を控え、元に戻す（Ctrl+Z）で書き戻せるようにする。できなかったときは画面が元に戻る（onStruct）
+   */
   private async runStruct(op: StructOp) {
-    if (this.structBusy || this.saving) return;
+    if (this.saving) {
+      this.toast('保存中です。保存が終わってからもう一度行ってください', 4000);
+      return;
+    }
     if (this.edit) await this.finishEdit(true);
     if (this.shapeEdit) {
       this.closeShapeText(true);
       await this.settled();
     }
-    const root = this.el.querySelector<HTMLElement>('.editor');
-    this.structBusy = true;
-    if (root) root.inert = true;
-    this.refreshStatus();
-    try {
-      const r = await this.session.structure(op);
-      if (r.ok) {
-        const what = `${op.axis === 'row' ? '行' : '列'}を${op.n > 0 ? '挿入' : '削除'}しました`;
-        this.toast(r.backup ? `${what}（控え：${r.backup}）` : what, 3000);
-      } else if (r.reason === 'busy') {
-        this.toast(r.detail ? `${r.detail}。少し待ってからもう一度行ってください` : '他の人が保存中です。少し待ってからもう一度行ってください', 5000);
-      } else if (r.reason !== 'nothing') {
-        this.toast(r.detail ?? `${op.axis === 'row' ? '行' : '列'}を${op.n > 0 ? '挿入' : '削除'}できませんでした`, 6000);
-      }
-    } catch (e) {
-      this.toast(`${op.axis === 'row' ? '行' : '列'}を${op.n > 0 ? '挿入' : '削除'}できませんでした：${(e as Error).message ?? e}`, 6000);
-    } finally {
-      // 先に見せた結果が残っていたら（できなかったとき）、手元のブックに戻す
-      if (this.session.endPreview()) this.reloadBook();
-      this.structBusy = false;
-      if (root) root.inert = false;
-      this.unsaved = this.session instanceof MergeSession ? this.session.unsavedCount > 0 : await this.session.hasUnsaved().catch(() => this.unsaved);
-      this.refreshStatus();
-      this.wrap.focus();
+    // 元に戻すを待っている操作があれば、それを先に済ませる（履歴の順を崩さない）
+    await this.undoChain;
+    const step: StructStep = { struct: op, ...(op.n < 0 ? { saved: this.saveLines(op) } : {}) };
+    const before = { sheet: this.sheet.name, sel: { ...this.sel }, anchor: { ...this.anchor }, ext: { ...this.ext } };
+    const seq = ++this.structSeq;
+    const count = this.session.structCount;
+    const p = this.session.structure(op);
+    if (this.session.structCount === count) {
+      // 断られた（読み取り専用など）：画面も履歴もそのまま
+      await this.structSettle(op, p);
+      return;
+    }
+    this.recordStep(step);
+    if (op.n < 0) this.moveSel([op]);
+    const others = this.structOthers;
+    const moved = { sel: { ...this.sel }, anchor: { ...this.anchor }, ext: { ...this.ext } };
+    this.refreshBar();
+    this.render();
+    const r = await this.structSettle(op, p);
+    // 自分の削除ができず、その後に挿入・削除・選択の移動・他の人の挿入・削除が無ければ、削除の前の選択に戻す
+    const same = (a: { row: number; col: number }, b: { row: number; col: number }) => a.row === b.row && a.col === b.col;
+    if (
+      r && !r.ok && op.n < 0 && seq === this.structSeq && others === this.structOthers && this.sheet.name === before.sheet &&
+      same(this.sel, moved.sel) && same(this.anchor, moved.anchor) && same(this.ext, moved.ext)
+    ) {
+      this.sel = before.sel;
+      this.anchor = before.anchor;
+      this.ext = before.ext;
+      this.refreshBar();
+      this.render();
     }
   }
 
-  /**
-   * 自分か他の人が行・列を挿入・削除して、ブックを読み直した。
-   * 入力中の内容と元に戻す履歴は位置がずれるので捨て、選択は新しい位置へ移す（ops が空なら位置は分からないのでそのまま）
-   */
-  private afterStruct(ops: StructOp[], own?: StructOp) {
-    const mine = this.structBusy;
-    const hadEdit = !!this.edit || !!this.shapeEdit;
-    this.cancelEdit();
-    if (this.shapeEdit) this.closeShapeText(false);
-    this.undoStack = [];
-    this.redoStack = [];
-    this.dvMenu.hidden = true;
-    this.headMenu.hidden = true;
-    if (this.fltMenu) this.fltMenu.hidden = true;
+  /** 挿入・削除の書き込みを待って結果を知らせる（例外も知らせる） */
+  private async structSettle(op: StructOp, p: Promise<SaveResult>): Promise<SaveResult | null> {
+    try {
+      const r = await p;
+      this.structResult(op, r);
+      return r;
+    } catch (e) {
+      this.toast(`できませんでした：${String((e as Error)?.message ?? e)}`, 6000);
+      this.refreshStatus();
+      return null;
+    }
+  }
+
+  /** 挿入・削除の結果を知らせる */
+  private structResult(op: StructOp, r: SaveResult) {
+    const what = `${op.axis === 'row' ? '行' : '列'}を${op.n > 0 ? '挿入' : '削除'}`;
+    if (r.ok) this.toast(r.backup ? `${what}しました（控え：${r.backup}）` : `${what}しました`, 3000);
+    else if (r.reason === 'busy')
+      this.toast(r.detail ? `${r.detail}。少し待ってからもう一度行ってください` : '他の人が保存中です。少し待ってからもう一度行ってください', 5000);
+    else if (r === STRUCT_CHAINED) this.toast(`前の挿入・削除ができなかったため、続けて行った${what}もやめました`, 6000);
+    else if (r.reason !== 'nothing') this.toast(r.detail ?? `${what}できませんでした`, 6000);
+    if (this.session instanceof MergeSession) this.unsaved = this.session.unsavedCount > 0;
+    else if (r.ok) {
+      // realtime：書けたかどうかはファイルを見て決める（読めなければ前の表示のまま）
+      void this.session
+        .hasUnsaved()
+        .catch(() => this.unsaved)
+        .then((u) => {
+          this.unsaved = u;
+          this.refreshStatus();
+        });
+    }
+    this.refreshStatus();
+  }
+
+  /** 削除する行・列の中身（値・数式・書式・高さ／幅・結合・入力規則）を控える */
+  private saveLines(op: StructOp): StructSaved {
+    const sh = this.session.workbook.sheet(op.sheet);
+    const lo = op.at;
+    const hi = op.at - op.n - 1;
+    const refs = this.countRefs();
+    const row = op.axis === 'row';
+    const inSpan = (r: number, c: number) => {
+      const i = row ? r : c;
+      return i >= lo && i <= hi;
+    };
+    const span: Rect = row ? { r1: lo, r2: hi, c1: 1, c2: MAX_COL } : { r1: 1, r2: MAX_ROW, c1: lo, c2: hi };
+    const hits = (sqref: string) => sqref.split(/\s+/).some((t) => {
+      const m = parseRange(t);
+      return !!m && overlaps(m, span);
+    });
+    const out: StructSaved = { cells: [], sizes: [], merges: [], rules: [], refs };
+    if (!sh) return out;
+    const cells = new Map<number, CellInput>();
+    const at = (r: number, c: number) => {
+      const k = r * (MAX_COL + 1) + c;
+      let x = cells.get(k);
+      if (!x) cells.set(k, (x = { pos: { sheet: sh.name, row: r, col: c } }));
+      return x;
+    };
+    for (const [r, c, cell] of sh.entries()) {
+      if (!inSpan(r, c)) continue;
+      const x = at(r, c);
+      x.input = cellToInput(cell);
+      x.fmt = cell.fmt ?? 'General';
+    }
+    for (const [r, c, st] of sh.styledCells()) {
+      if (!inSpan(r, c)) continue;
+      const style: StylePatch = {};
+      for (const k of STYLE_KEYS) (style as Record<string, unknown>)[k] = st[k] ?? null;
+      at(r, c).style = style;
+    }
+    out.cells = [...cells.values()];
+    for (const [i, size] of row ? sh.rowHeights : sh.colWidths) if (i >= lo && i <= hi) out.sizes.push({ line: i, size });
+    out.merges = sh.merges.filter((m) => hits(m));
+    out.rules = sh.validations.filter((v) => hits(v.sqref)).map((v) => cloneRule(v)!);
+    return out;
+  }
+
+  /** #REF! を含む数式の数（削除を戻したときに、戻らなかった参照があるかを見分ける） */
+  private countRefs(): number {
+    let n = 0;
+    for (const sh of this.session.workbook.sheets) for (const [, , c] of sh.entries()) if (c.f?.includes('#REF!')) n++;
+    return n;
+  }
+
+  /** 控えた中身を、挿入し直した行・列へ書き戻す */
+  private async restoreLines(op: StructOp, saved: StructSaved) {
+    const sh = this.session.workbook.sheet(op.sheet);
+    if (!sh) return;
+    const sheet = sh.name;
+    if (op.axis === 'row') {
+      if (saved.sizes.length) await this.session.setRowHeights(saved.sizes.map((x) => ({ sheet, row: x.line, height: x.size })));
+    } else if (saved.sizes.length) await this.session.setColWidths(saved.sizes.map((x) => ({ sheet, col: x.line, width: x.size })));
+    if (saved.merges.length) {
+      // 削除で縮んだ結合を外してから、元の結合を付け直す
+      const want = saved.merges.map(parseRange).filter((m): m is Merge => !!m);
+      const off = sh.merges.filter((m) => {
+        const r = parseRange(m);
+        return !!r && want.some((w) => overlaps(r, w));
+      });
+      await this.session.setMerges([...off.map((range) => ({ sheet, range, on: false })), ...saved.merges.map((range) => ({ sheet, range, on: true }))]);
+    }
+    if (saved.cells.length) await this.session.commitMany(saved.cells);
+    const rules = saved.rules.filter((v) => ruleFullSig(sh.validations.find((x) => x.id === v.id) ?? null) !== ruleFullSig(v));
+    if (rules.length) await this.session.setValidations(rules.map((v) => ({ sheet, vid: v.id, rule: cloneRule(v) })));
+  }
+
+  /** 行・列の挿入・削除に合わせて選択を移す（消えた所にあった選択は、消した所の始まりへ寄せる） */
+  private moveSel(ops: StructOp[]) {
     const sheet = this.sheet.name;
-    // 自分の挿入では選択を動かさない（Excel と同じ）。書けた自分の操作だけを見分ける（他の人の同じ操作は動かす）
-    let skip = own && own.n > 0 ? own : undefined;
     for (const op of ops) {
-      if (skip && op.sheet === skip.sheet && op.axis === skip.axis && op.at === skip.at && op.n === skip.n) {
-        skip = undefined;
-        continue;
-      }
       const key = op.axis;
       const max = key === 'row' ? MAX_ROW : MAX_COL;
-      // 消えた所にあった選択は、消した所の始まりへ寄せる
       const move = (q: { row: number; col: number }) => shiftCell(op, sheet, q.row, q.col) ?? { ...q, [key]: Math.min(op.at, max) };
       this.sel = move(this.sel);
       // 行（列）をまるごと選んでいるときの端（1・最大）は動かさない
@@ -1680,9 +1792,41 @@ export class Editor {
         this.ext = move(this.ext);
       }
     }
+  }
+
+  /**
+   * 行・列の挿入・削除が書き終わった、または他の人の挿入・削除を読み込んだ。
+   * ops は今の画面の位置を新しいブックの位置へ移す操作。自分の操作だけが書けたときは空（画面は先に見せた位置のまま）。
+   * 位置が動いたときは、入力中の内容と元に戻す履歴を捨て、選択を移す（null なら位置は分からないのでそのまま）
+   */
+  private afterStruct(ops: StructOp[] | null, others: boolean) {
+    if (ops && !ops.length) {
+      this.reloadBook();
+      this.refreshTools();
+      return;
+    }
+    const hadEdit = !!this.edit || !!this.shapeEdit;
+    this.cancelEdit();
+    if (this.shapeEdit) this.closeShapeText(false);
+    this.undoStack = [];
+    this.redoStack = [];
+    this.dvMenu.hidden = true;
+    this.headMenu.hidden = true;
+    if (this.fltMenu) this.fltMenu.hidden = true;
+    if (others) {
+      this.structOthers++;
+      this.structKeep = [];
+    } else this.keepStruct();
+    if (ops) this.moveSel(ops);
     this.reloadBook();
     this.refreshTools();
-    if (!mine) this.toast(hadEdit ? '他の人が行・列を挿入・削除したため、入力中の内容を取り消しました' : '他の人が行・列を挿入・削除しました', hadEdit ? 6000 : 4000);
+    if (others) this.toast(hadEdit ? '他の人が行・列を挿入・削除したため、入力中の内容を取り消しました' : '他の人が行・列を挿入・削除しました', hadEdit ? 6000 : 4000);
+    else if (hadEdit) this.toast('行・列の挿入・削除ができなかったため、入力中の内容を取り消しました', 6000);
+  }
+
+  /** できなかった元に戻す・やり直すの挿入・削除を、履歴へ戻し入れる（もう一度押せば戻せるように） */
+  private keepStruct() {
+    for (const k of this.structKeep.splice(0)) (k.redo ? this.redoStack : this.undoStack).push(k.step);
   }
 
   /* ---------- 列の幅 ---------- */
@@ -1934,7 +2078,7 @@ export class Editor {
   }
 
   private onMouseDown(e: MouseEvent) {
-    if (e.button !== 0 || this.structBusy) return;
+    if (e.button !== 0) return;
     const fb = e.target as HTMLElement;
     // 図形の文字の入力欄の中は、文字のカーソルを動かすだけ
     if (fb.closest?.('.shape-edit')) return;
@@ -2512,6 +2656,7 @@ export class Editor {
 
   /** 1回分の操作を戻す・やり直す。戻せた分を to に積み、書けなかったら from に戻す */
   private async undoStep(c: Step, redo: boolean, from: Step[], to: Step[]) {
+    if ('struct' in c) return this.undoStruct(c, redo, from, to);
     if ('group' in c) return this.undoGroup(c, redo, from, to);
     if ('fltSheet' in c) return this.undoFilter(c, redo, to);
     if ('shapeSheet' in c) return this.undoShapes(c, redo, from, to);
@@ -2585,6 +2730,76 @@ export class Editor {
     if (locked) msg.push(`他の人が編集中のセル ${locked} 個`);
     if (msg.length) this.toast(`${msg.join('と、')}は${redo ? 'やり直し' : '元に戻し'}ませんでした`, 5000);
     else if (!done.length) this.toast(`${redo ? 'やり直せる' : '元に戻せる'}セルはありませんでした`, 3000);
+  }
+
+  /**
+   * 行・列の挿入・削除を元に戻す・やり直す。戻すときは逆の操作をして、削除なら控えた中身を書き戻す。
+   * 書き込みは待たない（できなかったときは onStruct が画面を戻し、履歴を捨てる）
+   */
+  private async undoStruct(step: StructStep, redo: boolean, from: Step[], to: Step[]) {
+    const op: StructOp = redo ? step.struct : { ...step.struct, n: -step.struct.n };
+    if (this.saving) {
+      from.push(step);
+      this.toast('保存中です。保存が終わってからもう一度行ってください', 4000);
+      return;
+    }
+    const saved = op.n < 0 ? this.saveLines(op) : undefined;
+    // 挿入を戻す（削除になる）とき、その行・列に値があれば確かめる（他の人が入れた値かもしれない）
+    if (!redo && saved?.cells.some((c) => c.input !== undefined && c.input !== '')) {
+      const what = op.axis === 'row' ? '行' : '列';
+      if (!confirm(`挿入した${what}に入力された値があります。元に戻すと、その値も消えます。続けますか？`)) {
+        from.push(step);
+        return;
+      }
+    }
+    const gen = this.recordGen;
+    this.structSeq++;
+    const count = this.session.structCount;
+    const p = this.session.structure(op);
+    if (this.session.structCount === count) {
+      from.push(step);
+      await this.structSettle(op, p);
+      return;
+    }
+    if (redo) to.push({ struct: step.struct, ...(saved ? { saved } : {}) });
+    else if (gen === this.recordGen) to.push(step);
+    if (op.n < 0) this.moveSel([op]);
+    let refs = false;
+    if (!redo && step.saved) {
+      await this.restoreLines(op, step.saved);
+      // 消した所を指していた他のセルの数式（#REF! になったもの）は戻らない
+      refs = this.countRefs() > (step.saved.refs ?? 0);
+      const a = op.at;
+      const b = op.at + op.n - 1;
+      if (op.axis === 'row') this.selectBlock({ row: a, col: 1 }, { row: b, col: MAX_COL });
+      else this.selectBlock({ row: 1, col: a }, { row: MAX_ROW, col: b });
+    }
+    this.refreshBar();
+    this.render();
+    // できなかったら、もう一度押せば戻せるように履歴へ戻し入れる（afterStruct が履歴を捨てた後に）
+    const keep = () => {
+      this.structKeep.push({ redo, step });
+      if (!this.session.structPending) {
+        // 片付けが先に済んでいた：他の人の操作が入っていなければ、すぐ戻し入れる
+        if (others === this.structOthers) this.keepStruct();
+        else this.structKeep = [];
+      }
+    };
+    const others = this.structOthers;
+    void p.then(
+      (r) => {
+        if (!r.ok) {
+          keep();
+          this.structResult(op, r);
+        } else if (refs) this.toast('元に戻しました。消したセルを指していた数式（#REF!）は戻りません', 6000);
+        else this.refreshStatus();
+      },
+      (e) => {
+        keep();
+        this.toast(`できませんでした：${String((e as Error)?.message ?? e)}`, 6000);
+        this.refreshStatus();
+      },
+    );
   }
 
   /**

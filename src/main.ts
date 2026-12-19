@@ -297,7 +297,8 @@ window.addEventListener('pagehide', () => {
 window.addEventListener('beforeunload', (e) => {
   const s = current?.session;
   // save 方式の未保存の変更は、この画面の中にしか無い
-  if (s?.editing || current?.editor.isEditing || (s instanceof MergeSession && s.unsavedCount > 0)) e.preventDefault();
+  // 行・列の挿入・削除を待つ間の変更は、まだどこにも書いていない
+  if (s?.editing || current?.editor.isEditing || s?.structPending || (s instanceof MergeSession && s.unsavedCount > 0)) e.preventDefault();
 });
 
 // 画面テスト用：フォルダの選択画面を通さずに開く

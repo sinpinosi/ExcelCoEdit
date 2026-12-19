@@ -14,6 +14,7 @@ export default defineConfig({
   webServer: {
     command: 'npx vite preview --port 4173 --strictPort',
     url: 'http://localhost:4173/coedit.html',
-    reuseExistingServer: false,
+    // 確認用に動かしている 4173 のサーバーを使い回す（dist はその都度読まれる）
+    reuseExistingServer: true,
   },
 });

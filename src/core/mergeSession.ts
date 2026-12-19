@@ -9,7 +9,7 @@
  *                      同じセルを両方が違う値にしていたら、ロックを外して利用者に選ばせ、もう一度最初から
  * 他の人の選択中のセル・編集中の鍵は扱わない（同じセルの同時編集は保存のときに選ぶ）。
  */
-import { normRange, overlaps, parseRange } from './cellMerge';
+import { normRange, parseRange, putMerge } from './cellMerge';
 import { Engine } from './formula';
 import { pivotEditMessage, pivotOverlap } from './pivots';
 import { toBytes } from './fs';
@@ -102,15 +102,6 @@ function isStructJson(bytes: Uint8Array): boolean {
 const sameRec =(a: StructRec | undefined, b: StructRec | undefined) => !!a && !!b && JSON.stringify(plainOp(a)) === JSON.stringify(plainOp(b));
 
 const hasMerge = (sh: Sheet, range: string) => sh.merges.some((m) => normRange(m) === range);
-/** シートの結合を1範囲分変える。結合するときは、重なる結合を外す */
-function putMerge(sh: Sheet, range: string, on: boolean) {
-  const r = parseRange(range)!;
-  const rest = sh.merges.filter((m) => {
-    const x = parseRange(m);
-    return on ? !x || !overlaps(x, r) : normRange(m) !== range;
-  });
-  sh.merges = on ? [...rest, range] : rest;
-}
 
 export class MergeSession extends Session {
   override readonly mode = 'save' as const;
@@ -318,7 +309,9 @@ export class MergeSession extends Session {
     return true;
   }
 
-  override async commit(pos: CellPos, input: string) {
+  protected override async afterCommit(_pos: CellPos, _since?: number) {}
+
+  protected override async commitNow(pos: CellPos, input: string) {
     const ng = validPos(pos) ? this.pivotBlockAt(pos) : undefined;
     if (ng) return this.onBlocked(ng);
     const p = this.applyLocal(pos, input);
@@ -327,7 +320,7 @@ export class MergeSession extends Session {
     this.onCells([p]);
   }
 
-  override async commitMany(items: CellInput[]) {
+  protected override async commitManyNow(items: CellInput[]) {
     let blocked: string | undefined;
     const changed = items
       .filter((it) => {
@@ -366,7 +359,7 @@ export class MergeSession extends Session {
   }
 
   /** 列の幅を手元のブックに当てて、変更の一覧を更新する（保存のときに書く） */
-  override async setColWidths(items: ColWidth[]) {
+  protected override async setColWidthsNow(items: ColWidth[]) {
     this.localVer++;
     let hit = false;
     for (const it of items) {
@@ -387,7 +380,7 @@ export class MergeSession extends Session {
   }
 
   /** 行の高さを手元のブックに当てて、変更の一覧を更新する（保存のときに書く） */
-  override async setRowHeights(items: RowHeight[]) {
+  protected override async setRowHeightsNow(items: RowHeight[]) {
     this.localVer++;
     let hit = false;
     for (const it of items) {
@@ -408,7 +401,7 @@ export class MergeSession extends Session {
   }
 
   /** 結合・解除を手元のブックに当てて、変更の一覧を更新する（保存のときに書く） */
-  override async setMerges(items: MergeChange[]) {
+  protected override async setMergesNow(items: MergeChange[]) {
     this.localVer++;
     let hit = false;
     for (const it of items) {
@@ -424,7 +417,7 @@ export class MergeSession extends Session {
       const k = mergeEditKey(sh.name, range);
       const base = this.mergeEdits.has(k) ? this.mergeEdits.get(k)!.base : hasMerge(sh, range);
       if (hasMerge(sh, range) !== on) hit = true;
-      putMerge(sh, range, on);
+      sh.merges = putMerge(sh.merges, range, on);
       // 元に戻したら、変更なしとして扱う
       if (on === base) this.mergeEdits.delete(k);
       else this.mergeEdits.set(k, { sheet: sh.name, range, on, base });
@@ -433,7 +426,7 @@ export class MergeSession extends Session {
   }
 
   /** 図形を手元のブックに当てて、変更の一覧を更新する（保存のときに書く） */
-  override async setShapes(items: ShapeChange[]) {
+  protected override async setShapesNow(items: ShapeChange[]) {
     this.localVer++;
     let hit = false;
     for (const it of items) {
@@ -454,7 +447,7 @@ export class MergeSession extends Session {
   }
 
   /** 入力規則を手元のブックに当てて、変更の一覧を更新する（保存のときに書く） */
-  override async setValidations(items: RuleChange[]) {
+  protected override async setValidationsNow(items: RuleChange[]) {
     this.localVer++;
     let hit = false;
     for (const it of items) {
@@ -488,7 +481,7 @@ export class MergeSession extends Session {
 
   override async autoSave(): Promise<SaveResult | null> {
     // ぶつかったセルは利用者が選ぶまで書けないので、毎回ロックを取って失敗しないようにする
-    if (this.running || this.readOnlyReasons.length || this.needsMerge || this.blockedReason || !this.unsavedTotal) return null;
+    if (this.running || this.structQ || this.readOnlyReasons.length || this.needsMerge || this.blockedReason || !this.unsavedTotal) return null;
     const r = await this.save(false, true);
     this.onAutoSaved(r);
     return r;
@@ -622,7 +615,7 @@ export class MergeSession extends Session {
       if (theirs === e.on) continue;
       const rect = parseRange(e.range);
       if (rect && pivotAt(ns, rect)) continue;
-      putMerge(ns, e.range, e.on);
+      ns.merges = putMerge(ns.merges, e.range, e.on);
       this.mergeEdits.set(mergeEditKey(ns.name, e.range), { sheet: ns.name, range: e.range, on: e.on, base: theirs });
     }
     // 図形も、自分の中身を新しい .xlsx に当て直す（同じ図形を相手も変えていたら、後から保存する自分の中身にする）
@@ -661,6 +654,8 @@ export class MergeSession extends Session {
    * auto: 自動保存。ぶつかったセルがあれば選ばせずに止める
    */
   override async save(_force = false, auto = false): Promise<SaveResult> {
+    // 行・列の挿入・削除と、その間の編集を書き終えてから
+    await this.structSettled();
     // 自動保存の途中で手で保存したら、終わるのを待ってから（2つ同時に走るとロックを自分で取り合う）
     while (this.running) await this.running.catch(() => {});
     const p = this.saveOnce(auto);
@@ -694,7 +689,7 @@ export class MergeSession extends Session {
           if (this.unsavedTotal) continue;
           sync.commit();
           pulled += this.rebase(next, f, [], []);
-          if (sync.ops.length || sync.lost) this.onStruct(sync.ops);
+          if (sync.ops.length || sync.lost) this.structChanged(sync.lost ? null : sync.ops);
         }
         this.needsMerge = false;
         return { ok: false, reason: 'nothing', pulled };
@@ -740,7 +735,7 @@ export class MergeSession extends Session {
               }
               sync.commit();
               this.onReload();
-              this.onStruct(sync.ops);
+              this.structChanged(sync.ops);
             } else sync.commit();
             const { changes, conflictsView } = this.changesAgainst(next);
             const plan = planMerge(changes, choices);
@@ -860,12 +855,13 @@ export class MergeSession extends Session {
   }
 
   /**
-   * 行・列を挿入・削除する（save）。未保存の変更を先に保存してから、ロックを取って .xlsx に当てて書き、読み直す。
+   * 行・列を挿入・削除する本体（save）。未保存の変更を先に保存してから、ロックを取って .xlsx に当てて書き、読み直す。
+   * ep0 は操作を選んだ時点の位置（その後で他の人の行・列の操作を取り込んでいたら断る）。
    * できないとき（メモのあるシート・テーブルに交わる列など）は StructError の文言を detail で返す
    */
-  override async structure(op: StructOp): Promise<SaveResult> {
+  protected override async structBody(op: StructOp, ep0: number): Promise<SaveResult> {
     while (this.running) await this.running.catch(() => {});
-    const p = this.structOnce(op);
+    const p = this.structOnce(op, ep0);
     this.running = p;
     try {
       return await p;
@@ -874,33 +870,20 @@ export class MergeSession extends Session {
     }
   }
 
-  private async structOnce(op: StructOp): Promise<SaveResult> {
+  /** 積んだ操作が全部済んだ：手元のブックを画面に出し直してから、位置の移し方を知らせる */
+  protected override structDone(ops: StructOp[] | null, others: boolean) {
+    this.endPreview();
+    this.onReload();
+    this.onStruct(ops, others);
+  }
+
+  private async structOnce(op: StructOp, ep0: number): Promise<SaveResult> {
     if (this.readOnlyReasons.length) return { ok: false, reason: 'readonly', detail: this.readOnlyReasons.join('\n') };
-    const sheet0 = this.loaded.wb.sheet(op.sheet);
-    if (!isStructOp(op) || !sheet0) return { ok: false, reason: 'nothing' };
-    // 選んだ時点の並び。この後で他の人の行・列の操作を取り込んだら、選んだ位置がずれるので当てない
-    const ep0 = this.ep;
+    if (!isStructOp(op) || !this.loaded.wb.sheet(op.sheet)) return { ok: false, reason: 'nothing' };
     await this.ensureWork();
-    // 未保存の変更が無ければ、ロックの確認を待つ間に当てておく（断るときは待たずに返す）。
-    // ロックを取った後で手元のブックが同じなら、それをそのまま書く
-    const loaded0 = this.loaded;
-    const ver0 = this.localVer;
-    const hash0 = this.fileHash;
-    const good0 = this.goodBytes;
-    // 断るのは手元のブックが最新のときだけ（他の人が書き換えていたら、読み直してから当て直す）
-    const pre = this.unsavedTotal
-      ? Promise.resolve(null)
-      : this.tryStruct({ sheet: sheet0.name, axis: op.axis, at: op.at, n: op.n }).then(async (t) => {
-          if (!('refused' in t)) return t;
-          const f = await this.dir.read(this.fileName);
-          return f && !this.fileChanged(f) ? t : null;
-        });
-    // 当てられたら、ロックの確認を待つ間に結果を先に見せる
-    this.startPreview(pre.then((t) => (t && 'next' in t ? t.next : null)));
-    const got = await this.lockAlongside(pre, (t) => (t && 'refused' in t ? t.refused : null));
-    if ('refused' in got) return got.refused;
-    if (!got.lock.ok) return got.lock.busy;
-    let lock: { token: string } = got.lock;
+    const got = await this.takeLock();
+    if (!got.ok) return got.busy;
+    let lock: { token: string } = got;
     const unsaved: SaveResult = { ok: false, reason: 'busy', detail: '保存していない変更があります。保存してから、もう一度行・列を挿入・削除してください' };
     try {
       if (this.unsavedTotal) {
@@ -933,7 +916,7 @@ export class MergeSession extends Session {
         if (this.unsavedTotal) return unsaved;
         sync.commit();
         this.rebase(next, cur, [], []);
-        if (sync.ops.length || sync.lost) this.onStruct(sync.ops);
+        if (sync.ops.length || sync.lost) this.structChanged(sync.lost ? null : sync.ops);
         // 履歴から外れた（struct.json が作り直された等）：どこに当てるか分からないので断る
         if (sync.lost) return STRUCT_MOVED;
       }
@@ -942,8 +925,7 @@ export class MergeSession extends Session {
       const sheet = this.loaded.wb.sheet(op.sheet);
       if (!sheet) return { ok: false, reason: 'nothing' };
       const sop: StructOp = { sheet: sheet.name, axis: op.axis, at: op.at, n: op.n };
-      const early = got.pre && 'next' in got.pre && this.loaded === loaded0 && this.localVer === ver0 && this.fileHash === hash0 && this.goodBytes === good0 ? got.pre : null;
-      const made = early ?? (await this.tryStruct(sop));
+      const made = await this.tryStruct(sop);
       if ('refused' in made) return made.refused;
       const next = made.next;
       // 控え → 履歴 → .xlsx の順に書く。履歴は今の .xlsx に当たっている所までにして足す
@@ -955,16 +937,12 @@ export class MergeSession extends Session {
       await this.checkLock(lock.token);
       await this.dir.write(this.fileName, next);
       this.lastWritten = next;
-      this.loaded = await this.readWritten(next);
+      this.loaded = await readXlsx(this.fileName, next);
       this.engine = new Engine(this.loaded.wb);
       this.fileHash = contentHash(next);
       this.goodBytes = next;
       this.ep = records.length;
       this.structs = records;
-      // 先に見せていた結果は、書いた手元のブックに替える
-      this.endPreview();
-      this.onReload();
-      this.onStruct([sop], sop);
       return { ok: true, backup };
     } finally {
       await this.releaseLock(lock.token);

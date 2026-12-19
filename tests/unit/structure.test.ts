@@ -22,6 +22,7 @@ import {
   shiftSpan,
   shiftSqref,
   shiftTargetSheet,
+  shiftWorkbook,
   type StructOp,
 } from '../../src/core/structure';
 
@@ -370,4 +371,46 @@ describe('開いたまま持っている図形・規則の付け替え', () => {
     expect(moveRuleAnchors(xml, del(1))).toContain('<formula>$B2</formula>');
     expect(moveRuleAnchors(xml, del(5))).toBe(xml);
   });
+});
+
+describe('手元のブックの付け替え（先に見せる結果）', () => {
+  const sample = () =>
+    book((b) => {
+      const s = b.addWorksheet('S');
+      for (let r = 1; r <= 6; r++) for (let c = 1; c <= 4; c++) s.getCell(r, c).value = r * 10 + c;
+      s.getCell('E2').value = { formula: 'SUM(A2:D2)', result: 0 } as ExcelJS.CellFormulaValue;
+      s.getCell('E6').value = { formula: 'B3*$C$4', result: 0 } as ExcelJS.CellFormulaValue;
+      s.getCell('B4').font = { bold: true };
+      s.getRow(3).height = 30;
+      s.getColumn(3).width = 20;
+      s.mergeCells('B5:C6');
+      s.mergeCells('A3:A4');
+      (s as unknown as { dataValidations: { add: (r: string, v: object) => void } }).dataValidations.add('D2:D6', { type: 'list', allowBlank: true, formulae: ['$A$1:$A$3'] });
+      const t = b.addWorksheet('T');
+      t.getCell('A1').value = { formula: 'S!B3+S!C2', result: 0 } as ExcelJS.CellFormulaValue;
+    });
+  const view = (wb: import('../../src/core/model').Workbook) =>
+    wb.sheets.map((s) => ({
+      cells: [...s.entries()].map(([r, c, x]) => [r, c, x.v, x.f ?? null]).sort((a, b) => (a[0] as number) - (b[0] as number) || (a[1] as number) - (b[1] as number)),
+      styles: [...s.styledCells()].map(([r, c, x]) => [r, c, JSON.stringify(x)]).sort(),
+      merges: [...s.merges].sort(),
+      heights: [...s.rowHeights].sort(),
+      widths: [...s.colWidths].sort(),
+      rules: s.validations.map((v) => [v.sqref, v.formula]),
+    }));
+  for (const op of [ins(3), ins(1, 2), del(3), del(2, 2), ins(2, 1, 'col'), del(3, 1, 'col'), del(1, 2, 'col'), ins(1, 1, 'row', 'T')]) {
+    it(`${op.axis} ${op.at} ${op.n} ${op.sheet}：.xlsx に当てて読み直したものと同じ`, async () => {
+      const bytes = await sample();
+      const now = await readXlsx('t.xlsx', bytes);
+      const want = await readXlsx('t.xlsx', await applyStruct(bytes, op));
+      const before = view(now.wb);
+      const got = shiftWorkbook(now.wb, op);
+      // 元のブックは変えない
+      expect(view(now.wb)).toEqual(before);
+      // 計算結果（v）は書き出しで変わるので、数式のセルは式だけ比べる
+      const strip = (x: ReturnType<typeof view>) => x.map((s) => ({ ...s, cells: s.cells.map((c) => (c[3] ? [c[0], c[1], null, c[3]] : c)) }));
+      expect(strip(view(got))).toEqual(strip(view(want.wb)));
+      expect(got.sheets.map((s) => [s.maxRow, s.maxCol])).toEqual(want.wb.sheets.map((s) => [s.maxRow, s.maxCol]));
+    });
+  }
 });

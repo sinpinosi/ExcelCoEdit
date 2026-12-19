@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import ExcelJS from 'exceljs';
 import { MemDir, toBytes, toText } from '../../src/core/fs';
 import { MergeSession } from '../../src/core/mergeSession';
-import { LOCK_LOST, Session, lockWaitMs, plainOp, shiftRecord } from '../../src/core/session';
+import { LOCK_LOST, STRUCT_CHAINED, Session, lockWaitMs, plainOp, shiftRecord } from '../../src/core/session';
 import type { StructOp } from '../../src/core/structure';
 import { readXlsx } from '../../src/core/xlsxio';
 
@@ -72,7 +72,7 @@ describe('行・列の挿入・削除（realtime）', () => {
     const { root, sessions: [a, b] } = await setup(['a', 'b']);
     await a.commit(P(2, 1), '20');
     await b.tick();
-    const got: StructOp[][] = [];
+    const got: (StructOp[] | null)[] = [];
     a.onStruct = (ops) => got.push(ops);
     b.onStruct = (ops) => got.push(ops);
     const r = await a.structure(ins(1));
@@ -83,7 +83,7 @@ describe('行・列の挿入・削除（realtime）', () => {
     await b.tick();
     expect(val(b, 3, 1)).toBe(20);
     expect(val(b, 2, 2)).toBe(24);
-    expect(got).toEqual([[ins(1)], [ins(1)]]);
+    expect(got).toEqual([[], [ins(1)]]);
     // 履歴と state が残る
     const work = await root.getDir('売上.xlsx.coedit');
     expect(JSON.parse(toText((await work.read('struct.json'))!.bytes)).map(plainOp)).toEqual([ins(1)]);
@@ -210,6 +210,71 @@ describe('行・列の挿入・削除（realtime）', () => {
     expect(a.endPreview()).toBe(false);
     expect(val(a, 2, 1)).toBe(1);
   });
+
+  it('続けて2回挿入しても、すぐ画面に出て順に書く。待つ間の入力は、見えていた位置のまま書く', async () => {
+    const { root, sessions: [a] } = await setup(['a']);
+    const got: (StructOp[] | null)[] = [];
+    a.onStruct = (ops) => got.push(ops);
+    let shown = 0;
+    a.onPreview = () => shown++;
+    const p1 = a.structure(ins(1));
+    const p2 = a.structure(ins(1));
+    expect(shown).toBe(2);
+    expect(a.structPending).toBe(true);
+    expect(a.workbook.sheet('S')!.get(3, 1)?.v).toBe(1);
+    await a.commit(P(1, 1), '先頭');
+    await a.setRowHeights([{ sheet: 'S', row: 4, height: 30 }]);
+    expect(a.workbook.sheet('S')!.get(1, 1)?.v).toBe('先頭');
+    expect((await p1).ok).toBe(true);
+    expect((await p2).ok).toBe(true);
+    expect(a.structPending).toBe(false);
+    expect(got).toEqual([[]]);
+    expect(val(a, 1, 1)).toBe('先頭');
+    expect(val(a, 3, 1)).toBe(1);
+    expect(a.workbook.sheet('S')!.get(3, 2)?.f).toBe('SUM(A3:A5)');
+    expect(a.workbook.sheet('S')!.rowHeights.get(4)).toBe(30);
+    const work = await root.getDir('売上.xlsx.coedit');
+    expect(JSON.parse(toText((await work.read('struct.json'))!.bytes)).map(plainOp)).toEqual([ins(1), ins(1)]);
+    expect((await fileSheet(root)).get(3, 1)?.v).toBe(1);
+  });
+
+  it('挿入と挿入の間の入力は、後の挿入の分もずらして書く', async () => {
+    const { sessions: [a] } = await setup(['a']);
+    const p1 = a.structure(ins(1));
+    await a.commit(P(1, 1), '一つ目の後');
+    const p2 = a.structure(ins(1));
+    expect(a.workbook.sheet('S')!.get(2, 1)?.v).toBe('一つ目の後');
+    await Promise.all([p1, p2]);
+    expect(val(a, 2, 1)).toBe('一つ目の後');
+    expect(val(a, 1, 1)).toBeNull();
+    expect(val(a, 3, 1)).toBe(1);
+  });
+
+  it('先の操作ができなければ続く操作もやめ、画面を戻す。待つ間の入力は位置を戻して書き、消えた行の分は知らせる', async () => {
+    const { sessions: [a, b] } = await setup(['a', 'b']);
+    await a.structure(ins(1));
+    // b はまだ読み直していない：b の操作は位置が変わったので断られる
+    const got: (StructOp[] | null)[] = [];
+    b.onStruct = (ops) => got.push(ops);
+    const blocked: string[] = [];
+    b.onBlocked = (m) => blocked.push(m);
+    const p1 = b.structure(ins(1));
+    const p2 = b.structure(ins(1));
+    await b.commit(P(1, 1), '消える');
+    await b.commit(P(3, 1), '残る'); // 見えている A3 は、元の A1
+    const r1 = await p1;
+    const r2 = await p2;
+    expect(r1.ok).toBe(false);
+    expect(!r1.ok && r1.detail).toMatch(/位置が変わりました/);
+    expect(r2).toEqual(STRUCT_CHAINED);
+    // 画面の位置 → 自分の2件を戻す → a の挿入を当てる
+    expect(got).toEqual([[del(1), del(1), ins(1)]]);
+    expect(blocked.some((m) => /1 件/.test(m))).toBe(true);
+    expect(val(b, 2, 1)).toBe('残る');
+    expect(val(b, 1, 1)).toBeNull();
+    await a.tick();
+    expect(val(a, 2, 1)).toBe('残る');
+  });
 });
 
 /* ---------- save 方式 ---------- */
@@ -243,14 +308,14 @@ const fileSheet = async (root: MemDir) => (await readXlsx('売上.xlsx', (await 
 describe('行・列の挿入・削除（save）', () => {
   it('挿入すると .xlsx に書き、他の人は保存のときに自分の変更を新しい位置へ移してから合わせる', async () => {
     const { root, sessions: [a, b] } = await setupSave(['a', 'b']);
-    const got: StructOp[][] = [];
+    const got: (StructOp[] | null)[] = [];
     a.onStruct = (ops) => got.push(ops);
     b.onStruct = (ops) => got.push(ops);
     await b.commit(P(2, 1), '20');
     await b.commit(P(1, 3), '=A3*10');
     const r = await a.structure(ins(1));
     expect(r.ok).toBe(true);
-    expect(got).toEqual([[ins(1)]]);
+    expect(got).toEqual([[]]);
     expect(val(a, 2, 1)).toBe(1);
     expect(a.workbook.sheet('S')!.get(2, 2)?.f).toBe('SUM(A2:A4)');
     const work = await root.getDir('売上.xlsx.coedit');
@@ -259,7 +324,7 @@ describe('行・列の挿入・削除（save）', () => {
     expect(typeof recs[0].before).toBe('string');
     expect(typeof recs[0].after).toBe('string');
     expect((await b.save()).ok).toBe(true);
-    expect(got).toEqual([[ins(1)], [ins(1)]]);
+    expect(got).toEqual([[], [ins(1)]]);
     const sh = await fileSheet(root);
     expect(sh.get(3, 1)?.v).toBe(20);
     expect(sh.get(2, 3)?.f).toBe('A4*10');
@@ -402,7 +467,7 @@ describe('行・列の挿入・削除（save）', () => {
     expect(JSON.parse(toText((await work.read('save.lock'))!.bytes)).token).toBe('c-token');
   });
 
-  it('できない操作は、ロックの確認を待たずに断る。取りかけのロックは後で片付け、次の操作は通る', async () => {
+  it('できない操作は文言を返して画面を戻し、ロックを片付ける。次の操作は通る', async () => {
     const t = { now: 1_800_000_000_000 };
     const root = new MemDir('share', () => t.now);
     const wb = new ExcelJS.Workbook();
@@ -410,35 +475,20 @@ describe('行・列の挿入・削除（save）', () => {
     ws.getCell('A1').value = 1;
     wb.addWorksheet('N').getCell('A2').note = 'メモ';
     await root.write('売上.xlsx', new Uint8Array((await wb.xlsx.writeBuffer()) as ArrayBuffer));
-    const gates: (() => void)[] = [];
-    const a = new MergeSession({
-      dir: root,
-      fileName: '売上.xlsx',
-      id: 'a',
-      name: 'A',
-      now: () => t.now,
-      sleep: (ms) =>
-        new Promise<void>((r) =>
-          gates.push(() => {
-            t.now += ms;
-            r();
-          }),
-        ),
-    });
+    const a = new MergeSession({ dir: root, fileName: '売上.xlsx', id: 'a', name: 'A', now: () => t.now, sleep: async (ms) => void (t.now += ms) });
     await a.open();
+    const got: (StructOp[] | null)[] = [];
+    a.onStruct = (ops) => got.push(ops);
     const r = await a.structure({ ...del(2), sheet: 'N' });
     expect(r.ok).toBe(false);
     expect(!r.ok && r.detail).toMatch(/メモ/);
-    // まだ確認を待っている（ロックの印は残っている）
-    expect(gates.length).toBe(1);
+    // 画面は元に戻す（先に見せた削除を逆の挿入で戻す）
+    expect(got).toEqual([[{ sheet: 'N', axis: 'row', at: 2, n: 1 }]]);
+    expect(a.endPreview()).toBe(false);
+    expect(a.workbook.sheet('N')!.get(2, 1)).toBeUndefined();
     const work = await root.getDir('売上.xlsx.coedit');
-    expect(await work.read('save.lock')).not.toBeNull();
-    const next = a.structure(ins(1));
-    gates.shift()!();
-    // 片付けを待ってから次のロックを取る（自分の印を他の人の保存と取り違えて busy にしない）
-    while (!gates.length) await new Promise((res) => setTimeout(res, 0));
-    gates.shift()!();
-    expect((await next).ok).toBe(true);
+    expect(await work.read('save.lock')).toBeNull();
+    expect((await a.structure(ins(1))).ok).toBe(true);
     expect(await work.read('save.lock')).toBeNull();
   });
 
@@ -462,7 +512,7 @@ describe('行・列の挿入・削除（save）', () => {
     expect(a.unsavedCount).toBe(1);
   });
 
-  it('ロックの確認を待つ間に、挿入の結果を先に見せ、書いた後はその読み込みを使い回す', async () => {
+  it('ロックの確認を待つ間に、挿入の結果を先に見せる', async () => {
     const { t, root, mk } = await setupSave([]);
     const gates: (() => void)[] = [];
     const a = mk('a');
@@ -472,14 +522,32 @@ describe('行・列の挿入・削除（save）', () => {
     a.onPreview = () => shown++;
     const p = a.structure(ins(1));
     while (!gates.length || !shown) await new Promise((res) => setTimeout(res, 0));
-    const wb = a.workbook;
-    expect(wb.sheet('S')!.get(2, 1)?.v).toBe(1);
+    expect(a.workbook.sheet('S')!.get(2, 1)?.v).toBe(1);
     expect((await fileSheet(root)).get(1, 1)?.v).toBe(1);
     gates.shift()!();
     expect((await p).ok).toBe(true);
     expect(a.endPreview()).toBe(false);
-    expect(a.workbook).toBe(wb);
     expect(val(a, 2, 1)).toBe(1);
+  });
+
+  it('続けて2回挿入しても順に書き、待つ間の変更は未保存として残す', async () => {
+    const { root, sessions: [a] } = await setupSave(['a']);
+    const p1 = a.structure(ins(1));
+    const p2 = a.structure(ins(1, 1, 'col'));
+    await a.commit(P(1, 1), '左上');
+    await a.setColWidths([{ sheet: 'S', col: 2, width: 20 }]);
+    expect(a.workbook.sheet('S')!.get(2, 2)?.v).toBe(1);
+    expect((await p1).ok).toBe(true);
+    expect((await p2).ok).toBe(true);
+    expect(val(a, 1, 1)).toBe('左上');
+    expect(val(a, 2, 2)).toBe(1);
+    expect(a.workbook.sheet('S')!.colWidths.get(2)).toBe(20);
+    expect(a.unsavedCount).toBe(2);
+    expect((await fileSheet(root)).get(1, 1)).toBeUndefined();
+    expect((await a.save()).ok).toBe(true);
+    const sh = await fileSheet(root);
+    expect(sh.get(1, 1)?.v).toBe('左上');
+    expect(sh.get(2, 2)?.v).toBe(1);
   });
 
   it('当てられない操作は先に見せない', async () => {

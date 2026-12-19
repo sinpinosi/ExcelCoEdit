@@ -15,10 +15,10 @@ import { Engine } from './formula';
 import type { Dir, FileInfo } from './fs';
 import { toBytes, toText } from './fs';
 import { type Value, Sheet, Workbook, parseInput } from './model';
-import { normRange, resolveMerges } from './cellMerge';
+import { normRange, putMerge, resolveMerges } from './cellMerge';
 import { type Shape, cleanShape, shapeForOp } from './drawing';
 import { type RuleData, type Validation, cleanRule, isRuleId, putRule, ruleForOp } from './validation';
-import { type StructOp, StructError, applyStruct, isStructOp, parseRange, rangeText, shiftCell, shiftInput, shiftLine, shiftRect, shiftRule, shiftShape } from './structure';
+import { type StructOp, StructError, applyStruct, isStructOp, parseRange, rangeText, shiftCell, shiftInput, shiftLine, shiftRect, shiftRule, shiftShape, shiftWorkbook } from './structure';
 import { contentHash } from './merge';
 import { type StylePatch, cleanPatch } from './style';
 import { type Loaded, applyCells, applyCols, applyMerges, applyRows, readXlsx, refreshResults, writeXlsx } from './xlsxio';
@@ -206,6 +206,29 @@ export function parseStructs(bytes: Uint8Array | undefined): StructRec[] {
     return [];
   }
 }
+
+/** 行・列の挿入・削除を待つ間の編集の種類 */
+type DeferKind = 'cells' | 'cols' | 'rows' | 'merges' | 'shapes' | 'rules';
+
+/** 書き込みを待っている行・列の挿入・削除（画面には先に当てて見せている）と、その間の編集 */
+export interface StructQueue {
+  /** 1件目を積んだときの ep と履歴（画面の位置はこの並びに items を順に当てたもの） */
+  viewEp: number;
+  viewStructs: StructRec[];
+  /** 積んだ操作。ok は書けたか（未定なら undefined） */
+  items: { op: StructOp; ok?: boolean }[];
+  /** 待つ間の編集。k は積んだときの items の件数（items[0..k-1] を当てた位置で書かれている） */
+  deferred: { k: number; kind: DeferKind; items: any[] }[];
+  /** 最後に積んだ操作の後片付けまで */
+  tail: Promise<unknown>;
+}
+
+/** 前に積んだ行・列の操作ができなかったので、続けて積んだ操作もやめた */
+export const STRUCT_CHAINED: SaveResult = {
+  ok: false,
+  reason: 'cancelled',
+  detail: '先に行った行・列の挿入・削除ができなかったため、続けて行った挿入・削除もやめました',
+};
 
 /** 行・列の操作を選んだ後で、他の人の行・列の操作を取り込んだ */
 export const STRUCT_MOVED: SaveResult = {
@@ -648,24 +671,26 @@ export class Session {
   onBlocked: (msg: string) => void = () => {};
 
   /** 範囲がピボットテーブルに重なるなら断りの文（ピボットの中は Excel でしか変えられない） */
-  pivotBlock(sheet: string, r: { r1: number; c1: number; r2: number; c2: number }): string | undefined {
-    const p = pivotOverlap(this.loaded.wb.sheet(sheet)?.pivots, r);
+  pivotBlock(sheet: string, r: { r1: number; c1: number; r2: number; c2: number }, wb: Workbook = this.loaded.wb): string | undefined {
+    const p = pivotOverlap(wb.sheet(sheet)?.pivots, r);
     return p ? pivotEditMessage(p.name) : undefined;
   }
 
   /** セルがピボットテーブルの中なら断りの文 */
-  pivotBlockAt(pos: CellPos): string | undefined {
-    return this.pivotBlock(pos.sheet, { r1: pos.row, c1: pos.col, r2: pos.row, c2: pos.col });
+  pivotBlockAt(pos: CellPos, wb: Workbook = this.loaded.wb): string | undefined {
+    return this.pivotBlock(pos.sheet, { r1: pos.row, c1: pos.col, r2: pos.row, c2: pos.col }, wb);
   }
-  /** 行・列の挿入・削除でブックを読み直した（画面は編集・元に戻すの履歴を捨てて描き直す）。ops は当たった操作（順に）。
-   * mine は、自分が書いた操作（ops の中の最初の同じ操作がそれ。他の人の同じ操作と見分けるため、書けたときだけ渡す） */
-  onStruct: (ops: StructOp[], mine?: StructOp) => void = () => {};
+  /** 行・列の挿入・削除でブックが替わった（画面は描き直す）。ops は、今の画面の位置を新しいブックの位置へ移す操作（順に）。
+   * null なら付け替えられない（履歴が作り直された等。画面は編集・元に戻すの履歴を捨てる）。
+   * others は他の人の操作を含むか（false なら、自分のできなかった操作を戻すだけ） */
+  onStruct: (ops: StructOp[] | null, others: boolean) => void = () => {};
   /** 行・列の挿入・削除の結果を、書き終わる前に見せ始めた（画面は workbook・viewEngine を読み直す） */
   onPreview: () => void = () => {};
 
-  /** 書き終わる前に見せている挿入・削除の結果（見せるだけ。手元のブックは変えない） */
+  /** 書き終わる前に見せている挿入・削除の結果（手元のブックは変えない。待っている間の編集もここに当てる） */
   private preview: { wb: Workbook; engine: Engine } | null = null;
-  private previewGen = 0;
+  /** 書き込みを待っている行・列の挿入・削除と、その間の編集（無ければ null） */
+  protected structQ: StructQueue | null = null;
 
   /** 'save' 方式（MergeSession）は他の人の位置・鍵を扱わない */
   readonly mode: 'realtime' | 'save' = 'realtime';
@@ -677,8 +702,6 @@ export class Session {
   protected confirmMs: number;
   /** 取ったロックの中から保存を呼ぶ間だけ、そのロックの印を置く（takeLock がそれを返す） */
   protected heldLock: string | null = null;
-  /** 裏で片付けているロック（lockAlongside が断ったとき） */
-  private lockTail: Promise<unknown> = Promise.resolve();
   private aliveMs: number;
   readonly timing: Timing;
 
@@ -755,42 +778,8 @@ export class Session {
     return this.preview?.engine ?? this.engine;
   }
 
-  /** 挿入・削除を当てた .xlsx を読めたら、書き終わる前に見せる（endPreview の後に届いたものは捨てる） */
-  protected startPreview(bytes: Promise<Uint8Array | null>) {
-    const gen = ++this.previewGen;
-    void bytes
-      .then(async (b) => {
-        if (!b || gen !== this.previewGen) return;
-        const loaded = readXlsx(this.fileName, b);
-        this.previewRead = { bytes: b, loaded };
-        const l = await loaded;
-        if (gen !== this.previewGen) return;
-        this.preview = { wb: l.wb, engine: new Engine(l.wb) };
-        this.onPreview();
-      })
-      .catch(() => {});
-  }
-
-  /** 先に見せるために読んでいる .xlsx（書いた中身が同じなら、読み直さずに使う） */
-  private previewRead: { bytes: Uint8Array; loaded: Promise<Loaded> } | null = null;
-
-  /** 書いた .xlsx を読む。先に見せるために同じ中身を読んでいれば、それを使う（endPreview より前に呼ぶ） */
-  protected async readWritten(bytes: Uint8Array): Promise<Loaded> {
-    const r = this.previewRead;
-    if (r && r.bytes === bytes) {
-      try {
-        return await r.loaded;
-      } catch {
-        // 読み損ねていたら読み直す
-      }
-    }
-    return readXlsx(this.fileName, bytes);
-  }
-
   /** 先に見せていた結果をやめる。見せていたら true（画面は手元のブックを読み直す） */
   endPreview(): boolean {
-    this.previewGen++;
-    this.previewRead = null;
     const had = !!this.preview;
     this.preview = null;
     return had;
@@ -921,7 +910,7 @@ export class Session {
    * 他の人（または自分）が行・列を挿入・削除した：.xlsx を読み直し、まだ書き戻されていない記録を付け替えて当て直す。
    * 呼び出し側に、当たった操作を知らせる
    */
-  private async reload(mine?: StructOp) {
+  private async reload() {
     // 前の読み直しが並んでいたら、それが終わった後の並びから数える（同じ操作を2回知らせない）
     let from = 0;
     let before: StructRec[] = [];
@@ -933,9 +922,18 @@ export class Session {
     });
     // 履歴が手元の続きなら、増えた分だけを渡す（切り詰められていたら位置を付け替えられないので空）
     const same = before.every((x, i) => JSON.stringify(x) === JSON.stringify(this.structs[i]));
+    this.structChanged(same && this.ep >= from ? this.structs.slice(from).map(plainOp) : null);
+  }
+
+  /**
+   * ブックの行・列の並びが替わったことを画面に知らせる。
+   * 挿入・削除を待っている間は知らせない（終わったときに、待つ間の分もまとめて知らせる）
+   */
+  protected structChanged(ops: StructOp[] | null) {
+    if (this.structQ) return;
     // 挿入・削除の結果を先に見せていたら、読み直した手元のブックに替えてから知らせる
     this.endPreview();
-    this.onStruct(same && this.ep >= from ? this.structs.slice(from).map(plainOp) : [], mine);
+    this.onStruct(ops, true);
   }
 
   /** pollMs ごとの読み書きと、autosaveMs ごとの自動保存を始める */
@@ -956,7 +954,8 @@ export class Session {
   /** 自動保存。書き戻していない変更があるときだけ保存する */
   async autoSave(): Promise<SaveResult | null> {
     // 外で変更されているときは、利用者が上書きを選ぶまで試さない（毎回ロックを書いて失敗するだけになる）
-    if (this.readOnlyReasons.length || this.externalChange) return null;
+    // 行・列の挿入・削除を待っている間は、その後片付け（待つ間の編集を当てる）が済んでから
+    if (this.readOnlyReasons.length || this.externalChange || this.structQ) return null;
     if (!(await this.hasUnsaved())) return null;
     const r = await this.save(false, true);
     this.onAutoSaved(r);
@@ -1039,7 +1038,7 @@ export class Session {
   }
 
   /** 列の幅を変える（列見出しの境目のドラッグ・ダブルクリック、元に戻す） */
-  async setColWidths(items: ColWidth[]) {
+  protected async setColWidthsNow(items: ColWidth[]) {
     const ok = items.filter((it) => typeof it.sheet === 'string' && isInt(it.col, 1, MAX_COL) && (it.width === undefined || (it.width > 0 && it.width <= MAX_COL_WIDTH)));
     if (!ok.length) return;
     let hit = false;
@@ -1075,7 +1074,7 @@ export class Session {
   }
 
   /** 行の高さを変える（行見出しの境目のドラッグ・ダブルクリック、元に戻す） */
-  async setRowHeights(items: RowHeight[]) {
+  protected async setRowHeightsNow(items: RowHeight[]) {
     const ok = items.filter((it) => typeof it.sheet === 'string' && isInt(it.row, 1, MAX_ROW) && (it.height === undefined || (it.height > 0 && it.height <= MAX_ROW_HEIGHT)));
     if (!ok.length) return;
     let hit = false;
@@ -1115,7 +1114,7 @@ export class Session {
   }
 
   /** セルを結合・解除する（ツールバーの結合ボタン、元に戻す）。結合するときは、重なる結合を解除する記録も渡す */
-  async setMerges(items: MergeChange[]) {
+  protected async setMergesNow(items: MergeChange[]) {
     let blocked: string | undefined;
     const ok = items.flatMap((it) => {
       const range = typeof it.sheet === 'string' ? normRange(it.range) : null;
@@ -1162,7 +1161,7 @@ export class Session {
   }
 
   /** 図形を足す・変える・消す（移動・大きさ・文字・色・削除、元に戻す） */
-  async setShapes(items: ShapeChange[]) {
+  protected async setShapesNow(items: ShapeChange[]) {
     const ok = items.flatMap((it) => {
       if (typeof it.sheet !== 'string' || !isShapeId(it.id)) return [];
       const shape = it.shape ? cleanShape(it.shape, it.id) : null;
@@ -1201,7 +1200,7 @@ export class Session {
   }
 
   /** 入力規則を足す・変える・消す（作成ダイアログ・解除・元に戻す） */
-  async setValidations(items: RuleChange[]) {
+  protected async setValidationsNow(items: RuleChange[]) {
     const ok = items.flatMap((it) => {
       if (typeof it.sheet !== 'string' || !isRuleId(it.vid)) return [];
       const rule = it.rule ? cleanRule(it.rule, it.vid) : null;
@@ -1258,8 +1257,8 @@ export class Session {
     return run;
   }
 
-  /** 自分の入力を確定する */
-  async commit(pos: CellPos, input: string, since?: number) {
+  /** 自分の入力を確定する（中身） */
+  protected async commitNow(pos: CellPos, input: string) {
     if (!validPos(pos)) return;
     const changed: CellPos[] = [];
     const mv = this.since();
@@ -1278,7 +1277,10 @@ export class Session {
     });
     if (blocked) this.onBlocked(blocked);
     this.onCells(changed);
-    // 鍵の印がすぐ消えるよう、次の回を待たずに presence も書く
+  }
+
+  /** 入力を確定した後：鍵の印がすぐ消えるよう、次の回を待たずに presence も書く */
+  protected async afterCommit(pos: CellPos, since?: number) {
     // 書いている間に同じセルの編集を始め直していたら（Enter の後すぐ戻ったなど）、その編集は残す
     if (samePos(this.me.editing, pos) && (since === undefined || this.me.editing?.since === since)) {
       this.endEdit();
@@ -1287,7 +1289,7 @@ export class Session {
   }
 
   /** 複数のセルをまとめて確定する（範囲の Delete・貼り付け）。記録ファイルへは1回で書く */
-  async commitMany(items: CellInput[]) {
+  protected async commitManyNow(items: CellInput[]) {
     const ok = items.filter((it) => validPos(it.pos) && (it.input !== undefined || (it.style && cleanPatch(it.style))));
     if (!ok.length) return;
     const changed: CellPos[] = [];
@@ -1459,7 +1461,8 @@ export class Session {
     const due = this.now() - this.lastPresenceWrite >= this.timing.presenceMs;
     if (!force && !this.presenceDirty && !due) return;
     const before = this.now();
-    await this.presenceDir.write(this.id + '.json', toBytes(JSON.stringify(this.me)));
+    const me = this.structQ ? { ...this.me, sel: this.toBase(this.me.sel), editing: this.toBase(this.me.editing) } : this.me;
+    await this.presenceDir.write(this.id + '.json', toBytes(JSON.stringify(me)));
     this.lastPresenceWrite = this.now();
     this.presenceDirty = false;
     const lm = await this.presenceDir.lastModified(this.id + '.json');
@@ -1499,7 +1502,9 @@ export class Session {
 
   /** 生きている他の参加者 */
   others(): PeerPresence[] {
-    return [...this.peers.values()];
+    const all = [...this.peers.values()];
+    // 行・列の挿入・削除を待つ間は、画面（先見せ）の位置に直す
+    return this.structQ ? all.map((p) => ({ ...p, sel: this.toView(p.sel), editing: this.toView(p.editing) })) : all;
   }
 
   setName(name: string) {
@@ -1635,6 +1640,7 @@ export class Session {
    */
   async save(force = false, auto = false): Promise<SaveResult> {
     if (this.readOnlyReasons.length) return { ok: false, reason: 'readonly', detail: this.readOnlyReasons.join('\n') };
+    await this.structSettled();
     await this.pullOps();
     if (!force && !(await this.hasUnsaved())) return { ok: false, reason: 'nothing' };
 
@@ -1689,26 +1695,336 @@ export class Session {
     await this.work.write('state.json', toBytes(this.stateRaw));
   }
 
+  /* ---------- 編集（行・列の挿入・削除を待つ間は、先に見せているブックに当てて後で書く） ---------- */
+
+  /** 自分の入力を確定する */
+  async commit(pos: CellPos, input: string, since?: number) {
+    if (!this.deferEdit('cells', [{ pos, input }])) await this.commitNow(pos, input);
+    await this.afterCommit(pos, since);
+  }
+  /** 複数のセルをまとめて確定する（範囲の Delete・貼り付け） */
+  async commitMany(items: CellInput[]) {
+    if (!this.deferEdit('cells', items)) await this.commitManyNow(items);
+  }
+  /** 列の幅を変える */
+  async setColWidths(items: ColWidth[]) {
+    if (!this.deferEdit('cols', items)) await this.setColWidthsNow(items);
+  }
+  /** 行の高さを変える */
+  async setRowHeights(items: RowHeight[]) {
+    if (!this.deferEdit('rows', items)) await this.setRowHeightsNow(items);
+  }
+  /** セルを結合・解除する */
+  async setMerges(items: MergeChange[]) {
+    if (!this.deferEdit('merges', items)) await this.setMergesNow(items);
+  }
+  /** 図形を足す・変える・消す */
+  async setShapes(items: ShapeChange[]) {
+    if (!this.deferEdit('shapes', items)) await this.setShapesNow(items);
+  }
+  /** 入力規則を足す・変える・消す */
+  async setValidations(items: RuleChange[]) {
+    if (!this.deferEdit('rules', items)) await this.setValidationsNow(items);
+  }
+
   /**
-   * 行・列を挿入・削除する（realtime）。ロックを取り、手元の変更を含めたブックに当てて書き戻し、全員が読み直す。
-   * できないとき（メモのあるシート・テーブルに交わる列など）は StructError の文言を detail で返す
+   * 行・列の挿入・削除を待っている間の編集：先に見せているブックに当てて、記録は待ち行列に積む（後片付けで今の位置へ付け替えて書く）。
+   * 待っていなければ何もせず false
+   */
+  private deferEdit(kind: DeferKind, items: any[]): boolean {
+    const q = this.structQ;
+    const pv = this.preview;
+    if (!q || !pv) return false;
+    const wb = pv.wb;
+    const recs: any[] = [];
+    let blocked: string | undefined;
+    const changed: CellPos[] = [];
+    switch (kind) {
+      case 'cells':
+        for (const it of items as CellInput[]) {
+          const style = it.style ? cleanPatch(it.style) : undefined;
+          if (!validPos(it.pos) || (it.input === undefined && !style)) continue;
+          const sh = wb.sheet(it.pos.sheet);
+          if (!sh) continue;
+          const ng = this.pivotBlockAt(it.pos, wb);
+          if (ng) {
+            blocked ??= ng;
+            continue;
+          }
+          const { row, col } = it.pos;
+          if (it.input !== undefined) applyInput(sh, row, col, it.input, it.fmt);
+          if (style) sh.patchStyle(row, col, style, wb.defaultFont);
+          changed.push({ sheet: sh.name, row, col });
+          recs.push({
+            sheet: sh.name,
+            row,
+            col,
+            ...(it.input !== undefined ? { input: it.input } : {}),
+            ...(it.input !== undefined && it.fmt !== undefined ? { fmt: it.fmt } : {}),
+            ...(style ? { style: it.style } : {}),
+          });
+        }
+        break;
+      case 'cols':
+        for (const it of items as ColWidth[]) {
+          const sh = typeof it.sheet === 'string' ? wb.sheet(it.sheet) : undefined;
+          if (!sh || !isInt(it.col, 1, MAX_COL) || !(it.width === undefined || (it.width > 0 && it.width <= MAX_COL_WIDTH))) continue;
+          if (it.width === undefined) sh.colWidths.delete(it.col);
+          else sh.colWidths.set(it.col, it.width);
+          recs.push({ sheet: sh.name, col: it.col, ...(it.width !== undefined ? { width: it.width } : {}) });
+        }
+        break;
+      case 'rows':
+        for (const it of items as RowHeight[]) {
+          const sh = typeof it.sheet === 'string' ? wb.sheet(it.sheet) : undefined;
+          if (!sh || !isInt(it.row, 1, MAX_ROW) || !(it.height === undefined || (it.height > 0 && it.height <= MAX_ROW_HEIGHT))) continue;
+          if (it.height === undefined) sh.rowHeights.delete(it.row);
+          else sh.rowHeights.set(it.row, it.height);
+          recs.push({ sheet: sh.name, row: it.row, ...(it.height !== undefined ? { height: it.height } : {}) });
+        }
+        break;
+      case 'merges': {
+        const ok = (items as MergeChange[]).flatMap((it) => {
+          const range = typeof it.sheet === 'string' ? normRange(it.range) : null;
+          return range ? [{ sheet: it.sheet, range, on: !!it.on }] : [];
+        });
+        // 解除を先に当てる（setMergesNow と同じ順）
+        for (const it of [...ok.filter((x) => !x.on), ...ok.filter((x) => x.on)]) {
+          const sh = wb.sheet(it.sheet);
+          const rect = parseRange(it.range);
+          if (!sh || !rect) continue;
+          const ng = this.pivotBlock(it.sheet, rect, wb);
+          if (ng) {
+            blocked ??= ng;
+            continue;
+          }
+          sh.merges = putMerge(sh.merges, it.range, it.on);
+          recs.push({ sheet: sh.name, range: it.range, on: it.on });
+        }
+        break;
+      }
+      case 'shapes':
+        for (const it of items as ShapeChange[]) {
+          const sh = typeof it.sheet === 'string' && isShapeId(it.id) ? wb.sheet(it.sheet) : undefined;
+          if (!sh) continue;
+          const shape = it.shape ? cleanShape(it.shape, it.id) : null;
+          if (it.shape && !shape) continue;
+          putShape(sh.shapes, it.id, shape ? ({ ...shape, id: it.id } as Shape) : null);
+          recs.push({ sheet: sh.name, id: it.id, shape });
+        }
+        break;
+      case 'rules':
+        for (const it of items as RuleChange[]) {
+          const sh = typeof it.sheet === 'string' && isRuleId(it.vid) ? wb.sheet(it.sheet) : undefined;
+          if (!sh) continue;
+          const rule = it.rule ? cleanRule(it.rule, it.vid) : null;
+          if (it.rule && !rule) continue;
+          putRule(sh.validations, it.vid, rule ? { ...rule, id: it.vid } : null, sh.name);
+          recs.push({ sheet: sh.name, vid: it.vid, rule });
+        }
+        break;
+    }
+    if (recs.length) {
+      pv.engine.invalidate();
+      q.deferred.push({ k: q.items.length, kind, items: recs });
+    }
+    if (blocked) this.onBlocked(blocked);
+    if (!recs.length) return true;
+    if (kind === 'cells') this.onCells(changed);
+    else if (kind === 'cols') this.onCols();
+    else if (kind === 'rows') this.onRows();
+    else if (kind === 'merges') this.onMerges();
+    else if (kind === 'shapes') this.onShapes();
+    else this.onRules();
+    return true;
+  }
+
+  /** 待つ間の編集を、付け替えた位置で書く */
+  private async applyDeferred(kind: DeferKind, recs: any[]) {
+    switch (kind) {
+      case 'cells':
+        return this.commitManyNow(
+          recs.map((r) => ({
+            pos: { sheet: r.sheet, row: r.row, col: r.col },
+            ...(r.input !== undefined ? { input: r.input } : {}),
+            ...(r.fmt !== undefined ? { fmt: r.fmt } : {}),
+            ...(r.style ? { style: r.style } : {}),
+          })),
+        );
+      case 'cols':
+        return this.setColWidthsNow(recs);
+      case 'rows':
+        return this.setRowHeightsNow(recs);
+      case 'merges':
+        return this.setMergesNow(recs);
+      case 'shapes':
+        return this.setShapesNow(recs);
+      case 'rules':
+        return this.setValidationsNow(recs);
+    }
+  }
+
+  /* ---------- 行・列の挿入・削除 ---------- */
+
+  /**
+   * 行・列を挿入・削除する。結果はすぐ画面に見せ（onPreview）、書き込みは前に積んだ操作の後に順に行う。
+   * 書き込みを待たずに次の操作・編集ができる（編集は終わった後で今の位置へ付け替えて書く）。
+   * できないとき（メモのあるシート・テーブルに交わる列など）は StructError の文言を detail で返し、画面は元に戻る
    */
   async structure(op: StructOp): Promise<SaveResult> {
     if (this.readOnlyReasons.length) return { ok: false, reason: 'readonly', detail: this.readOnlyReasons.join('\n') };
-    if (!isStructOp(op) || !this.loaded.wb.sheet(op.sheet)) return { ok: false, reason: 'nothing' };
-    const ep0 = this.ep;
-    // ロックの確認を待つ間に当てて、結果を先に見せる（書くのはロックを取ってから当て直したもの）
-    const early = this.buildBook(this.touched.values(), this.touchedCols.values(), this.touchedRows.values(), this.touchedMerges)
-      .then((src) => applyStruct(src, op))
-      .catch(() => null);
-    this.startPreview(early);
-    let lock: LockResult;
+    const sheet = isStructOp(op) ? this.workbook.sheet(op.sheet) : undefined;
+    if (!sheet) return { ok: false, reason: 'nothing' };
+    const sop: StructOp = { sheet: sheet.name, axis: op.axis, at: op.at, n: op.n };
+    // 先見せを先に作る。作れなければ積まずに断る（画面の位置と積んだ操作がずれないように）
+    let preview: { wb: Workbook; engine: Engine };
     try {
-      lock = await this.takeLock();
-    } finally {
-      // buildBook は手元のブックに書き込んでから書き出すので、この後の書き出し（断った後の保存も）と重ねない
-      await early;
+      const wb = shiftWorkbook(this.workbook, sop);
+      preview = { wb, engine: new Engine(wb) };
+    } catch (e) {
+      console.error(e);
+      return { ok: false, reason: 'conflict', detail: `行・列を挿入・削除できませんでした：${String((e as Error)?.message ?? e)}` };
     }
+    const q = (this.structQ ??= { viewEp: this.ep, viewStructs: this.structs, items: [], deferred: [], tail: Promise.resolve() });
+    const i = q.items.push({ op: sop }) - 1;
+    const run = q.tail.then(() => this.runStructItem(q, i));
+    q.tail = run.catch(() => {});
+    this.preview = preview;
+    try {
+      this.onPreview();
+    } catch (e) {
+      console.error(e);
+    }
+    return run;
+  }
+
+  /** 積んだ挿入・削除の数（structure が積んだか断ったかを、呼んだ直後に見分ける） */
+  get structCount(): number {
+    return this.structQ?.items.length ?? 0;
+  }
+
+  /**
+   * 待つ間の位置の付け替え。画面は手元のブックにまだ書けていない操作を当てた位置で、他の人の presence は手元のブックの位置。
+   * toView は手元 → 画面、toBase は画面 → 手元。消えた（足した）所は null
+   */
+  private viewOps(): StructOp[] {
+    return this.structQ ? this.structQ.items.filter((x) => x.ok !== true).map((x) => x.op) : [];
+  }
+  private toView<T extends CellPos>(p: T | null): T | null {
+    let x = p;
+    for (const op of this.viewOps()) {
+      if (!x) return null;
+      const r = shiftCell(op, x.sheet, x.row, x.col);
+      x = r ? { ...x, row: r.row, col: r.col } : null;
+    }
+    return x;
+  }
+  private toBase<T extends CellPos>(p: T | null): T | null {
+    let x = p;
+    for (const op of this.viewOps().reverse()) {
+      if (!x) return null;
+      const r = shiftCell({ ...op, n: -op.n }, x.sheet, x.row, x.col);
+      x = r ? { ...x, row: r.row, col: r.col } : null;
+    }
+    return x;
+  }
+
+  /** 積んだ操作が済むまで待つ（保存の前など） */
+  async structSettled() {
+    while (this.structQ) await this.structQ.tail;
+  }
+
+  /** 行・列の挿入・削除を待っているか（画面の表示用） */
+  get structPending(): boolean {
+    return !!this.structQ;
+  }
+
+  private async runStructItem(q: StructQueue, i: number): Promise<SaveResult> {
+    const it = q.items[i];
+    try {
+      // 前の操作ができなかったら、その後の位置で選んだ操作も行わない
+      if (q.items.slice(0, i).some((x) => !x.ok)) {
+        it.ok = false;
+        return STRUCT_CHAINED;
+      }
+      it.ok = false;
+      const r = await this.structBody(it.op, q.viewEp + i);
+      it.ok = r.ok;
+      return r;
+    } finally {
+      // 最後に積んだ操作が済んだら、待つ間の編集を書いて画面を手元のブックへ戻す
+      if (q.items.length === i + 1) await this.drainStruct(q);
+    }
+  }
+
+  /**
+   * 積んだ操作が全部済んだ後の片付け：待つ間の編集を今の位置へ付け替えて書き、先に見せていたブックをやめて画面に知らせる。
+   * 片付けの間に次の操作が積まれたら、その操作の片付けに任せる
+   */
+  private async drainStruct(q: StructQueue) {
+    const n = q.items.length;
+    const sameRec = (a: StructRec | undefined, b: StructRec | undefined) => !!a && !!b && JSON.stringify(plainOp(a)) === JSON.stringify(plainOp(b));
+    // 画面の位置（viewStructs に items[0..k-1] を当てた並び）から、今の手元のブックの位置へ移す操作。付け替えられなければ null
+    let s = 0;
+    const mapOps = (k: number): StructOp[] | null => {
+      s = 0;
+      while (s < n && q.items[s].ok) s++;
+      const cont = this.ep >= q.viewEp + s && q.viewStructs.every((x, j) => sameRec(x, this.structs[j]));
+      if (!cont) return null;
+      const m = Math.min(k, s);
+      // できなかった操作は、後ろから逆の操作で戻す
+      const back = q.items
+        .slice(m, k)
+        .reverse()
+        .map((x) => ({ ...plainOp(x.op), n: -x.op.n }));
+      return [...back, ...this.structs.slice(q.viewEp + m).map(plainOp)];
+    };
+    try {
+      if (this.needReload) await this.reload().catch(() => {});
+      for (;;) {
+        if (this.structQ !== q || q.items.length !== n) return;
+        if (!q.deferred.length) break;
+        const list = q.deferred.splice(0);
+        let lost = 0;
+        for (const d of list) {
+          const ops = mapOps(d.k);
+          // 入力規則は消えた範囲でも rule: null の記録になるので、元は規則があったものは捨てて数える
+          const recs = d.items
+            .map((x) => {
+              const y = ops ? shiftRecord(x, ops) : null;
+              return y && typeof y.vid === 'string' && x.rule && !y.rule ? null : y;
+            })
+            .filter((x) => x);
+          lost += d.items.length - recs.length;
+          if (recs.length)
+            await this.applyDeferred(d.kind, recs).catch(() => {
+              lost += recs.length;
+            });
+        }
+        if (lost) this.onBlocked(`行・列の挿入・削除で場所が無くなったため、その間に行った変更のうち ${lost} 件を書けませんでした`);
+      }
+    } catch {
+      // 片付けが止まっても、待ち行列は外す（画面が先見せのまま止まらないように）
+    }
+    if (this.structQ !== q || q.items.length !== n) return;
+    this.structQ = null;
+    const ops = mapOps(n);
+    // 先頭の n - s 件は自分のできなかった操作を戻す分。それより多ければ他の人の操作がある
+    this.structDone(ops, !ops || ops.length > n - s);
+  }
+
+  /** 積んだ操作が全部済んだ：先に見せていたブックをやめて、画面に位置の移し方を知らせる（null なら付け替えられない） */
+  protected structDone(ops: StructOp[] | null, others: boolean) {
+    this.endPreview();
+    this.onStruct(ops, others);
+  }
+
+  /**
+   * 行・列を挿入・削除する本体（realtime）。ロックを取り、手元の変更を含めたブックに当てて書き戻し、全員が読み直す。
+   * ep0 は操作を選んだ時点の位置（その後で他の人が行・列を動かしていたら断る）
+   */
+  protected async structBody(op: StructOp, ep0: number): Promise<SaveResult> {
+    const lock = await this.takeLock();
     if (!lock.ok) return lock.busy;
     let done: StructOp | null = null;
     try {
@@ -1747,7 +2063,7 @@ export class Session {
       // 読み直しに失敗しても .xlsx は書き換わっているので、成功として返す（次の回に読み直す）
       // 先に見せていた結果は、読み直して onStruct を呼ぶ直前に手元のブックへ替える（reload の中）。
       // 読み直しに失敗したら先見せが残るので、画面（runStruct の後片付け）が手元のブックに戻す
-      if (done) await this.reload(done).catch(() => {
+      if (done) await this.reload().catch(() => {
         this.needReload = true;
       });
     }
@@ -1774,7 +2090,6 @@ export class Session {
       if ((await this.readLock())?.token === this.heldLock) return { ok: true, token: this.heldLock };
       return { ok: false, busy: { ok: false, reason: 'busy' } };
     }
-    await this.lockTail;
     const start = this.now();
     const lock = await this.readLock();
     if (lock && this.serverNow() - lock.lastModified < 60000) return { ok: false, busy: { ok: false, reason: 'busy', detail: lock.name || undefined } };
@@ -1802,32 +2117,6 @@ export class Session {
    */
   protected async checkLock(token: string) {
     if ((await this.readLock())?.token !== token) throw new Error(LOCK_LOST);
-  }
-
-  /**
-   * ロックを取りながら、確認を待つ間に pre を進める。pre が断ったら（refusal が結果を返したら）待たずに返し、
-   * 取りかけのロックは裏で片付ける（次に取るときは片付けを待つ）
-   */
-  protected async lockAlongside<T>(pre: Promise<T>, refusal: (t: T) => SaveResult | null): Promise<{ lock: LockResult; pre: T } | { refused: SaveResult }> {
-    const lockP = this.takeLock();
-    // pre を待つ間に失敗しても、拾われない失敗として出さない（結果は下で受け取る）
-    lockP.catch(() => {});
-    const drop = () => {
-      this.lockTail = lockP.then((l) => (l.ok ? this.releaseLock(l.token) : undefined)).catch(() => {});
-    };
-    let t: T;
-    try {
-      t = await pre;
-    } catch (e) {
-      drop();
-      throw e;
-    }
-    const r = refusal(t);
-    if (r) {
-      drop();
-      return { refused: r };
-    }
-    return { lock: await lockP, pre: t };
   }
 
   /**
