@@ -3,7 +3,7 @@
  * 比べるのはセルの「入力の文字列」（cellToInput）。基準＝自分が触る前、自分＝今の手元、相手＝今の .xlsx。
  */
 import { formatNumber } from './format';
-import { type Cell, type Workbook, Sheet, cellToInput } from './model';
+import { type Cell, type Workbook, Sheet, cellToInput, parseInput } from './model';
 import { type CellStyle, STYLE_KEYS, sameStyle } from './style';
 
 /**
@@ -82,6 +82,8 @@ export interface MergePlan {
   conflicts: Change[];
   /** 値は変えず書式だけ変えたセル（値は相手のまま、書式だけ合わせる） */
   styleOnly: Change[];
+  /** 値は変えず表示形式だけ変えたセルで、相手が値を変えたもの（値は相手のまま、表示形式は自分のもの） */
+  fmtOnly: Change[];
 }
 
 /**
@@ -97,8 +99,17 @@ export function mergeStyle(base: CellStyle | undefined, mine: CellStyle | undefi
   return Object.keys(out).length ? (out as CellStyle) : undefined;
 }
 
+/** 表示形式による入力の見え方（0.5 と 50%）を除いて、同じ値か */
+function sameValue(a: string, b: string): boolean {
+  if (a === b) return true;
+  const [x, y] = [parseInput(a), parseInput(b)];
+  if (x.f || y.f) return x.f === y.f;
+  if (typeof x.v === 'number' && typeof y.v === 'number') return Math.abs(x.v - y.v) <= Math.abs(x.v) * 1e-14;
+  return JSON.stringify(x.v) === JSON.stringify(y.v);
+}
+
 export function planMerge(changes: Change[], choices: Choices = new Map()): MergePlan {
-  const plan: MergePlan = { keepMine: [], dropMine: [], conflicts: [], styleOnly: [] };
+  const plan: MergePlan = { keepMine: [], dropMine: [], conflicts: [], styleOnly: [], fmtOnly: [] };
   for (const c of changes) {
     // シートが無くなった
     if (c.theirs === null) {
@@ -114,6 +125,9 @@ export function planMerge(changes: Change[], choices: Choices = new Map()): Merg
     if (c.theirs === c.mine && c.mineFmt !== c.theirsFmt && c.mineFmt !== c.baseFmt) plan.keepMine.push(c);
     else if (c.theirs === c.mine) plan.dropMine.push(c);
     else if (c.theirs === c.base) plan.keepMine.push(c);
+    // 自分は表示形式だけを変えた：値は相手のものにする。相手が表示形式だけを変えたなら、値は自分のもの
+    else if (sameValue(c.mine, c.base)) plan.fmtOnly.push(c);
+    else if (sameValue(c.theirs, c.base)) plan.keepMine.push(c);
     else {
       const ch = choices.get(c.key);
       if (ch && ch.theirs === c.theirs) (ch.choice === 'mine' ? plan.keepMine : plan.dropMine).push(c);

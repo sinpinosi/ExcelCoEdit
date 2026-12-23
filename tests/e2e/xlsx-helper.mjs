@@ -22,6 +22,22 @@ if (cmd === 'make') {
   s2.mergeCells('A2:C2');
   s2.getCell('A2').value = '結合したセル';
   await wb.xlsx.writeFile(path);
+} else if (cmd === 'views') {
+  // 枠の固定・隠した行と列・メモ・リンク・条件付き書式
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('S', { views: [{ state: 'frozen', xSplit: 1, ySplit: 1 }] });
+  for (let r = 1; r <= 80; r++) for (let c = 1; c <= 20; c++) ws.getCell(r, c).value = r === 1 ? `見出し${c}` : r * 100 + c;
+  ws.getRow(5).hidden = true;
+  ws.getColumn(4).hidden = true;
+  // 列全体が文字列の W 列（W3 はファイルに無い）
+  ws.getColumn(23).numFmt = '@';
+  ws.getCell('W2').value = '001';
+  ws.getCell('W4').value = '003';
+  ws.getCell('B3').note = '確認してください';
+  ws.getCell('B4').value = { text: '6行目へ', hyperlink: '#S!B6' };
+  ws.addConditionalFormatting({ ref: 'C2:C10', rules: [{ type: 'cellIs', operator: 'greaterThan', formulae: [700], priority: 1, style: { fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFFFC7CE' } } } }] });
+  ws.addConditionalFormatting({ ref: 'E2:E10', rules: [{ type: 'dataBar', priority: 2, cfvo: [{ type: 'min' }, { type: 'max' }], color: { argb: 'FF638EC6' } }] });
+  await wb.xlsx.writeFile(path);
 } else if (cmd === 'check') {
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.readFile(path);

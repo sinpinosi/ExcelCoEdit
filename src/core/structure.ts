@@ -48,6 +48,13 @@ const sameSheet = (a: string | undefined, b: string) => a !== undefined && a.toL
 
 /* ---------- 番号の付け替え ---------- */
 
+/** 固定した行（列）の数を、挿入・削除に合わせる（全部消えるときは1本残す） */
+export function shiftFrozen(k: number, op: StructOp): number {
+  if (k <= 0) return k;
+  const nk = op.n > 0 ? (op.at <= k ? k + op.n : k) : k - Math.max(0, Math.min(op.at - op.n - 1, k) - op.at + 1);
+  return Math.min(Math.max(nk, 1), axisMax(op) - 1);
+}
+
 /** 1本の行・列の番号。消えたら null */
 export function shiftIndex(i: number, op: Pick<StructOp, 'at' | 'n' | 'axis'>): number | null {
   const max = op.axis === 'row' ? MAX_ROW : MAX_COL;
@@ -211,7 +218,8 @@ export function shiftFormula(f: string, own: string | undefined, op: StructOp): 
 }
 
 /** 数式の相対参照（$ の無い行・列）を dr 行・dc 列ずらす（数式をコピーしたときと同じ）。はみ出したら #REF! */
-export function moveRelative(f: string, dr: number, dc: number): string {
+/** wrap：表の端を越えたら反対の端へ回り込む（名前の定義の相対参照。「1つ上のセル」は A1 から見て A1048576 と保存される） */
+export function moveRelative(f: string, dr: number, dc: number, wrap = false): string {
   if (!dr && !dc) return f;
   const text = '=' + f;
   const refs = findRefs(text);
@@ -227,6 +235,10 @@ export function moveRelative(f: string, dr: number, dc: number): string {
       const rAbs = p.col === undefined ? p.cAbs : p.rAbs;
       if (p.row !== undefined && !rAbs) p.row += dr;
       if (p.col !== undefined && !p.cAbs) p.col += dc;
+      if (wrap) {
+        if (p.row !== undefined) p.row = ((((p.row - 1) % MAX_ROW) + MAX_ROW) % MAX_ROW) + 1;
+        if (p.col !== undefined) p.col = ((((p.col - 1) % MAX_COL) + MAX_COL) % MAX_COL) + 1;
+      }
       if ((p.row !== undefined && (p.row < 1 || p.row > MAX_ROW)) || (p.col !== undefined && (p.col < 1 || p.col > MAX_COL))) bad = true;
     }
     let next: string;
@@ -540,14 +552,7 @@ export function shiftTargetSheet(xml: string, op: StructOp): string {
     const key = op.axis === 'row' ? 'ySplit' : 'xSplit';
     const k = Number(getAttr(o, key));
     if ((state === 'frozen' || state === 'frozenSplit') && Number.isInteger(k) && k > 0) {
-      let nk = k;
-      if (op.n > 0) {
-        if (op.at <= k) nk = k + op.n;
-      } else {
-        const end = op.at - op.n - 1;
-        nk = k - Math.max(0, Math.min(end, k) - op.at + 1);
-      }
-      nk = Math.min(Math.max(nk, 1), axisMax(op) - 1);
+      const nk = shiftFrozen(k, op);
       o = setAttr(o, key, String(nk));
       // スクロールする側の左上は固定した所より後ろにする（削除で固定の中へ寄ったときなど）
       const tl = parseRange(getAttr(o, 'topLeftCell') ?? '');
@@ -1012,6 +1017,23 @@ export function shiftWorkbook(wb: Workbook, op: StructOp): Workbook {
   const out = new Workbook();
   out.externals = wb.externals;
   out.defaultFont = wb.defaultFont;
+  out.names = wb.names?.map((d) => ({ ...d, formula: shiftFormula(d.formula, d.sheet, op) }));
+  out.tables = wb.tables?.flatMap((t) => {
+    if (!sameSheet(t.sheet, op.sheet)) return [t];
+    const n = shiftRect(t, op);
+    if (!n) return [];
+    // 列の名前も、挿入・削除に合わせる
+    const cols = [...t.cols];
+    if (op.axis === 'col' && op.n > 0 && op.at > t.c1 && op.at <= t.c2) {
+      const added: string[] = [];
+      for (let k = 1; added.length < op.n; k++) if (!cols.includes(`列${k}`)) added.push(`列${k}`);
+      cols.splice(op.at - t.c1, 0, ...added);
+    } else if (op.axis === 'col' && op.n < 0) {
+      const end = op.at - op.n;
+      return [{ ...t, ...n, cols: cols.filter((_, i) => t.c1 + i < op.at || t.c1 + i >= end) }];
+    }
+    return [{ ...t, ...n, cols }];
+  });
   const row = op.axis === 'row';
   const max = (m: number) => {
     if (m < op.at) return m;
@@ -1028,6 +1050,25 @@ export function shiftWorkbook(wb: Workbook, op: StructOp): Workbook {
       const p = mine ? shiftCell(op, sh.name, r, c) : { row: r, col: c };
       if (!p) continue;
       ns.cells.set(Sheet.key(p.row, p.col), cell.f ? { ...cell, f: shiftFormula(cell.f, sh.name, op) } : cell);
+    }
+    ns.freeze = mine && sh.freeze ? { ...sh.freeze, [row ? 'rows' : 'cols']: shiftFrozen(sh.freeze[row ? 'rows' : 'cols'], op) } : sh.freeze;
+    ns.condRules = sh.condRules?.flatMap((c) => {
+      const rects = mine ? c.rects.flatMap((r) => shiftRect(r, op) ?? []) : c.rects;
+      return rects.length ? [{ ...c, rects, formulas: c.formulas.map((f) => shiftFormula(f, sh.name, op)) }] : [];
+    });
+    const keep = (from: Set<number>, axis: 'row' | 'col') => (mine ? new Set([...from].flatMap((i) => shiftLine(op, sh.name, axis, i) ?? [])) : new Set(from));
+    ns.hiddenRows = keep(sh.hiddenRows, 'row');
+    ns.hiddenCols = keep(sh.hiddenCols, 'col');
+    ns.filteredRows = keep(sh.filteredRows, 'row');
+    for (const [c, f] of sh.colFmts) {
+      const j = shiftLine(op, sh.name, 'col', c);
+      if (j !== null) ns.colFmts.set(j, f);
+    }
+    ns.notes = sh.notes;
+    for (const [k, v] of sh.links) {
+      const q = Sheet.at(k);
+      const at = mine ? shiftCell(op, sh.name, q.row, q.col) : q;
+      if (at) ns.links.set(Sheet.key(at.row, at.col), v);
     }
     if (mine) {
       for (const [r, c, s] of sh.styledCells()) {

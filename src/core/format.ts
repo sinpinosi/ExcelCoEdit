@@ -34,7 +34,8 @@ const WEEK_SHORT = ['日', '月', '火', '水', '木', '金', '土'];
 /** 日付・時刻の書式か（表示の判定用） */
 export function isDateFormat(fmt: string | undefined): boolean {
   if (!fmt) return false;
-  const stripped = fmt.replace(/"[^"]*"/g, '').replace(/\[[^\]]*\]/g, '');
+  // 指数（0.00E+00）の E は和暦の年ではない
+  const stripped = fmt.replace(/"[^"]*"/g, '').replace(/\[[^\]]*\]/g, '').replace(/E[+-]/g, '');
   return /[ymdhsgae]/i.test(stripped) && !/^[#0.,%\s]*$/.test(stripped);
 }
 

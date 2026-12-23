@@ -15,9 +15,9 @@ export const FILE = '売上.xlsx';
 const HELPER = 'tests/e2e/xlsx-helper.mjs';
 const tmp = (n: string) => pjoin(tmpdir(), `coedit-e2e-${process.pid}-${n}`);
 
-export async function makeXlsx(): Promise<string> {
+export async function makeXlsx(kind: 'make' | 'views' = 'make'): Promise<string> {
   const f = tmp('in.xlsx');
-  execFileSync('node', [HELPER, 'make', f]);
+  execFileSync('node', [HELPER, kind, f]);
   return readFileSync(f).toString('base64');
 }
 

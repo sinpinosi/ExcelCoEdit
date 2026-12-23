@@ -855,3 +855,14 @@ describe('入力規則（save 方式）', () => {
     expect(await a.hasUnsaved()).toBe(false);
   });
 });
+
+describe('表示形式だけの変更', () => {
+  it('相手が値を変えていても、値の衝突にしない', () => {
+    const c = (x: object) => ({ key: 'k', pos: { sheet: 'S', row: 1, col: 1 }, base: '1', mine: '1', theirs: '2', ...x });
+    expect(planMerge([c({ mineFmt: '#,##0' })])).toMatchObject({ conflicts: [], keepMine: [], fmtOnly: [{ key: 'k' }] });
+    // % は入力の文字も変わる
+    expect(planMerge([c({ mine: '100%', mineFmt: '0%' })])).toMatchObject({ conflicts: [], fmtOnly: [{ key: 'k' }] });
+    expect(planMerge([c({ mine: '3', theirs: '100%', theirsFmt: '0%' })])).toMatchObject({ conflicts: [], keepMine: [{ key: 'k' }] });
+    expect(planMerge([c({ mine: '3' })])).toMatchObject({ conflicts: [{ key: 'k' }] });
+  });
+});

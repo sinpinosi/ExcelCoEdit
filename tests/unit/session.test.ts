@@ -630,6 +630,61 @@ describe('書式の共同編集（realtime 方式）', () => {
     expect(style(b, 1, 1)).toEqual({ italic: true });
   });
 
+  it('表示形式だけを変えても、相手が同じときに打った値は残る（記録が届く順番によらない）', async () => {
+    const { sessions: [a, b], t } = await setup(['a', 'b']);
+    await b.commit(P(1, 1), '200');
+    t.now += 10;
+    // a にはまだ 200 が届いていない
+    await a.commitMany([{ pos: P(1, 1), fmt: '0%' }]);
+    for (const s of [a, b, a]) await s.tick();
+    for (const s of [a, b]) expect(s.workbook.sheet('S')!.get(1, 1)).toEqual({ v: 200, fmt: '0%' });
+    // 後から表示形式を変えた記録が先に届いても、古い入力の表示形式には戻らない
+    await b.commitMany([{ pos: P(2, 1), input: '7', fmt: '0.00' }]);
+    t.now += 10;
+    await a.commitMany([{ pos: P(2, 1), fmt: '#,##0' }]);
+    for (const s of [a, b, a]) await s.tick();
+    for (const s of [a, b]) expect(s.workbook.sheet('S')!.get(2, 1)).toEqual({ v: 7, fmt: '#,##0' });
+  });
+  it('文字列（@）のセルに打った 001 は、後から開いた人の画面でも 001 のまま', async () => {
+    const { sessions: [z, a], root, t } = await setup(['z', 'a']);
+    await z.commitMany([{ pos: P(3, 1), fmt: '@' }]);
+    await a.tick();
+    t.now += 10;
+    await a.commit(P(3, 1), '001');
+    const late = new Session({ dir: root, fileName: '売上.xlsx', id: 'm', name: 'M', now: () => t.now, sleep: async (ms) => void (t.now += ms) });
+    await late.open();
+    await late.tick();
+    await z.tick();
+    for (const s of [z, a, late]) expect(s.workbook.sheet('S')!.get(3, 1)).toEqual({ v: '001', fmt: '@' });
+  });
+  it('日付を打った表示形式は、同じころの古い「標準」に負けない', async () => {
+    const { sessions: [a, b], t } = await setup(['a', 'b']);
+    await b.commitMany([{ pos: P(8, 1), input: '5', fmt: 'General' }]);
+    t.now += 10;
+    await a.commit(P(8, 1), '2024/1/2');
+    for (const s of [a, b, a]) await s.tick();
+    for (const s of [a, b]) expect(s.workbook.sheet('S')!.get(8, 1)).toEqual({ v: 45293, fmt: 'yyyy/m/d' });
+  });
+  it('列全体の表示形式：指定の無いセルは従い、標準と決めたセルは従わず、戻した後も同じ', async () => {
+    const { sessions: [a] } = await setup(['a']);
+    const sh = a.workbook.sheet('S')!;
+    sh.colFmts.set(6, '@');
+    sh.set(3, 6, { v: 5, fmt: 'General' });
+    await a.commit(P(3, 6), '6');
+    expect(sh.get(3, 6)).toEqual({ v: 6, fmt: 'General' });
+    for (let i = 0; i < 2; i++) {
+      await a.commit(P(6, 6), '001');
+      expect(sh.get(6, 6)).toEqual({ v: '001', fmt: '@' });
+      // 元に戻す（画面は sheet.fmt で前の表示形式を控える）
+      await a.commitMany([{ pos: P(6, 6), input: '', fmt: '@' }]);
+    }
+    await a.commitMany([{ pos: P(7, 6), fmt: 'General' }]);
+    await a.commit(P(7, 6), '7');
+    expect(sh.get(7, 6)).toEqual({ v: 7, fmt: 'General' });
+    // 標準と決めたセルに日付を打つと、日付の形になる
+    await a.commit(P(7, 6), '2024/1/2');
+    expect(sh.get(7, 6)).toEqual({ v: 45293, fmt: 'yyyy/m/d' });
+  });
   it('壊れた書式の指示は書かない', async () => {
     const { sessions: [a, b] } = await setup(['a', 'b']);
     await a.commitMany([{ pos: P(5, 1), style: { color: 'red' } as never }]);

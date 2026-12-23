@@ -188,3 +188,30 @@ export function pointSpan(text: string, selStart: number, selEnd: number, last?:
   if (next !== undefined && /[A-Za-z0-9_$.'"!(\u0080-￿]/.test(next)) return null;
   return { start: selStart, end: selEnd };
 }
+
+/**
+ * F4：カーソルの所（か直前）の参照を A1 → $A$1 → A$1 → $A1 → A1 と変える。
+ * 参照の上にカーソルが無ければ null
+ */
+export function cycleAbs(text: string, caret: number): { text: string; start: number; end: number } | null {
+  const r = findRefs(text).find((x) => caret >= x.start && caret <= x.end);
+  if (!r) return null;
+  const ref = text.slice(r.start, r.end);
+  const bang = ref.startsWith("'") ? ref.indexOf("'!", 1) + 2 : ref.indexOf('!') + 1;
+  const body = ref.slice(bang);
+  const first = /^(\$?)([A-Za-z]*)(\$?)(\d*)/.exec(body)!;
+  const [c, w] = [!!first[1], first[2] ? !!first[3] : !!first[1]];
+  let next: [boolean, boolean];
+  // 列だけ・行だけの範囲は、$ の有り・無しの2通り
+  if (!first[2] || !first[4]) next = [!c, !c];
+  else next = !c && !w ? [true, true] : c && w ? [false, true] : w ? [true, false] : [false, false];
+  const out = body
+    .split(':')
+    .map((p) => {
+      const m = /^\$?([A-Za-z]*)\$?(\d*)$/.exec(p);
+      return m ? (m[1] ? (next[0] ? '$' : '') + m[1] : '') + (m[2] ? (next[1] ? '$' : '') + m[2] : '') : p;
+    })
+    .join(':');
+  const t = text.slice(0, r.start) + ref.slice(0, bang) + out + text.slice(r.end);
+  return { text: t, start: r.start, end: r.start + bang + out.length };
+}

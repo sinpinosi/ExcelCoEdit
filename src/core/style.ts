@@ -21,6 +21,8 @@ export interface CellStyle {
   h?: 'left' | 'center' | 'right' | 'justify';
   v?: 'top' | 'middle' | 'bottom';
   wrap?: boolean;
+  /** 字下げ（1〜15。Excel のインデント） */
+  indent?: number;
   /** 罫線（上・下・左・右）。「線の種類 #rrggbb」（例: "thin #000000"） */
   bt?: string;
   bb?: string;
@@ -142,6 +144,7 @@ export function readStyle(cell: ExcelJS.Cell, theme: string[]): CellStyle | unde
     if (a.vertical === 'top' || a.vertical === 'bottom') out.v = a.vertical;
     else if (a.vertical === 'middle' || a.vertical === 'distributed' || a.vertical === 'justify') out.v = 'middle';
     if (a.wrapText) out.wrap = true;
+    if (typeof a.indent === 'number' && a.indent > 0) out.indent = Math.min(15, a.indent);
   }
   const b = cell.border;
   if (b) {
@@ -166,7 +169,7 @@ const BASE_PX = 13;
 /** 書式の一部を変える指示。null はその項目を消す（自動・既定に戻す） */
 export type StylePatch = { [K in keyof CellStyle]?: CellStyle[K] | null };
 
-export const STYLE_KEYS = ['color', 'fill', 'font', 'size', 'bold', 'italic', 'underline', 'strike', 'h', 'v', 'wrap', 'bt', 'bb', 'bl', 'br'] as const satisfies readonly (keyof CellStyle)[];
+export const STYLE_KEYS = ['color', 'fill', 'font', 'size', 'bold', 'italic', 'underline', 'strike', 'h', 'v', 'wrap', 'indent', 'bt', 'bb', 'bl', 'br'] as const satisfies readonly (keyof CellStyle)[];
 
 const HEX = /^#[0-9a-f]{6}$/;
 /** 他の人が書いた記録の書式を確かめる（壊れた・細工した値は捨てる）。正しければ整えたものを返す */
@@ -188,6 +191,8 @@ export function cleanPatch(p: unknown): StylePatch | null {
           ? typeof v === 'string' && v.length > 0 && v.length <= 31
           : k === 'size'
             ? typeof v === 'number' && v >= 1 && v <= 409
+            : k === 'indent'
+              ? Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 15
             : k === 'underline'
               ? v === 'single' || v === 'double'
               : k === 'h'
@@ -242,7 +247,11 @@ export function styleCss(s: CellStyle | undefined, merged: boolean, base: Defaul
   if (s.italic) css += 'font-style:italic;';
   const deco = [s.underline ? 'underline' : '', s.strike ? 'line-through' : ''].filter(Boolean).join(' ');
   if (deco) css += `text-decoration:${deco}${s.underline === 'double' ? ' double' : ''};`;
-  if (s.wrap) css += 'white-space:normal;overflow-wrap:anywhere;';
+  if (s.wrap) css += 'white-space:pre-wrap;overflow-wrap:anywhere;';
+  if (s.indent) {
+    const px = Math.round(s.indent * 9);
+    css += s.h === 'right' ? `padding-right:${px + 4}px;` : `padding-left:${px + 4}px;`;
+  }
   if (merged) {
     // 結合セルは flex で並べている
     const flex = { left: 'flex-start', center: 'center', right: 'flex-end', justify: 'flex-start' } as const;

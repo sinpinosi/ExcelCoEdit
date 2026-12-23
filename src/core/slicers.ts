@@ -305,7 +305,7 @@ function placeExt(zip: JSZip, ct: CtEditor, owner: string, ext: KeptExt, used: S
 }
 
 /** ルート要素の直下の extLst に ext を足す（無ければ before の要素の前か、閉じタグの前に作る） */
-function appendExts(xml: string, rootLocal: string, exts: string[], before: string[] = []): string {
+export function appendExts(xml: string, rootLocal: string, exts: string[], before: string[] = []): string {
   if (!exts.length) return xml;
   const root = parseXml(xml).children.find((c) => c.local === rootLocal);
   if (!root) throw new Error(`${rootLocal} が読めません`);

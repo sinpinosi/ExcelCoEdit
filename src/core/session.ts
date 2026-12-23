@@ -14,7 +14,7 @@
 import { Engine } from './formula';
 import type { Dir, FileInfo } from './fs';
 import { toBytes, toText } from './fs';
-import { type Value, Sheet, Workbook, parseInput } from './model';
+import { type Value, Sheet, Workbook, parseInput, stripXlfn } from './model';
 import { normRange, putMerge, resolveMerges } from './cellMerge';
 import { type Shape, cleanShape, shapeForOp } from './drawing';
 import { type RuleData, type Validation, cleanRule, isRuleId, putRule, ruleForOp } from './validation';
@@ -38,7 +38,7 @@ export interface Op extends CellPos {
   seq: number;
   /** 打ち込んだ文字列そのもの（"" は消去）。書式だけを変えるときは無い */
   input?: string;
-  /** 表示形式も一緒に変えるとき（コピー・オートフィル・元に戻す）。'General' は標準に戻す。無ければセルの表示形式を残す */
+  /** 表示形式を変えるとき（input が無ければ値には触らない）。'General' は標準に戻す。無ければセルの表示形式を残す */
   fmt?: string;
   /** 書式を変える項目（項目ごとに後勝ち） */
   style?: StylePatch;
@@ -345,6 +345,8 @@ export function colorFor(id: string): string {
 export const samePos = (a: CellPos | null | undefined, b: CellPos | null | undefined) =>
   !!a && !!b && a.row === b.row && a.col === b.col && a.sheet.toLowerCase() === b.sheet.toLowerCase();
 
+/** 表示形式の記録のキー（セルのキーに足す） */
+const fmtKey = (k: string) => k + '\u0000#fmt';
 const posKey = (p: CellPos) => `${p.sheet.toLowerCase()}\u0000${p.row}\u0000${p.col}`;
 /** 列の幅の記録のキー（セルのキーと重ならないよう、行の代わりに c を入れる） */
 const colKey = (p: { sheet: string; col: number }) => `${p.sheet.toLowerCase()}\u0000c\u0000${p.col}`;
@@ -393,15 +395,42 @@ export function putShape(list: Shape[], id: string, shape: Shape | null) {
  * newFmt を渡したらその表示形式にする（'General' は標準。ファイルへ書き戻すときに前の表示形式を消すため、そのまま持つ）
  */
 export function applyInput(sheet: Sheet, row: number, col: number, input: string, newFmt?: string) {
-  const p = parseInput(input);
   const old = sheet.get(row, col);
-  const keep = newFmt !== undefined ? (newFmt === 'General' && !old?.fmt ? undefined : newFmt) : old?.fmt;
+  const p = parseInput(input);
+  const keep = newFmt !== undefined ? (newFmt === 'General' && !sheet.fmt(row, col) ? undefined : newFmt) : old?.fmt;
   if (p.v === null && !p.f) {
     sheet.set(row, col, keep ? { v: null, fmt: keep } : undefined);
     return;
   }
   const fmt = newFmt !== undefined ? keep : (old?.fmt ?? p.fmt);
-  sheet.set(row, col, { v: p.v, ...(p.f ? { f: p.f } : {}), ...(fmt ? { fmt } : {}) });
+  // 数式が同じなら、前の結果を持ち越す（計算できない関数は、ファイルにあった結果を見せるため）
+  const v = p.f && old?.f && p.f === stripXlfn(old.f) ? old.v : p.v;
+  sheet.set(row, col, { v, ...(p.f ? { f: p.f } : {}), ...(fmt ? { fmt } : {}) });
+}
+
+/** 表示形式だけを変える（値はそのまま） */
+export function applyFmt(sheet: Sheet, row: number, col: number, fmt: string) {
+  const old = sheet.get(row, col);
+  const keep = fmt === 'General' && !sheet.fmt(row, col) ? undefined : fmt;
+  if (!old && !keep) return;
+  const { fmt: _drop, ...rest } = old ?? { v: null };
+  sheet.set(row, col, { ...rest, ...(keep ? { fmt: keep } : {}) });
+}
+
+/**
+ * 文字列の表示形式（@）のセルに打った物は、数や日付に直さず文字のまま入れる（Excel と同じ。001 など）。
+ * 打った時点で決めて記録に書く（記録を読む順番で結果が変わらないように）
+ */
+export function typedInput(sheet: Sheet | undefined, row: number, col: number, input: string | undefined, fmt: string | undefined): { input?: string; fmt?: string } {
+  if (input && fmt === undefined && sheet) {
+    const own = sheet.get(row, col)?.fmt;
+    const now = sheet.fmt(row, col);
+    if (now === '@') return { input: input.startsWith("'") ? input : "'" + input, fmt: '@' };
+    // 日付や % のように、打った文字から決まる表示形式も記録に書く（同じころの古い「標準」に負けて消えないように）
+    const auto = now && now !== 'General' ? (own ? undefined : now) : parseInput(input).fmt;
+    if (auto) return { input, fmt: auto };
+  }
+  return { ...(input !== undefined ? { input } : {}), ...(fmt !== undefined ? { fmt } : {}) };
 }
 
 const MAX_ROW = 1048576;
@@ -432,7 +461,7 @@ function validOp(o: any, now: number): o is Op {
     isInt(x.seq, 0, Number.MAX_SAFE_INTEGER) &&
     (x.input === undefined || typeof x.input === 'string') &&
     (x.fmt === undefined || (typeof x.fmt === 'string' && x.fmt.length <= 255)) &&
-    (x.input !== undefined || x.style !== undefined)
+    (x.input !== undefined || x.fmt !== undefined || x.style !== undefined)
   );
 }
 function validColOp(o: any, now: number): o is ColOp {
@@ -993,15 +1022,22 @@ export class Session {
     const sh = this.loaded.wb.sheet(op.sheet);
     if (!sh) return;
     let hit = false;
-    // 値（表示形式を含む）と書式の項目は、それぞれ後勝ちで当てる（値を書いた人と色を付けた人がぶつからない）
-    if (op.input !== undefined) {
-      const cur = this.stamps.get(k);
-      if (!cur || later(op, cur)) {
-        this.stamps.set(k, { ts: op.ts, user: op.user, seq: op.seq });
-        applyInput(sh, op.row, op.col, op.input, op.fmt);
-        hit = true;
-      }
+    // 値・表示形式・書式の項目は、それぞれ後勝ちで当てる（値を書いた人と、表示形式や色を変えた人がぶつからない）
+    const stamp = { ts: op.ts, user: op.user, seq: op.seq };
+    const fk = fmtKey(k);
+    const curF = this.stamps.get(fk);
+    const fmtWins = !curF || later(op, curF);
+    const cur = this.stamps.get(k);
+    if (op.input !== undefined && (!cur || later(op, cur))) {
+      this.stamps.set(k, stamp);
+      // 後から表示形式だけを変えた記録が先に届いていたら、その表示形式を残す
+      applyInput(sh, op.row, op.col, op.input, fmtWins ? op.fmt : (sh.get(op.row, op.col)?.fmt ?? 'General'));
+      hit = true;
+    } else if (op.fmt !== undefined && fmtWins) {
+      applyFmt(sh, op.row, op.col, op.fmt);
+      hit = true;
     }
+    if (op.fmt !== undefined && fmtWins) this.stamps.set(fk, stamp);
     const style = op.style && cleanPatch(op.style);
     if (style) {
       const patch: Record<string, unknown> = {};
@@ -1239,7 +1275,7 @@ export class Session {
   }
 
   /** このセルの今の記録より後になる時刻（自分の時計が遅れていても、自分の操作が前の操作に負けないように） */
-  private nextTs(now: number, pos: CellPos, input: string | undefined, style: StylePatch | undefined) {
+  private nextTs(now: number, pos: CellPos, input: string | undefined, style: StylePatch | undefined, fmt?: string) {
     const k = posKey(pos);
     let ts = now;
     const after = (key: string) => {
@@ -1247,6 +1283,7 @@ export class Session {
       if (cur) ts = Math.max(ts, cur.ts + 1);
     };
     if (input !== undefined) after(k);
+    if (fmt !== undefined) after(fmtKey(k));
     for (const name of Object.keys(style ?? {})) after(k + '\u0000' + name);
     return ts;
   }
@@ -1269,8 +1306,9 @@ export class Session {
       const p = { sheet: at.sheet, row: at.row, col: at.col };
       blocked = this.pivotBlockAt(p);
       if (blocked) return;
-      const ts = this.nextTs(this.serverNow(), p, at.input, undefined);
-      const op: Op = { ...p, ts, user: this.id, seq: ++this.seq, input: at.input };
+      const typed = typedInput(this.loaded.wb.sheet(p.sheet), p.row, p.col, at.input, undefined);
+      const ts = this.nextTs(this.serverNow(), p, typed.input, undefined, typed.fmt);
+      const op: Op = { ...p, ts, user: this.id, seq: ++this.seq, ...typed };
       this.applyOp(op, changed);
       this.engine.invalidate();
       await this.appendOps(this.opLine(op));
@@ -1290,7 +1328,7 @@ export class Session {
 
   /** 複数のセルをまとめて確定する（範囲の Delete・貼り付け）。記録ファイルへは1回で書く */
   protected async commitManyNow(items: CellInput[]) {
-    const ok = items.filter((it) => validPos(it.pos) && (it.input !== undefined || (it.style && cleanPatch(it.style))));
+    const ok = items.filter((it) => validPos(it.pos) && (it.input !== undefined || it.fmt !== undefined || (it.style && cleanPatch(it.style))));
     if (!ok.length) return;
     const changed: CellPos[] = [];
     const mv = this.since();
@@ -1301,15 +1339,15 @@ export class Session {
       for (const it of ok) {
         const at = mv({ sheet: it.pos.sheet, row: it.pos.row, col: it.pos.col, input: it.input });
         if (!at) continue;
-        const { input } = at;
-        const { fmt, style } = it;
+        const { style } = it;
         const pos = { sheet: at.sheet, row: at.row, col: at.col };
+        const typed = typedInput(this.loaded.wb.sheet(pos.sheet), pos.row, pos.col, at.input, it.fmt);
         const ng = this.pivotBlockAt(pos);
         if (ng) {
           blocked ??= ng;
           continue;
         }
-        const ts = this.nextTs(now, pos, input, style);
+        const ts = this.nextTs(now, pos, typed.input, style, typed.fmt);
         const op: Op = {
           sheet: pos.sheet,
           row: pos.row,
@@ -1317,8 +1355,7 @@ export class Session {
           ts,
           user: this.id,
           seq: ++this.seq,
-          ...(input !== undefined ? { input } : {}),
-          ...(input !== undefined && fmt !== undefined ? { fmt } : {}),
+          ...typed,
           ...(style ? { style } : {}),
         };
         this.applyOp(op, changed);
@@ -1743,7 +1780,7 @@ export class Session {
       case 'cells':
         for (const it of items as CellInput[]) {
           const style = it.style ? cleanPatch(it.style) : undefined;
-          if (!validPos(it.pos) || (it.input === undefined && !style)) continue;
+          if (!validPos(it.pos) || (it.input === undefined && it.fmt === undefined && !style)) continue;
           const sh = wb.sheet(it.pos.sheet);
           if (!sh) continue;
           const ng = this.pivotBlockAt(it.pos, wb);
@@ -1752,15 +1789,16 @@ export class Session {
             continue;
           }
           const { row, col } = it.pos;
-          if (it.input !== undefined) applyInput(sh, row, col, it.input, it.fmt);
+          const typed = typedInput(sh, row, col, it.input, it.fmt);
+          if (typed.input !== undefined) applyInput(sh, row, col, typed.input, typed.fmt);
+          else if (typed.fmt !== undefined) applyFmt(sh, row, col, typed.fmt);
           if (style) sh.patchStyle(row, col, style, wb.defaultFont);
           changed.push({ sheet: sh.name, row, col });
           recs.push({
             sheet: sh.name,
             row,
             col,
-            ...(it.input !== undefined ? { input: it.input } : {}),
-            ...(it.input !== undefined && it.fmt !== undefined ? { fmt: it.fmt } : {}),
+            ...typed,
             ...(style ? { style: it.style } : {}),
           });
         }

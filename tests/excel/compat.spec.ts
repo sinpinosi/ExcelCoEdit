@@ -34,6 +34,8 @@ const EDITED = [
   'sheets[データ].cells.B3', // 太字・塗り
   'sheets[データ].cells.A9', // 新しい文字
   'sheets[データ].cells.D9', // 新しい数式
+  'sheets[データ].cells.E9', // Excel 2019 の関数（_xlfn. 付きで書く）
+  'sheets[データ].cells.F9', // 表示形式と字下げ
   'sheets[データ].cells.I3', // 他のブックの値の控え＋B2（下で値を確かめる）
   'sheets[データ].colWidths', // B 列の幅
   'sheets[データ].rowHeights', // 3 行目の高さ
@@ -45,6 +47,8 @@ const EDITED = [
 /** 編集していないのに変わるが、許すもの（理由も書く） */
 const MOVED_BY_SIZE = 'B 列の幅・3 行目の高さを変えたため。セル基準の位置（anchor）は元のままで、Excel で同じ操作をしても同じく動く';
 const ALLOWED: { path: string; why: string }[] = [
+  // ファイルには無い。E9 の TEXTJOIN を読んだ Excel が、開いている間だけ内部に持つ名前
+  { path: 'names[_xlfn.TEXTJOIN]', why: 'E9 の関数のために Excel が内部で作る名前（ファイルには書いていない）' },
   { path: 'sheets[データ].shapes[吹き出し1].left', why: MOVED_BY_SIZE },
   { path: 'sheets[データ].shapes[吹き出し1].top', why: MOVED_BY_SIZE },
   { path: 'sheets[データ].shapes[線1].left', why: MOVED_BY_SIZE },
@@ -92,6 +96,8 @@ test('Excel で作ったファイルをツールで編集・保存しても Exce
       { pos: { sheet, row: 3, col: 2 }, style: { bold: true, fill: '#ffff00' } },
       { pos: { sheet, row: 9, col: 1 }, input: '追加した行' },
       { pos: { sheet, row: 9, col: 4 }, input: '=D6*2' },
+      { pos: { sheet, row: 9, col: 5 }, input: '=TEXTJOIN("-",TRUE,"a","b")' },
+      { pos: { sheet, row: 9, col: 6 }, input: '1234.5', fmt: '#,##0.00', style: { h: 'left', indent: 2 } },
       { pos: { sheet: '取込', row: 1, col: 6 }, input: '個数' },
     ]);
     await s.setColWidths([{ sheet, col: 2, width: 12 }]);
@@ -176,6 +182,10 @@ test('Excel で作ったファイルをツールで編集・保存しても Exce
   expect(vBefore.some((v) => v.startsWith('G4:3:=単価表!'))).toBe(true);
   expect(vAfter).toEqual(expect.arrayContaining(vBefore));
   expect(vAfter).toContain('G5:3:=単価表!$A$1:$A$4');
+  // Excel 2019 の関数・表示形式が Excel で読める
+  const cellsAfter = after.sheets.find((s: any) => s.name === 'データ').cells;
+  expect(cellsAfter.E9.text).toBe('a-b');
+  expect(cellsAfter.F9.fmt).toBe('#,##0.00');
   // 他のブックへのリンク：リンク元が無くても保存でき、リンク・名前の定義が残り、控えの値で計算し直す
   expect(before.links).toEqual(['リンク元.xlsx']);
   expect(after.links).toEqual(before.links);

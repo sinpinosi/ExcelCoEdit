@@ -870,7 +870,7 @@ button:disabled {
   text-align: center;
   border-right: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
-  z-index: 5;
+  z-index: 6;
 }
 .ch {
   height: 22px;
@@ -888,12 +888,12 @@ button:disabled {
   position: absolute;
   width: 0;
   border-left: 1px dashed var(--accent);
-  z-index: 8;
+  z-index: 10;
   pointer-events: none;
 }
 .col-tip {
   position: absolute;
-  z-index: 8;
+  z-index: 10;
   pointer-events: none;
   padding: 2px 6px;
   font-size: 12px;
@@ -912,7 +912,7 @@ body.col-resizing * {
   position: absolute;
   height: 0;
   border-top: 1px dashed var(--accent);
-  z-index: 8;
+  z-index: 10;
   pointer-events: none;
 }
 body.row-resizing,
@@ -924,10 +924,54 @@ body.row-resizing * {
   background: var(--head-on);
   color: var(--text);
 }
+.ch.fz,
+.rh.fz {
+  z-index: 7;
+}
+/* 隠した列・行の隣の印 */
+.ch.gap {
+  border-left: 3px double #888;
+}
+.rh.gap {
+  border-top: 3px double #888;
+}
 .corner {
   width: 46px;
   height: 22px;
-  z-index: 6;
+  z-index: 8;
+}
+/* 固定した行・列。中身より上、見出しより下 */
+.pane {
+  z-index: 5;
+  overflow: hidden;
+  background: #fff;
+}
+.pane-l,
+.pane-c {
+  box-shadow: 1px 0 0 #8a8a8a;
+}
+.pane-t {
+  box-shadow: 0 1px 0 #8a8a8a;
+}
+.pane-c {
+  box-shadow: 1px 0 0 #8a8a8a, 0 1px 0 #8a8a8a;
+}
+.pane-in {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+.pane-in > div {
+  position: absolute;
+}
+/* メモのあるセル */
+.c.note::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  right: 0;
+  border-left: 6px solid transparent;
+  border-top: 6px solid #d9342b;
 }
 /* 図形（Excel と同じく、セル・選択枠・フィルターの ▼ より上、見出しより下に浮かせる） */
 .shape {
@@ -1071,7 +1115,7 @@ body.row-resizing * {
 }
 .cell-input {
   position: absolute;
-  z-index: 7;
+  z-index: 9;
   font: inherit;
   padding: 2px 4px;
   border: 2px solid var(--accent);
@@ -1085,8 +1129,6 @@ body.row-resizing * {
   display: flex;
   gap: 2px;
   padding: 2px 8px;
-  border-top: 1px solid var(--line);
-  background: #fafafa;
   overflow-x: auto;
 }
 .tab {
@@ -1232,17 +1274,179 @@ body.row-resizing * {
   color: transparent;
   caret-color: var(--text);
 }
-.ref-hl {
-  position: absolute;
-  z-index: 8;
+.cell-input,
+.formula-bar .bar {
+  line-height: 17px;
+  resize: none;
+  overflow: hidden;
+  white-space: pre;
+}
+.formula-bar.open .bar {
+  overflow: auto;
+}
+.formula-bar .addr {
+  cursor: text;
+}
+.formula-bar .addr[hidden],
+.formula-bar .addr-in[hidden] {
+  display: none;
+}
+.formula-bar .addr-in {
+  width: 140px;
+  font: inherit;
+  padding: 2px 6px;
+  border: 1px solid var(--accent);
+  outline: none;
+}
+.bar-more {
+  align-self: flex-start;
+  border: 0;
+  background: none;
+  color: var(--sub);
+  padding: 4px 8px;
+}
+.fmtbar .numfmt {
+  width: 104px;
+}
+.tb sup {
+  font-size: 10px;
+  line-height: 1;
+}
+.foot {
   display: flex;
   align-items: center;
+  border-top: 1px solid var(--line);
+  background: #fafafa;
+}
+.foot .tabs {
+  flex: 1;
+  min-width: 0;
+  border-top: 0;
+}
+.sums {
+  flex: none;
+  padding: 0 12px;
+  color: var(--sub);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.clip-box {
+  border: 0 dashed var(--accent);
+  pointer-events: none;
+  z-index: 2;
+}
+.clip-box.cut {
+  background: rgba(0, 0, 0, 0.04);
+}
+.head-menu {
+  max-height: 80vh;
+}
+.head-menu .dv-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 4px 12px;
+}
+.head-menu kbd {
+  font: inherit;
+  color: #888;
+}
+.head-menu .dv-item.on kbd {
+  color: #fff;
+}
+.menu-sep {
+  margin: 3px 0;
+  border-top: 1px solid #e2e2e2;
+}
+.fn-tip {
+  position: absolute;
+  z-index: 50;
+  max-width: min(560px, 90%);
+  max-height: 220px;
+  overflow-y: auto;
+  background: #fff;
+  border: 1px solid #c8c8c8;
+  border-radius: 3px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+  font-size: 12px;
+}
+.fn-tip[hidden] {
+  display: none;
+}
+.fn-item {
+  display: flex;
+  gap: 12px;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+.fn-item b {
+  min-width: 110px;
+}
+.fn-item span,
+.fn-args span {
+  color: var(--sub);
+}
+.fn-item:hover {
+  background: #eef3fb;
+}
+.fn-item.on {
+  background: #dbe7f8;
+}
+.fn-args {
+  padding: 4px 8px;
+}
+.fn-args span {
+  display: block;
+}
+.tool-dialog {
+  width: min(480px, 100%);
+  margin: 0;
+}
+.tool-dialog .row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+.tool-dialog .row > input[type='text'],
+.tool-dialog .row > select {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  padding: 4px 6px;
+}
+.tool-dialog .row > input[data-test='split-other'] {
+  flex: none;
+}
+.tool-dialog .checks {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 240px;
+  overflow: auto;
+}
+.tool-dialog .preview {
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  min-width: 120px;
+  min-height: 27px;
+}
+.tool-dialog .hint.err {
+  color: #c01c28;
+}
+.ref-hl {
+  position: absolute;
+  z-index: 10;
   overflow: hidden;
   white-space: pre;
   font: inherit;
+  line-height: 17px;
   color: var(--text);
   border: 0 solid transparent;
   pointer-events: none;
+}
+.ref-hl > span {
+  display: block;
 }
 .ref-hl[hidden] {
   display: none;

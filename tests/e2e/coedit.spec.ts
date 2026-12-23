@@ -338,8 +338,9 @@ test('図形をコピー・貼り付け・Ctrl+D・Ctrl+ドラッグで複製し
   await a.mouse.up();
   await a.keyboard.up('Control');
   await expect(sa).toHaveCount(5);
+  // 複製は先に描かれ、書き終わってから選ばれる。選ばれるのを待つ
+  await expect.poll(async () => Math.round((await a.locator('.shape.on').boundingBox())!.x - d.x)).toBe(150);
   const g = (await a.locator('.shape.on').boundingBox())!;
-  expect(Math.round(g.x - d.x)).toBe(150);
   expect(Math.round(g.y - d.y)).toBe(0);
   await expect(sb).toHaveCount(5, { timeout: 4000 });
 

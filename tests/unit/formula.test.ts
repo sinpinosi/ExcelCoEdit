@@ -250,8 +250,8 @@ describe('参照・エラー・循環', () => {
   });
   it('未対応の関数はファイルの値を出す', () => {
     const { eng, sh } = book({});
-    sh.set(1, 1, { v: 42, f: 'INDIRECT("B1")' });
-    expect(eng.value(sh, 1, 1)).toEqual({ value: 42, unsupported: ['INDIRECT'] });
+    sh.set(1, 1, { v: 42, f: 'CUBEVALUE("B1")' });
+    expect(eng.value(sh, 1, 1)).toEqual({ value: 42, unsupported: ['CUBEVALUE'] });
     expect(unsupportedIn('SUM(A1)+FOO(1)')).toEqual(['FOO']);
     expect(supportedFunctions().has('SUBSTITUTE')).toBe(true);
     expect(supportedFunctions().has('SUBTOTAL')).toBe(true);

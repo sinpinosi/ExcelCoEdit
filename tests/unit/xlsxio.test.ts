@@ -4,7 +4,8 @@ import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { Engine } from '../../src/core/formula';
 import { dateToSerial } from '../../src/core/format';
-import { parseInput } from '../../src/core/model';
+import { Sheet, parseInput } from '../../src/core/model';
+import { applyInput, typedInput } from '../../src/core/session';
 import { applyCells, applyCols, applyRows, inspect, refreshResults, readXlsx, writeXlsx, zipEntryNames } from '../../src/core/xlsxio';
 
 const border = { style: 'thin' as const, color: { argb: 'FF000000' } };
@@ -242,5 +243,41 @@ describe('空の行の書き戻し', () => {
     expect(bs.getRow(3).hidden).toBe(true);
     expect(bs.getRow(2).hidden).toBe(false);
     expect(bs.getCell('A5').value).toBe('b');
+  });
+});
+
+describe('空のセルの表示形式・フィルターで隠れた行・リンク', () => {
+  it('文字列にした空のセル・列に 001 と打つと文字のまま入り、リンクは文字のときだけ残る', async () => {
+    const b = new ExcelJS.Workbook();
+    const ws = b.addWorksheet('S');
+    ws.getColumn(3).numFmt = '@';
+    ws.getCell('C3').value = 5;
+    ws.getCell('C3').numFmt = 'General';
+    ws.getCell('A1').numFmt = '@';
+    ws.getCell('B1').value = { text: '山田', hyperlink: 'https://example.com/' };
+    ws.getCell('B2').value = { text: '佐藤', hyperlink: 'https://example.com/2' };
+    for (let r = 3; r <= 6; r++) ws.getCell(r, 5).value = r;
+    ws.autoFilter = 'E3:E5';
+    ws.getRow(4).hidden = true;
+    ws.getRow(6).hidden = true;
+    const loaded = await readXlsx('a.xlsx', new Uint8Array((await b.xlsx.writeBuffer()) as ArrayBuffer));
+    const sh = loaded.wb.sheets[0];
+    expect([...sh.hiddenRows]).toEqual([4, 6]);
+    expect([...sh.filteredRows]).toEqual([4]);
+    const refs = [];
+    for (const [row, col, text] of [[1, 1, '001'], [2, 3, '002'], [1, 2, '鈴木'], [2, 2, '5'], [3, 3, '6']] as const) {
+      const t = typedInput(sh, row, col, text, undefined);
+      applyInput(sh, row, col, t.input!, t.fmt);
+      refs.push({ sheet: 'S', row, col });
+    }
+    applyCells(loaded, refs, (ref) => sh.get(ref.row, ref.col)!.v);
+    const out = new ExcelJS.Workbook();
+    await out.xlsx.load((await writeXlsx(loaded)).buffer as ArrayBuffer);
+    const o = out.worksheets[0];
+    expect([o.getCell('A1').value, o.getCell('C2').value]).toEqual(['001', '002']);
+    expect(o.getCell('B1').value).toMatchObject({ text: '鈴木', hyperlink: 'https://example.com/' });
+    expect(o.getCell('B2').value).toBe(5);
+    expect([o.getCell('C3').value, o.getCell('C3').numFmt ?? 'General']).toEqual([6, 'General']);
+    expect([...sh.links.keys()]).toEqual([Sheet.key(1, 2)]);
   });
 });

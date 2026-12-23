@@ -12,7 +12,7 @@ import { fixWorkbookNames } from './definedNames';
 import { readDrawings, writeDrawings } from './drawing';
 import { readBookValidations, writeValidations } from './validation';
 import { type KeptTables, readTables, restoreTables } from './tables';
-import { type KeptComments, readComments, restoreComments } from './comments';
+import { type KeptComments, noteTexts, readComments, restoreComments } from './comments';
 import { type KeptExternalLinks, readExternalLinks, restoreExternalLinks } from './externalLinks';
 import { type KeptChartsheets, readChartsheets, restoreChartsheets } from './chartsheets';
 import { PIVOT_MESSAGE, type KeptPivots, readPivots, restorePivots } from './pivots';
@@ -22,6 +22,8 @@ import { type Cell, type Value, Sheet, Workbook, addXlfn, isError } from './mode
 import { type CellStyle, type DefaultFont, diffStyle, readStyle, themeColors } from './style';
 import { findIssues, issueText, type Issue } from './readonlyParts';
 import { parseBorder } from './border';
+import { readNames } from './names';
+import { type KeptCondFmt, readCondFmt, restoreCondFmt } from './condFmt';
 
 export interface Loaded {
   wb: Workbook;
@@ -48,6 +50,8 @@ export interface Loaded {
   pivots?: KeptPivots;
   /** 元のファイルのスライサー・タイムラインの部品。ExcelJS が捨てるので、保存のときに書き戻す */
   slicers?: KeptSlicers;
+  /** 元のファイルの条件付き書式。ExcelJS が一部の種類を落とすので、保存のときに元の XML を書き戻す */
+  condFmt?: KeptCondFmt;
   /** 元のファイルのクエリ・接続の部品。ExcelJS が捨てるので、保存のときに書き戻す */
   queries?: KeptQueries;
 }
@@ -163,6 +167,8 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
     sh.merges = [...((ws.model as any).merges ?? [])];
     // 入力規則は validation.ts で .xlsx から直接読み書きする（ExcelJS は別シート参照のリストを落とすため、ExcelJS には書かせない）
     (ws as any).dataValidations.model = {};
+    // 条件付き書式も condFmt.ts で元の XML を書き戻す
+    (ws as any).conditionalFormattings = [];
     // 書式だけの空のセルも読むため、ExcelJS の行・セルの配列を直接たどる（eachCell の includeEmpty は空のセルを作ってしまう）
     ((ws as any)._rows as (ExcelJS.Row | undefined)[]).forEach((row) => {
       if (!row) return;
@@ -173,9 +179,17 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
         if (cell.isMerged && cell.master !== cell) return;
         const st = readCellStyle(cell, theme);
         if (st) sh.styles.set(Sheet.key(r, c), st);
-        if (cell.type === ExcelJS.ValueType.Null) return;
+        const link = (cell.value as { hyperlink?: unknown } | null)?.hyperlink;
+        if (typeof link === 'string' && link) sh.links.set(Sheet.key(r, c), link);
+        // 列全体に表示形式があるとき、「標準」のセルは標準と決めてあるものとして持つ
+        const colFmt = (ws.getColumn(c) as { numFmt?: string }).numFmt;
+        const fmt = cell.numFmt && cell.numFmt !== 'General' ? cell.numFmt : colFmt && colFmt !== 'General' ? 'General' : undefined;
+        if (cell.type === ExcelJS.ValueType.Null) {
+          // 空のセルの表示形式も読む（文字列にしてあるセルに 001 と打ったとき、文字のまま入れるため）
+          if (fmt) sh.set(r, c, { v: null, fmt });
+          return;
+        }
         const raw = cell.value as any;
-        const fmt = cell.numFmt && cell.numFmt !== 'General' ? cell.numFmt : undefined;
         const out: Cell = { v: fromExcelValue(raw) };
         if (raw && typeof raw === 'object' && typeof cell.formula === 'string' && cell.formula) out.f = cell.formula;
         if (fmt) out.fmt = fmt;
@@ -193,6 +207,16 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
       const h = ws.findRow(r)?.height;
       if (h && h > 0 && h !== defH) sh.rowHeights.set(r, Math.min(h, 409));
     }
+    // 非表示の行・列と、固定した行・列の数
+    for (let r = 1; r <= ws.rowCount; r++) if (ws.findRow(r)?.hidden) sh.hiddenRows.add(r);
+    for (let c = 1; c <= (ws.columns?.length ?? 0); c++) {
+      const col = ws.getColumn(c);
+      if (col.hidden) sh.hiddenCols.add(c);
+      const f = (col as { numFmt?: string }).numFmt;
+      if (f && f !== 'General') sh.colFmts.set(c, f);
+    }
+    const view = ws.views?.[0] as { state?: string; xSplit?: number; ySplit?: number } | undefined;
+    if (view?.state === 'frozen') sh.freeze = { rows: Math.max(0, Math.trunc(view.ySplit ?? 0)), cols: Math.max(0, Math.trunc(view.xSplit ?? 0)) };
     wb.sheets.push(sh);
   });
   dropDefaultFont(wb);
@@ -205,9 +229,23 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
   }
   const rules = await readBookValidations(bytes);
   for (const sh of wb.sheets) sh.validations = rules.get(sh.name) ?? [];
+  // 読めなくても開けるようにする（名前・構造化参照を使う数式が計算できないだけ）
+  Object.assign(wb, await readNames(bytes).catch(() => ({})));
+  // フィルター（シートとテーブル）の範囲にある隠れた行は、フィルターで隠れたものとして扱う
+  for (const sh of wb.sheets) {
+    if (!sh.hiddenRows.size) continue;
+    const af = book.getWorksheet(sh.name)?.autoFilter as string | { from: any; to: any } | null | undefined;
+    const row = (p: any) => Number(typeof p === 'string' ? /\d+/.exec(p)?.[0] : p?.row);
+    const areas = (wb.tables ?? []).filter((t) => t.sheet === sh.name).map((t) => [t.r1, t.r2]);
+    if (af) areas.push(typeof af === 'string' ? (af.match(/\d+/g) ?? []).map(Number) : [row(af.from), row(af.to)]);
+    for (const r of sh.hiddenRows) if (areas.some(([a, b]) => r > a && r <= (b ?? a))) sh.filteredRows.add(r);
+  }
   const names = zipEntryNames(bytes);
   const tables = names.some((n) => /^xl\/tables\//i.test(n)) ? await readTables(bytes) : undefined;
   const comments = names.some((n) => /^xl\/(comments|threadedComments\/)/i.test(n)) ? await readComments(bytes) : undefined;
+  if (comments) for (const sh of wb.sheets) sh.notes = noteTexts(comments, sh.name);
+  const cond = await readCondFmt(bytes, theme);
+  for (const sh of wb.sheets) sh.condRules = cond.rules.get(sh.name);
   // 部品の場所や有無ではなく workbook.xml の <externalReferences> で決める（部品が丸ごと無ければ broken）
   const externalLinks = await readExternalLinks(bytes);
   if (externalLinks) wb.externals = externalLinks.books;
@@ -238,7 +276,7 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
   // 調べられなかったら（壊れ気味の部品など）、箇所なしの今までの理由だけを出す
   const issues = old.length ? await findIssues(fileName, bytes).catch(() => []) : [];
   const reasons = [...issues.map(issueText), ...old.filter((r) => !issues.some((i) => i.message === r))];
-  return { wb, book, readOnlyReasons: reasons, issues, written: new Map(), tables, comments, externalLinks, chartsheets: chartsheets?.kept, pivots, slicers, queries };
+  return { wb, book, readOnlyReasons: reasons, issues, written: new Map(), tables, comments, condFmt: cond.kept, externalLinks, chartsheets: chartsheets?.kept, pivots, slicers, queries };
 }
 
 /**
@@ -349,7 +387,7 @@ function writeStyle(xc: ExcelJS.Cell, want: CellStyle | undefined, theme: string
     if (d.fill) style.fill = { type: 'pattern', pattern: 'solid', fgColor: argb(d.fill) as ExcelJS.Color };
     else delete style.fill;
   }
-  if ('h' in d || 'v' in d || 'wrap' in d) {
+  if ('h' in d || 'v' in d || 'wrap' in d || 'indent' in d) {
     const a: Partial<ExcelJS.Alignment> = { ...(xc.style?.alignment ?? {}) };
     if ('h' in d) {
       if (d.h) a.horizontal = d.h;
@@ -362,6 +400,10 @@ function writeStyle(xc: ExcelJS.Cell, want: CellStyle | undefined, theme: string
     if ('wrap' in d) {
       if (d.wrap) a.wrapText = true;
       else delete a.wrapText;
+    }
+    if ('indent' in d) {
+      if (d.indent) a.indent = d.indent;
+      else delete a.indent;
     }
     if (Object.keys(a).length) style.alignment = a;
     else delete style.alignment;
@@ -432,13 +474,19 @@ export function applyCells(loaded: Loaded, refs: Iterable<CellRef>, result: (ref
     if (added) written.set(key, want);
     if (!cell) {
       xc.value = null;
+      sh.links.delete(Sheet.key(ref.row, ref.col));
       continue;
     }
     if (cell.f) {
       xc.value = { formula: addXlfn(cell.f), result: toExcelValue(result(ref)) } as ExcelJS.CellFormulaValue;
     } else {
-      xc.value = toExcelValue(cell.v);
+      // 値が同じなら書かない（書式だけを変えたときに、文字ごとの書式やリンクを消さない）
+      const old = xc.value as { formula?: unknown; sharedFormula?: unknown; hyperlink?: string } | null;
+      const same = !(old && typeof old === 'object' && (old.formula || old.sharedFormula)) && fromExcelValue(old) === cell.v;
+      // 文字を書き換えても、付いているリンクは残す（Excel と同じ）
+      if (!same) xc.value = old && typeof old === 'object' && old.hyperlink && typeof cell.v === 'string' ? { ...(old as ExcelJS.CellHyperlinkValue), text: cell.v } : toExcelValue(cell.v);
     }
+    if (!(xc.value as { hyperlink?: string } | null)?.hyperlink) sh.links.delete(Sheet.key(ref.row, ref.col));
     // numFmt の setter は共有の style を書き換えて、同じ書式の他のセルにも移るので、丸ごと差し替える
     if (cell.fmt && xc.numFmt !== cell.fmt) xc.style = { ...xc.style, numFmt: cell.fmt };
   }
@@ -551,5 +599,6 @@ export async function writeXlsx(loaded: Loaded): Promise<Uint8Array> {
   const drawings = new Map(loaded.wb.sheets.map((sh) => [sh.name, { shapes: sh.shapes, kept: sh.keptDrawing }]));
   const withDrawings = await writeDrawings(withTables, drawings);
   const withValidations = await writeValidations(withDrawings, new Map(loaded.wb.sheets.map((sh) => [sh.name, sh.validations])));
-  return restoreQueries(await restoreSlicers(await restorePivots(withValidations, loaded.pivots), loaded.slicers), loaded.queries);
+  const withCond = await restoreCondFmt(withValidations, loaded.condFmt);
+  return restoreQueries(await restoreSlicers(await restorePivots(withCond, loaded.pivots), loaded.slicers), loaded.queries);
 }

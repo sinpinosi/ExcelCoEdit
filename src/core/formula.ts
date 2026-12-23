@@ -7,9 +7,12 @@
  */
 import FormulaParser from 'fast-formula-parser';
 import operators from 'fast-formula-parser/formulas/operators.js';
+import { nameToCol } from './addr';
 import { formatGeneral, formatNumber } from './format';
-import { type Cell, type Value, Sheet, Workbook, functionNames, isError, parseDate, parseNumber, stripXlfn } from './model';
+import { type Cell, type Value, Sheet, Workbook, functionNames, isError, mapOutsideStrings, parseDate, parseNumber, stripXlfn } from './model';
 import { externalize, parseExternalSheet } from './externalLinks';
+import { ALIASES, type Arg, type Helpers, findX, moreFunctions, percentile, modeOf, variance } from './functions';
+import { expandNames } from './names';
 
 const FormulaError: any = (FormulaParser as any).FormulaError;
 
@@ -47,13 +50,6 @@ export function toText(v: unknown): string {
 }
 
 /* ---------- 引数の扱い ---------- */
-
-interface Arg {
-  value: any;
-  isArray: boolean;
-  isRangeRef: boolean;
-  isCellRef: boolean;
-}
 
 const isFErr = (v: unknown) => v instanceof FormulaError;
 
@@ -245,8 +241,12 @@ function wrap(fn: (...args: Arg[]) => any) {
   };
 }
 
+const HELPERS: Helpers = { FE: FormulaError, isErr: isFErr, num, str, scalar, flat, grid, numbers, eq: lookupEq, wildcard: wildcardRe };
+
 export interface EvalHooks {
   onLink(url: string): void;
+  /** SUBTOTAL・FORMULATEXT など、参照先のセルそのものを見る関数のためのブック */
+  workbook?(): Workbook;
 }
 
 function customFunctions(hooks: EvalHooks): Record<string, (...a: Arg[]) => any> {
@@ -358,15 +358,15 @@ function customFunctions(hooks: EvalHooks): Record<string, (...a: Arg[]) => any>
       }
       return found < 0 ? FormulaError.NA : found + 1;
     },
-    XLOOKUP: (value, lookup, ret, ifNotFound) => {
+    XLOOKUP: (value, lookup, ret, ifNotFound, mode, search) => {
       const v = scalar(value);
       if (isFErr(v)) return v;
-      const xs = flat(lookup);
-      const i = xs.findIndex((x) => lookupEq(x, v));
-      if (i < 0) return ifNotFound === undefined ? FormulaError.NA : scalar(ifNotFound);
+      const opt = (a: Arg | undefined, def: number) => (a === undefined || a.omitted ? def : Math.trunc(num(scalar(a))));
+      const i = findX(HELPERS, v, flat(lookup), opt(mode, 0), opt(search, 1));
+      if (i < 0) return ifNotFound === undefined || ifNotFound.omitted ? FormulaError.NA : scalar(ifNotFound);
       const g = grid(ret);
       const vertical = grid(lookup).length > 1;
-      return vertical ? g[i]?.[0] : g[0]?.[i];
+      return (vertical ? g[i]?.[0] : g[0]?.[i]) ?? 0;
     },
     CHOOSE: (index, ...values) => {
       const i = Math.floor(num(scalar(index)));
@@ -407,32 +407,6 @@ function customFunctions(hooks: EvalHooks): Record<string, (...a: Arg[]) => any>
       if (typeof v === 'number') return v;
       return num(str(v).trim());
     },
-    SUBTOTAL: (fnum, ...args) => {
-      const n = Math.floor(num(scalar(fnum))) % 100;
-      const xs = numbers(args);
-      switch (n) {
-        case 1:
-          return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : FormulaError.DIV0;
-        case 2:
-          return xs.length;
-        case 3:
-          return fns.COUNTA(...args);
-        case 4:
-          return xs.length ? Math.max(...xs) : 0;
-        case 5:
-          return xs.length ? Math.min(...xs) : 0;
-        case 6:
-          return xs.reduce((a, b) => a * b, 1);
-        case 7:
-          return stdev(xs, true);
-        case 8:
-          return stdev(xs, false);
-        case 9:
-          return xs.reduce((a, b) => a + b, 0);
-        default:
-          return FormulaError.VALUE;
-      }
-    },
     'RANK.EQ': (value, range, order) => {
       const v = num(scalar(value));
       const xs = numbers([range]);
@@ -444,13 +418,226 @@ function customFunctions(hooks: EvalHooks): Record<string, (...a: Arg[]) => any>
   fns.RANK = fns['RANK.EQ'];
   fns.STDEV = fns['STDEV.S'];
   fns.STDEVP = fns['STDEV.P'];
+  Object.assign(fns, moreFunctions(HELPERS));
+  for (const [old, now] of Object.entries(ALIASES)) if (fns[now]) fns[old] = fns[now];
   const out: Record<string, (...a: Arg[]) => any> = {};
   for (const [k, f] of Object.entries(fns)) out[k] = wrap(f);
   return out;
 }
 
+/* ---------- 参照のまま受け取る関数（INDEX・OFFSET・INDIRECT・SUBTOTAL など） ---------- */
+
+/** 部品が渡す参照。1つのセルなら row・col、範囲なら from・to */
+interface RawRef {
+  sheet?: string;
+  row?: number;
+  col?: number;
+  from?: { row: number; col: number };
+  to?: { row: number; col: number };
+}
+
+function contextFunctions(hooks: EvalHooks): Record<string, (ctx: any, ...a: any[]) => any> {
+  const isRef = (a: any): a is { ref: RawRef } => !!a && typeof a === 'object' && !!a.ref;
+  const val = (ctx: any, a: any): any => {
+    const v = a == null ? a : ctx.utils.extractRefValue(a).val;
+    return Array.isArray(v) ? v[0]?.[0] : v;
+  };
+  const int = (ctx: any, a: any, def?: number): number => {
+    if (a == null) {
+      if (def === undefined) throw FormulaError.VALUE;
+      return def;
+    }
+    return Math.trunc(num(val(ctx, a)));
+  };
+  const rect = (ctx: any, a: any) => {
+    if (isFErr(a)) throw a;
+    if (!isRef(a)) throw FormulaError.VALUE;
+    const r = a.ref;
+    const f = r.from ?? { row: r.row!, col: r.col! };
+    const t = r.to ?? f;
+    return { sheet: r.sheet ?? (ctx.position.sheet as string), r1: f.row || 1, c1: f.col || 1, r2: t.row || 1048576, c2: t.col || 16384 };
+  };
+  const toRef = (sheet: string, r1: number, c1: number, r2: number, c2: number) => {
+    if (r1 < 1 || c1 < 1 || r2 > 1048576 || c2 > 16384) throw FormulaError.REF;
+    return r1 === r2 && c1 === c2 ? { ref: { sheet, row: r1, col: c1 } } : { ref: { sheet, from: { row: r1, col: c1 }, to: { row: r2, col: c2 } } };
+  };
+  const cellOf = (ctx: any, a: any) => {
+    const r = rect(ctx, a);
+    return hooks.workbook?.().sheet(r.sheet)?.get(r.r1, r.c1);
+  };
+
+  /** SUBTOTAL・AGGREGATE に渡す値。中にある SUBTOTAL・AGGREGATE のセル、隠した行、エラーを除く */
+  const collect = (ctx: any, args: any[], skip: { nested: boolean; hidden: boolean; errors: boolean }): any[] => {
+    const out: any[] = [];
+    for (const a of args) {
+      if (isFErr(a)) throw a;
+      if (!isRef(a)) {
+        const v = ctx.utils.extractRefValue(a).val;
+        out.push(...(Array.isArray(v) ? v.flat() : [v]));
+        continue;
+      }
+      const r = rect(ctx, a);
+      const sh = hooks.workbook?.().sheet(r.sheet);
+      const got = ctx.retrieveRef(a);
+      const g: any[][] = Array.isArray(got) ? got : [[got]];
+      g.forEach((line, i) =>
+        line.forEach((v, j) => {
+          const row = r.r1 + i;
+          if (skip.hidden && sh?.hiddenRows.has(row)) return;
+          if (skip.nested && /(^|[^A-Za-z0-9_.])(SUBTOTAL|AGGREGATE)\s*\(/i.test(sh?.get(row, r.c1 + j)?.f ?? '')) return;
+          out.push(v);
+        }),
+      );
+    }
+    const kept = skip.errors ? out.filter((v) => !isFErr(v)) : out;
+    return kept;
+  };
+  const total = (fn: number, vs: any[]): any => {
+    if (fn === 3) return vs.filter((v) => v != null).length;
+    if (fn === 2) return vs.filter((v) => typeof v === 'number').length;
+    const bad = vs.find(isFErr);
+    if (bad) throw bad;
+    const xs = vs.filter((v): v is number => typeof v === 'number');
+    const add = () => xs.reduce((a, b) => a + b, 0);
+    switch (fn) {
+      case 1:
+        return xs.length ? add() / xs.length : FormulaError.DIV0;
+      case 4:
+        return xs.length ? xs.reduce((a, b) => Math.max(a, b)) : 0;
+      case 5:
+        return xs.length ? xs.reduce((a, b) => Math.min(a, b)) : 0;
+      case 6:
+        return xs.length ? xs.reduce((a, b) => a * b, 1) : 0;
+      case 7:
+      case 8:
+        return Math.sqrt(variance(xs, fn === 7, FormulaError));
+      case 9:
+        return add();
+      case 10:
+      case 11:
+        return variance(xs, fn === 10, FormulaError);
+      case 12:
+        return median(xs);
+      case 13:
+        return modeOf(xs, FormulaError);
+      default:
+        throw FormulaError.VALUE;
+    }
+  };
+
+  const fns: Record<string, (ctx: any, ...a: any[]) => any> = {
+    INDEX: (ctx, range, rowArg, colArg, areaArg) => {
+      if (isFErr(range)) return range;
+      let src = range;
+      const area = int(ctx, areaArg, 1);
+      if (range?.refs) src = range.refs[area - 1];
+      if (!src || (!range?.refs && area !== 1)) throw FormulaError.REF;
+      let r = int(ctx, rowArg, 0);
+      let c = int(ctx, colArg, 0);
+      const box = isRef(src) ? rect(ctx, src) : null;
+      const arr: any[][] | null = box ? null : Array.isArray(src) ? src : [[src]];
+      const rows = box ? box.r2 - box.r1 + 1 : arr!.length;
+      const cols = box ? box.c2 - box.c1 + 1 : arr![0].length;
+      // 1行だけの範囲で番号が1つなら、列の番号（Excel と同じ）
+      if (colArg === undefined && rows === 1 && cols > 1) [r, c] = [1, r];
+      else if (colArg === undefined && cols === 1) c = 1;
+      if (r < 0 || c < 0) throw FormulaError.VALUE;
+      if (r > rows || c > cols) throw FormulaError.REF;
+      if (box) return toRef(box.sheet, r ? box.r1 + r - 1 : box.r1, c ? box.c1 + c - 1 : box.c1, r ? box.r1 + r - 1 : box.r2, c ? box.c1 + c - 1 : box.c2);
+      if (r && c) return arr![r - 1][c - 1] ?? 0;
+      return arr!.filter((_, i) => !r || i === r - 1).map((l) => (c ? [l[c - 1]] : l));
+    },
+    OFFSET: (ctx, base, dr, dc, height, width) => {
+      const b = rect(ctx, base);
+      let r1 = b.r1 + int(ctx, dr, 0);
+      let c1 = b.c1 + int(ctx, dc, 0);
+      const hh = int(ctx, height, b.r2 - b.r1 + 1);
+      const ww = int(ctx, width, b.c2 - b.c1 + 1);
+      if (!hh || !ww) throw FormulaError.REF;
+      if (hh < 0) r1 += hh + 1;
+      if (ww < 0) c1 += ww + 1;
+      return toRef(b.sheet, r1, c1, r1 + Math.abs(hh) - 1, c1 + Math.abs(ww) - 1);
+    },
+    INDIRECT: (ctx, text, a1) => {
+      let t = str(val(ctx, text)).trim();
+      const wb = hooks.workbook?.();
+      const here = wb?.sheet(ctx.position.sheet);
+      if (wb && here) t = expandNames(wb, t, here, ctx.position.row, ctx.position.col);
+      const m = /^(?:'((?:[^']|'')+)'!|([^'!]+)!)?([^!]+)$/.exec(t);
+      if (!m) throw FormulaError.REF;
+      const sheet = m[1]?.replace(/''/g, "'") ?? m[2] ?? ctx.position.sheet;
+      if (!wb?.sheet(sheet)) throw FormulaError.REF;
+      const old = a1 != null && num(val(ctx, a1)) === 0;
+      const one = (s: string): [number | null, number | null] => {
+        if (old) {
+          const q = /^R(?:(\d+)|\[(-?\d+)\])?C(?:(\d+)|\[(-?\d+)\])?$/i.exec(s);
+          if (!q) throw FormulaError.REF;
+          return [q[1] ? Number(q[1]) : ctx.position.row + Number(q[2] ?? 0), q[3] ? Number(q[3]) : ctx.position.col + Number(q[4] ?? 0)];
+        }
+        const q = /^\$?([A-Z]{1,3})?\$?(\d{1,7})?$/i.exec(s);
+        if (!q || (!q[1] && !q[2])) throw FormulaError.REF;
+        return [q[2] ? Number(q[2]) : null, q[1] ? nameToCol(q[1]) : null];
+      };
+      const ends = m[3].split(':').map((s) => one(s.trim()));
+      if (ends.length > 2) throw FormulaError.REF;
+      const [p, q] = [ends[0], ends[1] ?? ends[0]];
+      if (ends.length === 1 && (p[0] === null || p[1] === null)) throw FormulaError.REF;
+      if ((p[0] === null) !== (q[0] === null) || (p[1] === null) !== (q[1] === null)) throw FormulaError.REF;
+      const [r1, r2] = p[0] === null ? [1, 1048576] : [Math.min(p[0], q[0]!), Math.max(p[0], q[0]!)];
+      const [c1, c2] = p[1] === null ? [1, 16384] : [Math.min(p[1], q[1]!), Math.max(p[1], q[1]!)];
+      return toRef(sheet, r1, c1, r2, c2);
+    },
+    SUBTOTAL: (ctx, fnum, ...args) => {
+      const f = int(ctx, fnum);
+      const n = f > 100 ? f - 100 : f;
+      if (n < 1 || n > 11) throw FormulaError.VALUE;
+      return total(n, collect(ctx, args, { nested: true, hidden: f > 100, errors: false }));
+    },
+    AGGREGATE: (ctx, fnum, option, ...args) => {
+      const n = int(ctx, fnum);
+      const o = int(ctx, option, 0);
+      if (n < 1 || n > 19 || o < 0 || o > 7) throw FormulaError.VALUE;
+      const skip = { nested: o <= 3, hidden: o % 2 === 1, errors: [2, 3, 6, 7].includes(o) };
+      if (n <= 13) return total(n, collect(ctx, args, skip));
+      const k = num(val(ctx, args[1]));
+      const vs = collect(ctx, [args[0]], skip);
+      const bad = vs.find(isFErr);
+      if (bad) throw bad;
+      const xs = vs.filter((v): v is number => typeof v === 'number').sort((a, b) => a - b);
+      if (n <= 15) {
+        const i = Math.ceil(k);
+        if (i < 1 || i > xs.length) throw FormulaError.NUM;
+        return n === 14 ? xs[xs.length - i] : xs[i - 1];
+      }
+      return percentile(xs, n === 16 || n === 18 ? k : Math.trunc(k) / 4, n === 16 || n === 17, FormulaError);
+    },
+    FORMULATEXT: (ctx, a) => {
+      const f = cellOf(ctx, a)?.f;
+      return f ? '=' + stripXlfn(f) : FormulaError.NA;
+    },
+    ISFORMULA: (ctx, a) => !!cellOf(ctx, a)?.f,
+    SHEET: (ctx, a) => {
+      const name = a == null ? ctx.position.sheet : isRef(a) ? rect(ctx, a).sheet : str(val(ctx, a));
+      const i = hooks.workbook?.().sheets.findIndex((s) => s.name.toLowerCase() === String(name).toLowerCase()) ?? -1;
+      return i < 0 ? FormulaError.NA : i + 1;
+    },
+    SHEETS: (_ctx, a) => (a == null ? (hooks.workbook?.().sheets.length ?? 1) : 1),
+  };
+  const out: Record<string, (ctx: any, ...a: any[]) => any> = {};
+  for (const [k, f] of Object.entries(fns))
+    out[k] = (...a) => {
+      try {
+        return f(...(a as [any, ...any[]]));
+      } catch (e) {
+        if (isFErr(e)) return e;
+        throw e;
+      }
+    };
+  return out;
+}
+
 /** 自前で用意した関数の名前 */
-export const CUSTOM_FUNCTIONS = Object.keys(customFunctions({ onLink() {} }));
+export const CUSTOM_FUNCTIONS = [...Object.keys(customFunctions({ onLink() {} })), ...Object.keys(contextFunctions({ onLink() {} }))];
 
 /* ---------- 対応している関数の一覧 ---------- */
 
@@ -466,6 +653,8 @@ export function supportedFunctions(): Set<string> {
   }
   for (const name of Object.keys(p.functionsNeedContext ?? {})) set.add(name);
   for (const name of CUSTOM_FUNCTIONS) set.add(name);
+  for (const [old, now] of Object.entries(ALIASES)) if (set.has(now)) set.add(old);
+  set.add('NORMSDIST');
   supportedCache = set;
   return set;
 }
@@ -525,6 +714,10 @@ const cellKey = (sheet: Sheet, row: number, col: number) => `${sheet.name} ${row
  * そこで、計算の前に DepParser で参照先を調べ、参照先の数式を先に計算してキャッシュに入れておく。
  * 参照先をたどるのは再帰でなくループなので、数千行の連鎖（A2=A1+1 …）でもスタックが溢れない。
  */
+/** 番地だけを使い、そこのセルの値を読まない引数（=ROW(A1) を A1 に書いても循環ではない） */
+const ADDR_ONLY =
+  /\b(OFFSET|ROWS?|COLUMNS?|ISFORMULA|FORMULATEXT|SHEET|ISREF)\s*\(\s*(?:(?:'(?:[^']|'')+'|[^\s'"!:()+\-*/^&=<>,;{}[\]%]+)!)?[A-Z]{1,3}\d+(?::[A-Z]{1,3}\d+)?(?=\s*[,)])/gi;
+
 export class Engine {
   private cache = new Map<string, Evaluated>();
   private parser: any;
@@ -533,6 +726,8 @@ export class Engine {
   private circularHit = false;
   /** 他のブックの控えが無いシートを参照した（保存されていた値を出す） */
   private externalMiss = false;
+  /** 計算して初めて分かった参照先（INDIRECT・OFFSET など）で、まだ計算していない数式 */
+  private needed = new Map<string, Node>();
 
   constructor(private wb: Workbook) {
     /** 他のブックのシートの控え。控えが無ければ undefined（externalMiss を立てる） */
@@ -549,9 +744,17 @@ export class Engine {
       if (!cell.f) return toParserValue(cell.v);
       const hit = this.cache.get(cellKey(sh, r, c));
       if (hit) return toParserValue(hit.value);
-      // 先に計算できなかった＝循環している
+      // 先に計算できなかった。参照先を計算してからやり直す（それでも駄目なら循環している）
       this.circularHit = true;
+      const key = cellKey(sh, r, c);
+      this.needed.set(key, { sheet: sh, row: r, col: c, cell, key, i: 0 });
       return FormulaError.REF;
+    };
+    const hooks: EvalHooks = {
+      onLink: (url) => {
+        this.link = url;
+      },
+      workbook: () => this.wb,
     };
     this.parser = new (FormulaParser as any)({
       onCell: (ref: { sheet: string; row: number; col: number }) => {
@@ -584,10 +787,16 @@ export class Engine {
         }
         const sh = this.wb.sheet(ref.sheet);
         if (!sh) return FormulaError.REF;
-        // A:A のような列全体の指定は、使っている範囲まで縮める
-        const toRow = Math.max(ref.from.row, Math.min(ref.to.row, sh.maxRow));
-        const toCol = Math.max(ref.from.col, Math.min(ref.to.col, sh.maxCol));
-        const out: any[][] = [];
+        // A:A のような列全体の指定と、とても広い範囲は、使っている範囲まで縮める（ほかは COUNTBLANK・VLOOKUP などのため形を保つ）
+        const usedRow = Math.max(ref.from.row, Math.min(ref.to.row, sh.maxRow));
+        const usedCol = Math.max(ref.from.col, Math.min(ref.to.col, sh.maxCol));
+        const width = ref.to.col - ref.from.col + 1;
+        const toRow = ref.to.row >= 1048576 || (ref.to.row - ref.from.row + 1) * width > 100000 ? usedRow : ref.to.row;
+        const toCol = ref.to.col >= 16384 || (toRow - ref.from.row + 1) * width > 1000000 ? usedCol : ref.to.col;
+        const out: any[][] & { openRow?: boolean; openCol?: boolean } = [];
+        // 縮めたことを VLOOKUP・HLOOKUP に知らせる（縮めた外の行・列は空であって、範囲の外ではない）
+        if (toRow !== ref.to.row) out.openRow = true;
+        if (toCol !== ref.to.col) out.openCol = true;
         for (let r = ref.from.row; r <= toRow; r++) {
           const row: any[] = [];
           for (let c = ref.from.col; c <= toCol; c++) row.push(read(sh, r, c));
@@ -595,12 +804,15 @@ export class Engine {
         }
         return out;
       },
-      functions: customFunctions({
-        onLink: (url) => {
-          this.link = url;
-        },
-      }),
+      functions: customFunctions(hooks),
+      functionsNeedContext: contextFunctions(hooks),
     });
+    const fns = this.parser.functions;
+    for (const [old, now] of Object.entries(ALIASES)) if (!CUSTOM_FUNCTIONS.includes(old) && fns[now]) fns[old] = fns[now];
+    fns.NORMSDIST = (z: Arg) => fns['NORM.S.DIST'](z, { value: true, isArray: false, isRangeRef: false, isCellRef: false });
+    // 参照のまま受け取る関数には、値に直さずに渡す
+    this.parser.funsNeedContextAndNoDataRetrieve.push(...Object.keys(contextFunctions(hooks)));
+    this.parser.funsPreserveRef = this.parser.funsPreserveRef.filter((n: string) => !CUSTOM_FUNCTIONS.includes(n));
     // 部品は SUMIF・AVERAGEIF・CHOOSE・IF を特別扱いし、上書きした関数に違う形の引数を渡すので外す
     const own = ['SUMIF', 'AVERAGEIF', 'CHOOSE', 'IF'];
     this.parser.funsNeedContextAndNoDataRetrieve = this.parser.funsNeedContextAndNoDataRetrieve.filter((n: string) => !own.includes(n));
@@ -649,7 +861,14 @@ export class Engine {
         break;
       }
       if (pushed) continue;
+      this.needed.clear();
       const res = t.circular ? { value: { error: '#REF!' }, circular: true } : this.compute(t);
+      // 計算して初めて分かった参照先があれば、それを先に計算してからこのセルをやり直す
+      const more = t.circular ? [] : [...this.needed.values()].filter((n) => !t.deps!.some((d) => d.key === n.key));
+      if (more.length) {
+        t.deps.push(...more);
+        continue;
+      }
       path.pop();
       onPath.delete(t.key);
       if (t === root) {
@@ -660,13 +879,19 @@ export class Engine {
     return rootResult;
   }
 
+  /** 名前と構造化参照を普通の参照に直した数式 */
+  private plain(t: Node): string {
+    // $ は計算には要らない。部品は $A:$A・$1:$2 を読み違えるので外す
+    return mapOutsideStrings(expandNames(this.wb, stripXlfn(t.cell.f!), t.sheet, t.row, t.col), (s) => s.replace(/\$(?=[A-Za-z0-9])/g, ''));
+  }
+
   /** 数式が参照しているセルのうち、数式が入っているもの */
   private formulaDeps(t: Node): Node[] {
-    const { formula, unresolved } = externalize(stripXlfn(t.cell.f!));
+    const { formula, unresolved } = externalize(this.plain(t));
     if (unresolved || unsupportedIn(formula).length) return [];
     let refs: Ref[];
     try {
-      refs = this.depParser.parse(formula, { sheet: t.sheet.name, row: t.row, col: t.col });
+      refs = this.depParser.parse(formula.replace(ADDR_ONLY, '$1(0'), { sheet: t.sheet.name, row: t.row, col: t.col });
     } catch {
       return [];
     }
@@ -706,7 +931,7 @@ export class Engine {
   }
 
   private compute(t: Node): Evaluated {
-    const { formula, unresolved } = externalize(stripXlfn(t.cell.f!));
+    const { formula, unresolved } = externalize(this.plain(t));
     const unsupported = unsupportedIn(formula);
     if (unsupported.length) return { value: t.cell.v, unsupported };
     // 他のブックの控えから引けない形（[1]!名前など）は、保存されていた値
@@ -723,7 +948,8 @@ export class Engine {
       if (this.circularHit) return { value: { error: '#REF!' }, circular: true };
       return { value, link: this.link };
     } catch (e: any) {
-      if (isFErr(e)) return { value: { error: e.error ?? '#ERROR!' } };
+      // 部品の #ERROR!（知らない名前・読めない式）は Excel に無いエラーなので、#NAME? にする
+      if (isFErr(e)) return { value: { error: e.error && e.error !== '#ERROR!' ? e.error : '#NAME?' } };
       return { value: { error: '#NAME?' } };
     }
   }

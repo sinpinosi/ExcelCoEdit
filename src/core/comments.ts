@@ -7,7 +7,9 @@
  * 行・列の挿入・削除はメモのあるシートでは断っている（structure.ts）ので、セルの位置がずれることは無い
  */
 import JSZip from 'jszip';
-import { parseXml, relsPathOf, sheetPaths } from './drawing';
+import { nameToCol } from './addr';
+import { type XNode, parseXml, relsPathOf, sheetPaths } from './drawing';
+import { Sheet } from './model';
 import { CtEditor, type Part, capture, escAttr, isType, place, rawRels, readCt, relTag, relative, relsXml, resolve } from './parts';
 
 const NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -150,4 +152,30 @@ export async function restoreComments(bytes: Uint8Array, kept: KeptComments | un
   }
   zip.file('[Content_Types].xml', ct.xml);
   return new Uint8Array(await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' }));
+}
+
+/** シートのメモの文字（Sheet.key → 文字）。スレッド形式のコメントは、返信を続けて並べる */
+export function noteTexts(kept: KeptComments, sheet: string): Map<number, string> {
+  const out = new Map<number, string>();
+  const threads = new Map<number, string>();
+  const at = (ref: string | undefined) => {
+    const m = /^([A-Z]{1,3})(\d{1,7})$/i.exec(ref ?? '');
+    return m ? Sheet.key(Number(m[2]), nameToCol(m[1])) : null;
+  };
+  const text = (n: XNode): string => (n.local === 't' || n.local === 'text' ? n.text : '') + n.children.filter((c) => c.local !== 'rPh').map(text).join('');
+  const find = (n: XNode, local: string): XNode[] => (n.local === local ? [n] : n.children.flatMap((c) => find(c, local)));
+  for (const { type, part, legacy } of kept.sheets.get(sheet) ?? []) {
+    if (legacy) continue;
+    const thread = isType(type, 'threadedComment');
+    const root = parseXml(new TextDecoder().decode(part.data));
+    for (const n of find(root, thread ? 'threadedComment' : 'comment')) {
+      const k = at(n.attrs.ref);
+      if (k === null) continue;
+      const t = text(n).trim();
+      if (!thread) out.set(k, t);
+      else threads.set(k, threads.has(k) ? `${threads.get(k)}\n― ${t}` : t);
+    }
+  }
+  for (const [k, t] of threads) out.set(k, t);
+  return out;
 }

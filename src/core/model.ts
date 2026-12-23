@@ -5,6 +5,9 @@
 import type { KeptDrawing, Shape } from './drawing';
 import type { PivotRange } from './pivots';
 import { dateToSerial } from './format';
+import { XLFN_NAMES } from './functions';
+import type { CondRule } from './condFmt';
+import type { DefinedName, TableInfo } from './names';
 import type { Validation } from './validation';
 import { type CellStyle, type DefaultFont, type StylePatch, BASE_FONT, patchStyle } from './style';
 
@@ -44,6 +47,20 @@ export class Sheet {
   validations: Validation[] = [];
   /** ピボットテーブルの範囲（中のセルは編集させない） */
   pivots?: PivotRange[];
+  /** 条件付き書式（優先順位の順。画面に出すだけで、ツールでは変えない） */
+  condRules?: CondRule[];
+  /** 非表示の行・列と、固定した行・列の数（ファイルの設定。ツールでは変えない） */
+  hiddenRows = new Set<number>();
+  hiddenCols = new Set<number>();
+  /** hiddenRows のうち、Excel のフィルターで隠れている行（まとめた操作で触らない） */
+  filteredRows = new Set<number>();
+  /** 列全体に付いた表示形式（値の無いセルに打ったときに使う） */
+  colFmts = new Map<number, string>();
+  freeze?: { rows: number; cols: number };
+  /** メモの文字（Sheet.key → 文字） */
+  notes?: Map<number, string>;
+  /** セルに付いたリンク（HYPERLINK 関数ではないもの。Sheet.key → リンク先） */
+  links = new Map<number, string>();
   maxRow = 0;
   maxCol = 0;
   hidden = false;
@@ -51,6 +68,9 @@ export class Sheet {
 
   static key(row: number, col: number) {
     return row * ROW_SHIFT + col;
+  }
+  static at(key: number) {
+    return { row: Math.floor(key / ROW_SHIFT), col: key % ROW_SHIFT };
   }
   get(row: number, col: number): Cell | undefined {
     return this.cells.get(Sheet.key(row, col));
@@ -64,6 +84,15 @@ export class Sheet {
     this.cells.set(k, cell);
     if (row > this.maxRow) this.maxRow = row;
     if (col > this.maxCol) this.maxCol = col;
+  }
+  /** セルの表示形式：セル自身 → 列全体 → 標準（undefined）。「標準」と決めてあるセルは 'General' を持つ */
+  fmt(row: number, col: number): string | undefined {
+    return this.get(row, col)?.fmt ?? this.colFmts.get(col);
+  }
+  /** 写す元として見たセル：ファイルに無いセルでも、列全体の表示形式があれば持たせる */
+  source(row: number, col: number): Cell | undefined {
+    const fmt = this.colFmts.get(col);
+    return this.get(row, col) ?? (fmt ? { v: null, fmt } : undefined);
   }
   style(row: number, col: number): CellStyle | undefined {
     return this.styles.get(Sheet.key(row, col));
@@ -150,6 +179,9 @@ export class Workbook {
   sheets: Sheet[] = [];
   /** 他のブック（数式の [1] の番号）→ シート名の小文字 → 値の控え */
   externals?: Map<number, Map<string, ExternalSheet>>;
+  /** 名前の定義と、テーブルの範囲・列名（数式の計算に使う） */
+  names?: DefinedName[];
+  tables?: TableInfo[];
   /** ブックの既定のフォント（一番多く使われているもの） */
   defaultFont: DefaultFont = { ...BASE_FONT };
   sheet(name: string): Sheet | undefined {
@@ -210,6 +242,9 @@ export function parseTime(s: string): number | null {
   return (h * 3600 + mi * 60 + se) / 86400;
 }
 
+/** 打つとエラー値になる文字（Excel と同じ） */
+const ERROR_TEXT = ['#N/A', '#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#NUM!', '#NULL!'];
+
 /** セルに打ち込んだ文字列を、Excel と同じように数式・数値・真偽値・日付・文字列に振り分ける */
 export function parseInput(raw: string, thisYear?: number): Parsed {
   if (raw === '') return { v: null };
@@ -218,6 +253,8 @@ export function parseInput(raw: string, thisYear?: number): Parsed {
   const t = raw.trim();
   if (/^true$/i.test(t)) return { v: true };
   if (/^false$/i.test(t)) return { v: false };
+  const er = ERROR_TEXT.find((x) => x === t.toUpperCase());
+  if (er) return { v: { error: er } };
   const half = toHalfWidth(t);
   const n = parseNumber(half);
   if (n !== null) return { v: n, fmt: /\d,\d{3}/.test(half) ? '#,##0' : undefined };
@@ -240,7 +277,10 @@ export function parseInput(raw: string, thisYear?: number): Parsed {
 
 /** 数値のセルを数式バーで yyyy/m/d として出すか（日付の書式。時刻だけの書式は除く） */
 export function inputAsDate(cell: Cell): boolean {
-  return typeof cell.v === 'number' && !cell.f && !!cell.fmt && /[ymd]/i.test(cell.fmt.replace(/"[^"]*"/g, '')) && !/^\[?h/i.test(cell.fmt);
+  if (typeof cell.v !== 'number' || cell.f || !cell.fmt || /^\[?h/i.test(cell.fmt)) return false;
+  // "…" と [Red] のような指定、\d のような1文字の飾りは、日付の y・m・d ではない
+  const bare = cell.fmt.replace(/"[^"]*"|\[[^\]]*\]|[\\_*]./g, '');
+  return /[yd]/i.test(bare) || (/m/i.test(bare) && !/[hs]/i.test(bare));
 }
 
 /** 数式バー・入力欄に出す文字列（parseInput の逆） */
@@ -256,9 +296,9 @@ export function cellToInput(cell: Cell | undefined, fmtDate?: (serial: number, f
     if (cell.fmt && /%/.test(cell.fmt)) return String(Number((v * 100).toPrecision(15))) + '%';
     return String(Number(v.toPrecision(15)));
   }
-  // 数値や日付に見える文字列は ' を付けて文字列のまま残す
+  // 数値や日付に見える文字列と、' で始まる文字列は、' を付けて文字列のまま残す
   const p = parseInput(v);
-  return typeof p.v === 'string' && !p.f ? v : "'" + v;
+  return typeof p.v === 'string' && !p.f && !v.startsWith("'") ? v : "'" + v;
 }
 
 /** ファイルの数式に付く _xlfn. / _xlws. を外す */
@@ -267,29 +307,42 @@ export function stripXlfn(f: string): string {
 }
 
 /** Excel 2010 より後に入った関数は、ファイルに書くとき _xlfn. を付けないと Excel が #NAME? にする */
-const XLFN = [
-  'IFS', 'SWITCH', 'XLOOKUP', 'XMATCH', 'TEXTJOIN', 'CONCAT', 'MAXIFS', 'MINIFS', 'IFNA', 'DAYS',
-  'FILTER', 'UNIQUE', 'SORT', 'SEQUENCE', 'STDEV.S', 'STDEV.P', 'RANK.EQ', 'RANK.AVG', 'ISOWEEKNUM',
-];
+const XLFN = new Set([...XLFN_NAMES, 'FILTER', 'SORT']);
 export function addXlfn(f: string): string {
   const stripped = stripXlfn(f);
   return mapOutsideStrings(stripped, (part) =>
     part.replace(/(^|[^A-Za-z0-9_.])([A-Za-z][A-Za-z0-9.]*)\s*\(/g, (m, pre: string, name: string) => {
       const up = name.toUpperCase();
-      if (!XLFN.includes(up)) return m;
+      // JIS は画面だけの名前で、ファイルでは DBCS（JIS のまま書くと Excel で #NAME? になる）
+      if (up === 'JIS') return `${pre}DBCS(`;
+      if (!XLFN.has(up)) return m;
       const prefix = up === 'FILTER' || up === 'SORT' ? '_xlfn._xlws.' : '_xlfn.';
       return `${pre}${prefix}${up}(`;
     }),
   );
 }
 
-/** 数式の "..." と '...' の外側だけに置換をかける */
+/** 数式の "..." と '...' と [...]（構造化参照の列名・他のブックの番号）の外側だけに置換をかける */
 export function mapOutsideStrings(f: string, fn: (part: string) => string): string {
   let out = '';
   let buf = '';
   let i = 0;
   while (i < f.length) {
     const ch = f[i];
+    if (ch === '[') {
+      out += fn(buf);
+      buf = '';
+      let depth = 0;
+      let j = i;
+      for (; j < f.length; j++) {
+        if (f[j] === "'") j++;
+        else if (f[j] === '[') depth++;
+        else if (f[j] === ']' && --depth === 0) break;
+      }
+      out += f.slice(i, j + 1);
+      i = j + 1;
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       out += fn(buf);
       buf = '';

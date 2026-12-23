@@ -33,11 +33,13 @@ import {
   type ShapeChange,
   type StructRec,
   STRUCT_MOVED,
+  applyFmt,
   applyInput,
   parseStructs,
   plainOp,
   putShape,
   validPos,
+  typedInput,
 } from './session';
 import { type StructOp, StructError, applyStruct, isStructOp, parseRange as parseRect, rangeText, shiftCell, shiftInput, shiftLine, shiftRect, shiftRule, shiftShape } from './structure';
 import { type CellStyle, type StylePatch, patchStyle, sameStyle } from './style';
@@ -349,11 +351,14 @@ export class MergeSession extends Session {
     const base = prev ? prev.base : cellToInput(before);
     const baseFmt = prev ? prev.baseFmt : before?.fmt;
     const baseStyle = prev ? prev.baseStyle : sh.style(p.row, p.col);
-    if (input !== undefined) applyInput(sh, p.row, p.col, input, fmt);
+    const typed = typedInput(sh, p.row, p.col, input, fmt);
+    if (typed.input !== undefined) applyInput(sh, p.row, p.col, typed.input, typed.fmt);
+    else if (typed.fmt !== undefined) applyFmt(sh, p.row, p.col, typed.fmt);
     if (style) sh.patchStyle(p.row, p.col, style, this.loaded.wb.defaultFont);
-    // 元の入力・表示形式・書式に戻したら、変更なしとして扱う
+    // 元の入力・表示形式・書式に戻したら、変更なしとして扱う（標準と決めたセルと、指定の無いセルは同じ）
+    const same = (f: string | undefined) => f ?? sh.colFmts.get(p.col) ?? 'General';
     const now = sh.get(p.row, p.col);
-    if (cellToInput(now) === base && now?.fmt === baseFmt && sameStyle(sh.style(p.row, p.col), baseStyle)) this.edits.delete(k);
+    if (cellToInput(now) === base && same(now?.fmt) === same(baseFmt) && sameStyle(sh.style(p.row, p.col), baseStyle)) this.edits.delete(k);
     else this.edits.set(k, { pos: p, base, baseFmt, baseStyle });
     return p;
   }
@@ -548,10 +553,11 @@ export class MergeSession extends Session {
    * drop・styleOnly のセルは値を相手のままにする。書式はどれも項目ごとに3方向で合わせる（シートが無くなったセルは捨てる）。
    * 基準は新しい .xlsx に進める。戻り値は、相手の変更で値か書式が変わったセルの数
    */
-  private rebase(next: Awaited<ReturnType<typeof readXlsx>>, file: { bytes: Uint8Array }, keep: Change[], drop: Change[], styleOnly: Change[] = []): number {
+  private rebase(next: Awaited<ReturnType<typeof readXlsx>>, file: { bytes: Uint8Array }, keep: Change[], drop: Change[], styleOnly: Change[] = [], fmtOnly: Change[] = []): number {
     const old = this.loaded.wb;
     const pulled = changedCells(old, next.wb, new Set(this.edits.keys())).length;
     const keepSet = new Set(keep);
+    const fmtSet = new Set(fmtOnly);
     // 相手がピボットテーブルを作った・広げた所には、自分の変更を書かない（ピボットの中は Excel でしか変えられない）
     let blocked: string | undefined;
     const pivotAt = (ns: Sheet, r: { r1: number; c1: number; r2: number; c2: number }) => {
@@ -559,7 +565,7 @@ export class MergeSession extends Session {
       if (p) blocked ??= pivotEditMessage(p.name);
       return !!p;
     };
-    for (const c of [...keep, ...drop, ...styleOnly]) {
+    for (const c of [...keep, ...drop, ...styleOnly, ...fmtOnly]) {
       const ns = next.wb.sheet(c.pos.sheet);
       const e = this.edits.get(c.key);
       const { row, col } = c.pos;
@@ -576,6 +582,10 @@ export class MergeSession extends Session {
         // これからは新しい .xlsx が基準（その後で相手がまた変えたら、そこからの差で比べる）。
         // 表示形式は手元に置いたものを基準にする（相手の値に戻したときに、表示形式の違いだけで未保存に残らないように）
         this.edits.set(c.key, { pos, base: c.theirs, baseFmt: placed?.fmt, baseStyle: c.theirsStyle });
+      } else if (fmtSet.has(c) && (c.mineFmt ?? 'General') !== (c.theirsFmt ?? 'General')) {
+        // 値は相手のまま、自分の表示形式を書く
+        applyFmt(ns, row, col, c.mineFmt ?? 'General');
+        this.edits.set(c.key, { pos, base: c.theirs, baseFmt: c.theirsFmt, baseStyle: c.theirsStyle });
       } else if (!sameStyle(style, c.theirsStyle)) {
         // 値は相手のまま、自分の書式だけを書く
         this.edits.set(c.key, { pos, base: c.theirs, baseFmt: c.theirsFmt, baseStyle: c.theirsStyle });
@@ -744,7 +754,7 @@ export class MergeSession extends Session {
             } else {
               // シートが無くなったセルは書けない（件数を知らせる）
               lost += plan.dropMine.filter((c) => c.theirs === null).length;
-              pulled += this.rebase(next, cur, plan.keepMine, plan.dropMine, plan.styleOnly);
+              pulled += this.rebase(next, cur, plan.keepMine, plan.dropMine, plan.styleOnly, plan.fmtOnly);
               // 相手と同じ値だったなどで、書くものが無くなった
               if (!this.unsavedTotal) {
                 this.needsMerge = false;
