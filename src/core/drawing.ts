@@ -354,8 +354,8 @@ function resolvePath(base: string, target: string): string {
   return parts.join('/');
 }
 export const relsPathOf = (part: string) => {
-  const i = part.lastIndexOf('/');
-  return `${part.slice(0, i)}/_rels/${part.slice(i + 1)}.rels`;
+  const i = part.lastIndexOf('/') + 1;
+  return `${part.slice(0, i)}_rels/${part.slice(i)}.rels`;
 };
 
 export async function readRels(zip: JSZip, part: string): Promise<{ id: string; type: string; target: string; path: string }[]> {
@@ -432,7 +432,7 @@ export async function readDrawings(bytes: Uint8Array, theme: string[]): Promise<
         else {
           ct ??= await readCt(zip);
           // 別の図形・別のシートと同じ部品を指していても、それぞれに写しを持つ（書き戻しで別の名前に置く）
-          const part = await capture(zip, resolvePath(rel.path, r.target), ct, new Set());
+          const part = await capture(zip, resolvePath(rel.path, r.target), ct, new Map());
           if (part) parts[r.id] = { type: r.type, part };
           else readOnly.add(LINKED_SHAPE_MESSAGE);
         }

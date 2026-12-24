@@ -7,7 +7,7 @@
 import JSZip from 'jszip';
 
 const ENT: Record<string, string> = { apos: "'", quot: '"', lt: '<', gt: '>', amp: '&' };
-const decode = (s: string) =>
+export const decodeEntities = (s: string) =>
   s.replace(/&(?:(apos|quot|lt|gt|amp)|#(\d+)|#x([0-9a-fA-F]+));/g, (_, e: string, d: string, h: string) =>
     e ? ENT[e] : String.fromCodePoint(d ? Number(d) : parseInt(h, 16)),
   );
@@ -34,7 +34,7 @@ const fixPrintArea = (ref: string) =>
  * @param filters シートの並び順の番号 → そのシートの autoFilter の範囲（A1:B3 の形）
  */
 export function fixDefinedNames(xml: string, filters: Map<number, string> = new Map()): string {
-  const sheets = [...xml.matchAll(/<sheet\b[^>]*?\sname="([^"]*)"/g)].map((m) => decode(m[1]));
+  const sheets = [...xml.matchAll(/<sheet\b[^>]*?\sname="([^"]*)"/g)].map((m) => decodeEntities(m[1]));
   const done = new Set<number>();
   let out = xml.replace(/<definedName\b([^>]*)>([^<]*)<\/definedName>/g, (m, attrs: string, body: string) => {
     const name = /\sname="([^"]*)"/.exec(attrs)?.[1];
@@ -44,14 +44,14 @@ export function fixDefinedNames(xml: string, filters: Map<number, string> = new 
         done.add(Number(local[1]));
         return m;
       }
-      const sheet = refSheet(decode(body));
+      const sheet = refSheet(decodeEntities(body));
       const idx = sheet == null ? -1 : sheets.indexOf(sheet);
       if (idx < 0) return m;
       done.add(idx);
       const hidden = /\shidden="/.test(attrs) ? '' : ' hidden="1"';
       return `<definedName${attrs} localSheetId="${idx}"${hidden}>${body}</definedName>`;
     }
-    if (name === '_xlnm.Print_Area') return `<definedName${attrs}>${encode(fixPrintArea(decode(body)))}</definedName>`;
+    if (name === '_xlnm.Print_Area') return `<definedName${attrs}>${encode(fixPrintArea(decodeEntities(body)))}</definedName>`;
     return m;
   });
   // ExcelJS が落としたシートのフィルターの名前を足す

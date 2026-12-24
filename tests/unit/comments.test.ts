@@ -129,13 +129,14 @@ describe('メモ（コメント）の書き戻し', () => {
     expect(ct).toMatch(/Extension="vml"/);
   });
 
-  it('vml の中のフォームコントロールは戻さず、メモの吹き出しだけを戻す', async () => {
+  it('メモと同じ vml に入っているフォーム コントロールも、元の vml のまま戻す', async () => {
     const box =
       '<v:shape id="_x0000_s2049" style="position:absolute"/>' +
       '<v:shape id="_x0000_s2050" style="position:absolute"><x:ClientData ObjectType="Checkbox"><x:Anchor>5, 0, 5, 0, 6, 0, 6, 0</x:Anchor></x:ClientData></v:shape>';
-    const loaded = await readXlsx('m.xlsx', await source(false, { vml: VML.replace('</xml>', `${box}</xml>`) }));
+    const vml = VML.replace('</xml>', `${box}</xml>`);
+    const loaded = await readXlsx('m.xlsx', await source(false, { vml }));
     const zip = await JSZip.loadAsync(await writeXlsx(loaded));
-    expect(await zip.file((await partOf(zip, 'xl/worksheets/sheet1.xml', 'vmlDrawing'))!)!.async('string')).toBe(VML);
+    expect(await zip.file((await partOf(zip, 'xl/worksheets/sheet1.xml', 'vmlDrawing'))!)!.async('string')).toBe(vml);
   });
 
   it('メモの無いブックはそのまま', async () => {

@@ -13,7 +13,8 @@ import { join } from 'node:path';
 // @ts-expect-error 型の無い .mjs
 import { diffDumps } from '../../scripts/excel-compat/compare.mjs';
 
-const DIR = 'tests/output/excel-compat';
+/** テストを1件ずつ同時に流すときは、COMPAT_DIR で置き場を分ける（元ファイルの作成で同じ名前の一時ファイルを使うため） */
+const DIR = process.env.COMPAT_DIR ?? 'tests/output/excel-compat';
 const FILE = '互換.xlsx';
 const ps = (script: string, ...args: string[]) =>
   execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', `scripts/excel-compat/${script}`, ...args], {

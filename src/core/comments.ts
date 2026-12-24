@@ -5,60 +5,62 @@
  * ツールはメモを編集しないので、読み込んだときの部品（comments・legacyDrawing の vml とその画像・threadedComments、
  * ブックの persons）を取っておき、保存のときに ExcelJS が書いたメモの部品と差し替える。
  * 行・列の挿入・削除はメモのあるシートでは断っている（structure.ts）ので、セルの位置がずれることは無い
+ * ボタンなど（フォーム コントロール・ActiveX）も同じ vml に入っているので、メモの無いシートでも vml があれば取っておく
+ * （シートの <controls> と、それが指す部品は controls.ts）
  */
 import JSZip from 'jszip';
 import { nameToCol } from './addr';
 import { type XNode, parseXml, relsPathOf, sheetPaths } from './drawing';
 import { Sheet } from './model';
-import { CtEditor, type Part, capture, escAttr, isType, place, rawRels, readCt, relTag, relative, relsXml, resolve } from './parts';
+import { type Captured, CtEditor, type Part, capture, escAttr, isType, place, rawRels, readCt, relTag, relative, relsXml, resolve } from './parts';
 
 const NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const COMMENT_KINDS = ['comments', 'threadedComment'];
 const PERSON_KIND = 'person';
 
+interface KeptNote {
+  type: string;
+  part: Part;
+  /** legacyDrawing が指す vml（メモの吹き出しとボタンなど） */
+  legacy?: boolean;
+  /** legacyDrawingHF が指す vml（ヘッダー・フッターの画像） */
+  hf?: boolean;
+}
 export interface KeptComments {
   /** シート名 → メモの部品（rel の種類と部品）。vml は legacyDrawing が指すものだけ */
-  sheets: Map<string, { type: string; part: Part; legacy?: boolean }[]>;
+  sheets: Map<string, KeptNote[]>;
   /** ブックの persons（スレッド形式のコメントの作者） */
   persons?: { type: string; part: Part };
-}
-
-/**
- * vml からメモ（ObjectType="Note"）以外の図形を外す。
- * フォームコントロール（チェックボックスなど）は vml とシートの <controls>・ctrlProps の組で、ExcelJS は後者を落とす。
- * vml だけを戻すと中途半端になるので、今までどおり（ExcelJS が書いたときと同じく）落とす
- */
-function onlyNotes(data: Uint8Array): Uint8Array {
-  const xml = new TextDecoder().decode(data);
-  const out = xml.replace(/<v:shape\b[^>]*[^/]>[\s\S]*?<\/v:shape>|<v:shape\b[^>]*\/>/g, (s) => (/<x:ClientData\b[^>]*ObjectType="Note"/.test(s) ? s : ''));
-  return out === xml ? data : new TextEncoder().encode(out);
 }
 
 /** 元のファイルのメモの部品を取っておく。メモが無ければ undefined */
 export async function readComments(bytes: Uint8Array): Promise<KeptComments | undefined> {
   const zip = await JSZip.loadAsync(bytes);
   const ct = await readCt(zip);
-  const sheets = new Map<string, { type: string; part: Part; legacy?: boolean }[]>();
+  const sheets = new Map<string, KeptNote[]>();
   for (const [name, path] of await sheetPaths(zip)) {
     const rels = await rawRels(zip, path);
-    if (!rels.some((r) => COMMENT_KINDS.some((k) => isType(r.type, k)))) continue;
     const sheetXml = (await zip.file(path)?.async('string')) ?? '';
-    const legacyId = /<(?:[\w.-]+:)?legacyDrawing\b[^>]*?\s[\w.-]+:id="([^"]*)"/.exec(sheetXml)?.[1];
-    const list: { type: string; part: Part; legacy?: boolean }[] = [];
-    const seen = new Set<string>();
+    const legacyId = legacyRid(sheetXml, 'legacyDrawing');
+    const hfId = legacyRid(sheetXml, 'legacyDrawingHF');
+    if (legacyId === undefined && hfId === undefined && !rels.some((r) => COMMENT_KINDS.some((k) => isType(r.type, k)))) continue;
+    const list: KeptNote[] = [];
+    const seen: Captured = new Map();
     for (const r of rels) {
       if (r.external) continue;
       const legacy = r.id === legacyId;
-      if (!legacy && !COMMENT_KINDS.some((k) => isType(r.type, k))) continue;
+      const hf = r.id === hfId;
+      if (!legacy && !hf && !COMMENT_KINDS.some((k) => isType(r.type, k))) continue;
       const part = await capture(zip, resolve(path, r.target), ct, seen);
-      if (part && legacy) part.data = onlyNotes(part.data);
-      if (part) list.push({ type: r.type, part, ...(legacy ? { legacy } : {}) });
+      // 図形の無い vml（ボタンを全部消した後など）は要らない
+      if (legacy && part && !/<(?:[\w.-]+:)?ClientData\b/.test(new TextDecoder().decode(part.data))) continue;
+      if (part) list.push({ type: r.type, part, ...(legacy ? { legacy } : {}), ...(hf ? { hf } : {}) });
     }
     if (list.length) sheets.set(name, list);
   }
   if (!sheets.size) return undefined;
   const pr = (await rawRels(zip, 'xl/workbook.xml')).find((r) => !r.external && isType(r.type, PERSON_KIND));
-  const personPart = pr ? await capture(zip, resolve('xl/workbook.xml', pr.target), ct, new Set()) : undefined;
+  const personPart = pr ? await capture(zip, resolve('xl/workbook.xml', pr.target), ct, new Map()) : undefined;
   return { sheets, ...(pr && personPart ? { persons: { type: pr.type, part: personPart } } : {}) };
 }
 
@@ -76,10 +78,15 @@ async function removePart(zip: JSZip, path: string, ct: CtEditor) {
 }
 
 /** シートの XML の中で <legacyDrawing> を置く位置（スキーマの並び順で、これらより前に置く） */
-const AFTER_LEGACY = ['legacyDrawingHF', 'drawingHF', 'picture', 'oleObjects', 'controls', 'webPublishItems', 'tableParts', 'extLst'];
+const AFTER_LEGACY = ['drawingHF', 'picture', 'oleObjects', 'controls', 'webPublishItems', 'tableParts', 'extLst'];
 
-function putLegacyTag(sheetXml: string, rid: string | undefined): string {
-  let xml = sheetXml.replace(/<(?:[\w.-]+:)?legacyDrawing\b[^>]*?\/>|<((?:[\w.-]+:)?legacyDrawing)\b[^>]*>[\s\S]*?<\/\1>/g, '');
+/** <legacyDrawing>・<legacyDrawingHF> の指す rId */
+function legacyRid(sheetXml: string, name: string): string | undefined {
+  return new RegExp(`<(?:[\\w.-]+:)?${name}\\b[^>]*?\\s[\\w.-]+:id="([^"]*)"`).exec(sheetXml)?.[1];
+}
+
+function putLegacyTag(sheetXml: string, local: 'legacyDrawing' | 'legacyDrawingHF', rid: string | undefined): string {
+  let xml = sheetXml.replace(new RegExp(`<(?:[\\w.-]+:)?${local}\\b[^>]*?/>|<((?:[\\w.-]+:)?${local})\\b[^>]*>[\\s\\S]*?</\\1>`, 'g'), '');
   if (!rid) return xml;
   const root = parseXml(xml).children.find((c) => c.local === 'worksheet');
   if (!root) throw new Error('シートの XML が読めません');
@@ -92,8 +99,8 @@ function putLegacyTag(sheetXml: string, rid: string | undefined): string {
     xml = xml.slice(0, at) + ins + xml.slice(at);
     shift = ins.length;
   }
-  const next = root.children.find((c) => AFTER_LEGACY.includes(c.local));
-  const tagName = root.name.includes(':') ? `${root.name.split(':')[0]}:legacyDrawing` : 'legacyDrawing';
+  const next = root.children.find((c) => AFTER_LEGACY.includes(c.local) || (local === 'legacyDrawing' && c.local === 'legacyDrawingHF'));
+  const tagName = root.name.includes(':') ? `${root.name.split(':')[0]}:${local}` : local;
   const at = next ? next.start + shift : xml.lastIndexOf('</');
   return xml.slice(0, at) + `<${tagName} ${prefix}:id="${escAttr(rid)}"/>` + xml.slice(at);
 }
@@ -115,7 +122,7 @@ export async function restoreComments(bytes: Uint8Array, kept: KeptComments | un
     // ExcelJS が書いたメモ（comments と legacyDrawing の vml）を外す
     const rels = await rawRels(zip, sheetPath);
     const sheetXml = await zip.file(sheetPath)!.async('string');
-    const legacyId = /<(?:[\w.-]+:)?legacyDrawing\b[^>]*?\s[\w.-]+:id="([^"]*)"/.exec(sheetXml)?.[1];
+    const legacyId = legacyRid(sheetXml, 'legacyDrawing');
     const drop = rels.filter((r) => !r.external && (r.id === legacyId || COMMENT_KINDS.some((k) => isType(r.type, k)) || isType(r.type, 'vmlDrawing')));
     for (const r of drop) await removePart(zip, resolve(sheetPath, r.target), ct);
     const keep = rels.filter((r) => !drop.includes(r));
@@ -128,14 +135,16 @@ export async function restoreComments(bytes: Uint8Array, kept: KeptComments | un
       return `rId${n}`;
     };
     const items = keep.map((r) => relTag(r.id, r.type, r.target, r.external));
-    let legacyRid: string | undefined;
+    let vmlRid: string | undefined;
+    let hfRid: string | undefined;
     for (const k of list) {
       const id = freeId();
-      if (k.legacy) legacyRid = id;
+      if (k.legacy) vmlRid = id;
+      if (k.hf) hfRid = id;
       items.push(relTag(id, k.type, relative(sheetPath, place(zip, k.part, ct))));
     }
     zip.file(relsPathOf(sheetPath), relsXml(items));
-    zip.file(sheetPath, putLegacyTag(sheetXml, legacyRid));
+    zip.file(sheetPath, putLegacyTag(putLegacyTag(sheetXml, 'legacyDrawing', vmlRid), 'legacyDrawingHF', hfRid));
   }
   if (!changed) return bytes;
   // スレッド形式のコメントの作者（ブックに1つ）
@@ -164,8 +173,8 @@ export function noteTexts(kept: KeptComments, sheet: string): Map<number, string
   };
   const text = (n: XNode): string => (n.local === 't' || n.local === 'text' ? n.text : '') + n.children.filter((c) => c.local !== 'rPh').map(text).join('');
   const find = (n: XNode, local: string): XNode[] => (n.local === local ? [n] : n.children.flatMap((c) => find(c, local)));
-  for (const { type, part, legacy } of kept.sheets.get(sheet) ?? []) {
-    if (legacy) continue;
+  for (const { type, part, legacy, hf } of kept.sheets.get(sheet) ?? []) {
+    if (legacy || hf) continue;
     const thread = isType(type, 'threadedComment');
     const root = parseXml(new TextDecoder().decode(part.data));
     for (const n of find(root, thread ? 'threadedComment' : 'comment')) {

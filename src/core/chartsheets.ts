@@ -89,7 +89,7 @@ export async function readChartsheets(bytes: Uint8Array): Promise<{ kept: KeptCh
     const n = sheetNodes[i];
     const rel = rels.get(relIdOf(n.attrs)!)!;
     const path = resolve('xl/workbook.xml', rel.target);
-    const part = rel.external || (await missingChild(zip, path)) ? undefined : await capture(zip, path, ct, new Set());
+    const part = rel.external || (await missingChild(zip, path)) ? undefined : await capture(zip, path, ct, new Map());
     if (!part) {
       kept.broken = true;
       continue;

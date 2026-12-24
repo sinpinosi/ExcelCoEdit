@@ -94,11 +94,29 @@ export async function readCt(zip: JSZip): Promise<ContentTypes> {
 }
 const extOf = (path: string) => /\.([^./]+)$/.exec(path)?.[1].toLowerCase() ?? '';
 
-/** 部品とその子の部品（rels の先）を取っておく。子の外部の参照（TargetMode="External"）は先のアドレスだけ持つ */
-export async function capture(zip: JSZip, path: string, ct: ContentTypes, seen: Set<string>): Promise<Part | undefined> {
-  const f = zip.file(path);
-  if (!f || seen.has(path)) return undefined;
-  seen.add(path);
+/** zip の中の実際の名前（rels の書き方と大文字小文字や %20 が違うことがある）。無ければ undefined */
+export function realPath(zip: JSZip, path: string): string | undefined {
+  if (zip.file(path)) return path;
+  let p = path;
+  try {
+    p = decodeURI(path);
+  } catch {
+    // そのまま探す
+  }
+  const low = p.toLowerCase();
+  return Object.keys(zip.files).find((n) => n.toLowerCase() === low && !zip.files[n].dir);
+}
+
+/** 取り終えた部品（元のパス → 部品）。たどっている途中と、たどらないと決めたものは undefined */
+export type Captured = Map<string, Part | undefined>;
+
+/** 部品とその子の部品（rels の先）を取っておく。同じ部品を2か所から指していれば同じ Part を返す（place が1回だけ置く）。子の外部の参照（TargetMode="External"）は先のアドレスだけ持つ */
+export async function capture(zip: JSZip, target: string, ct: ContentTypes, seen: Captured): Promise<Part | undefined> {
+  const path = realPath(zip, target);
+  if (!path) return undefined;
+  if (seen.has(path)) return seen.get(path);
+  seen.set(path, undefined);
+  const f = zip.file(path)!;
   const part: Part = {
     path,
     data: await f.async('uint8array'),
@@ -113,6 +131,7 @@ export async function capture(zip: JSZip, path: string, ct: ContentTypes, seen: 
       if (child) part.rels.push({ id: r.id, type: r.type, part: child });
     }
   }
+  seen.set(path, part);
   return part;
 }
 
@@ -126,15 +145,19 @@ export const relTag = (id: string, type: string, target: string, external = fals
 
 /** 同じフォルダで、同じ名前の付け方（comments1.xml なら comments2.xml…）の空いている名前 */
 function freePath(zip: JSZip, path: string): string {
-  if (!zip.file(path)) return path;
+  // 大文字小文字だけが違う部品が2つあると Excel が開けない
+  const names = new Set(Object.keys(zip.files).map((n) => n.toLowerCase()));
+  if (!names.has(path.toLowerCase())) return path;
   const m = /^(.*?)(\d*)(\.[^./]+)?$/.exec(path)!;
   for (let n = 1; ; n++) {
     const p = `${m[1]}${n}${m[3] ?? ''}`;
-    if (!zip.file(p)) return p;
+    if (!names.has(p.toLowerCase())) return p;
   }
 }
 
 export class CtEditor {
+  /** 置いた部品 → そのパス */
+  readonly placed = new Map<Part, string>();
   constructor(public xml: string) {}
   private add(tag: string) {
     this.xml = this.xml.replace(/<\/Types>\s*$/, `${tag}</Types>`);
@@ -147,18 +170,26 @@ export class CtEditor {
     this.removeOverride(path);
     this.add(`<Override PartName="/${escAttr(path)}" ContentType="${escAttr(ct)}"/>`);
   }
-  ensureDefault(ext: string, ct: string) {
-    if (new RegExp(`<Default\\b[^>]*Extension="${ext.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`, 'i').test(this.xml)) return;
+  /** 拡張子の Default に任せる。同じ拡張子がほかの種類（.bin など）で決まっていれば、その部品だけの Override にする */
+  ensureDefault(path: string, ext: string, ct: string) {
+    const tag = new RegExp(`<Default\\b[^>]*Extension="${ext.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*>`, 'i').exec(this.xml)?.[0];
+    if (tag) {
+      if (!tag.includes(`ContentType="${escAttr(ct)}"`)) this.override(path, ct);
+      return;
+    }
     this.add(`<Default Extension="${escAttr(ext)}" ContentType="${escAttr(ct)}"/>`);
   }
 }
 
 /** 取っておいた部品を書き込み、書いたパスを返す（子の部品も新しいパスに置き、rels を付け直す） */
 export function place(zip: JSZip, part: Part, ct: CtEditor): string {
+  const done = ct.placed.get(part);
+  if (done) return done;
   const path = freePath(zip, part.path);
+  ct.placed.set(part, path);
   zip.file(path, part.data);
   if (part.ct) ct.override(path, part.ct);
-  else if (part.defaultCt) ct.ensureDefault(extOf(path), part.defaultCt);
+  else if (part.defaultCt) ct.ensureDefault(path, extOf(path), part.defaultCt);
   if (part.rels.length) {
     const items = part.rels.map((r) => (r.part ? relTag(r.id, r.type, relative(path, place(zip, r.part, ct))) : relTag(r.id, r.type, r.external ?? '', true)));
     zip.file(relsPathOf(path), relsXml(items));

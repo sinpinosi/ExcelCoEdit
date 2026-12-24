@@ -151,7 +151,7 @@ describe('グラフシート', () => {
     expect(loaded.book.getWorksheet('最後')!.pageSetup.printArea).toBe('A1:B2');
     expect(loaded.book.getWorksheet('後ろ')!.pageSetup.printTitlesRow).toBe('1:1');
     const { wb } = await workbookOf(await writeXlsx(loaded));
-    expect(wb).toMatch(/<definedName name="_xlnm.Print_Area" localSheetId="3">/);
+    expect(wb).toMatch(/<definedName name="_xlnm.Print_Area" localSheetId='3'>/);
     expect(wb).toContain('<definedName name="グラフ名" localSheetId=\'1\'>表!$A$1</definedName>');
   });
 

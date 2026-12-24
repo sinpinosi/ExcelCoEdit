@@ -57,7 +57,8 @@ describe('xlsx の読み書き', () => {
     const bytes = await makeSample();
     expect(zipEntryNames(bytes)).toContain('xl/workbook.xml');
     expect(inspect('a.xlsx', bytes)).toEqual({ readOnlyReasons: [] });
-    expect(inspect('a.xlsm', bytes).readOnlyReasons.length).toBe(1);
+    // マクロ付きも書き戻せる（書き戻せない形だけ readXlsx が読み取り専用にする）
+    expect(inspect('a.xlsm', bytes)).toEqual({ readOnlyReasons: [] });
     expect(inspect('a.xls', new Uint8Array([0xd0, 0xcf, 0x11, 0xe0])).error).toMatch(/xls/);
     expect(inspect('a.xlsx', new Uint8Array([0xd0, 0xcf, 0x11, 0xe0])).error).toMatch(/パスワード/);
     expect(inspect('a.xlsx', new Uint8Array([1, 2, 3])).error).toBeTruthy();

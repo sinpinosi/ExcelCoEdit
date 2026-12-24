@@ -182,6 +182,8 @@ export class Workbook {
   /** 名前の定義と、テーブルの範囲・列名（数式の計算に使う） */
   names?: DefinedName[];
   tables?: TableInfo[];
+  /** ボタンなど（フォーム コントロール・ActiveX）が指すセルの式と、ボタンのあるシート */
+  controlRefs?: { sheet: string; formula: string }[];
   /** ブックの既定のフォント（一番多く使われているもの） */
   defaultFont: DefaultFont = { ...BASE_FONT };
   sheet(name: string): Sheet | undefined {

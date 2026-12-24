@@ -11,9 +11,11 @@ import { readExternalLinks } from './externalLinks';
 import { readPivots } from './pivots';
 import { readSlicers } from './slicers';
 import { readQueries } from './queries';
+import { MACRO_MESSAGE, readMacros } from './macros';
+import { CONTROL_MESSAGE, readControls } from './controls';
 import { CHART_URIS, CtEditor, LINKED_SHAPE_MESSAGE, graphicUris, rawRels, relRefs, relTag, relsXml, resolve, type Rel } from './parts';
 
-export type IssueKind = 'macro' | 'chart' | 'pivot' | 'slicer' | 'query' | 'picture' | 'linkedShape' | 'externalLink';
+export type IssueKind = 'macro' | 'control' | 'chart' | 'pivot' | 'slicer' | 'query' | 'picture' | 'linkedShape' | 'externalLink';
 
 export interface Issue {
   kind: IssueKind;
@@ -30,7 +32,8 @@ export interface Issue {
 }
 
 const MESSAGES: Record<IssueKind, { message: string; effect: string }> = {
-  macro: { message: 'マクロ付き（.xlsm）のため、書き戻すとマクロが消えるおそれがあります', effect: 'マクロ（VBA）を除き、.xlsx にします' },
+  macro: { message: MACRO_MESSAGE, effect: 'マクロ（VBA）を除き、.xlsx にします' },
+  control: { message: CONTROL_MESSAGE, effect: 'ボタンなどを除きます' },
   chart: { message: 'グラフがあり、書き戻すとグラフが消えます', effect: 'グラフを除きます（元のデータのセルは残ります）' },
   pivot: { message: 'ピボットテーブルがあり、書き戻すと壊れるおそれがあります', effect: 'ピボットテーブルを除きます（表示されていた値はただのセルとして残ります）' },
   slicer: { message: 'スライサーがあり、書き戻すと消えます', effect: 'スライサー・タイムラインを除きます' },
@@ -246,16 +249,12 @@ export async function findIssues(fileName: string, bytes: Uint8Array): Promise<I
   const blocked = new Map<IssueKind, string>();
   const has = (re: RegExp) => [...book.files.values()].some((n) => re.test(n));
 
-  // マクロ
-  const ct = (await book.zip.file('[Content_Types].xml')?.async('string')) ?? '';
-  const vba = book.wbRels.find((r) => relKind(r.type) === 'vbaProject');
-  if (vba || has(/^xl\/vbaProject\.bin$/i)) add('macro', 'ブック全体（VBA のマクロ）');
-  else if (fileName.toLowerCase().endsWith('.xlsm') || ct.includes(MACRO_CT)) add('macro', 'ブック全体（拡張子 .xlsm）');
-  const macroSheets = book.sheets.filter((s) => /macrosheet|dialogsheet/i.test(s.kind));
-  if (where.has('macro') && macroSheets.length) {
-    for (const s of macroSheets) add('macro', `マクロシート${q(s.name)}`);
-    blocked.set('macro', 'Excel 4.0 のマクロシート・ダイアログシートは .xlsx に置けないため');
-  }
+  // マクロとボタンは読み込み（macros.ts・controls.ts）で取っておいて書き戻すので、書き戻せないものがあるときだけ対象にする
+  const unread = () => ['ブック全体（部品が読めない）'];
+  for (const w of await readMacros(bytes).then((k) => k?.unsupported ?? [], unread)) add('macro', w);
+  if (book.sheets.some((s) => /macrosheet|dialogsheet/i.test(s.kind))) blocked.set('macro', 'Excel 4.0 のマクロシート・ダイアログシートは .xlsx に置けないため');
+  for (const w of await readControls(bytes).then((k) => k?.unsupported ?? [], unread)) add('control', w);
+  if (where.has('control')) blocked.set('control', '部品の欠けたボタンなどは、ツールでは取り除けないため（Excel で開いて保存し直してください）');
 
   // ピボットテーブルは読み込み（pivots.ts）で部品ごと残して書き戻すので、書き戻せないものがあるときだけ対象にする。
   // 取り除くときは全部のピボット（とピボットグラフ）を除くので、書き戻せるものも並べる
@@ -321,7 +320,7 @@ export async function findIssues(fileName: string, bytes: Uint8Array): Promise<I
   // グラフシートを除くと見えるワークシートが残らないなら作らない
   if (where.has('chart') && !book.sheets.some((s) => s.kind === 'worksheet' && !s.hidden)) blocked.set('chart', '除くと見えるワークシートが残らないため');
 
-  const order: IssueKind[] = ['macro', 'chart', 'pivot', 'slicer', 'query', 'picture', 'linkedShape', 'externalLink'];
+  const order: IssueKind[] = ['macro', 'control', 'chart', 'pivot', 'slicer', 'query', 'picture', 'linkedShape', 'externalLink'];
   return order
     .filter((k) => where.has(k))
     .map((k) => ({ kind: k, ...MESSAGES[k], where: where.get(k)!, removable: !blocked.has(k), ...(blocked.has(k) ? { why: blocked.get(k) } : {}) }));
@@ -533,7 +532,7 @@ export async function removeIssues(fileName: string, bytes: Uint8Array): Promise
   // ブック
   let wb = book.wbXml;
   const wbRoot = () => parseXml(wb).children.find((c) => c.local === 'workbook')!;
-  const WB_DROP = new Set([...(dropQuery ? ['connections'] : []), 'vbaProject', 'calcChain', ...(dropSlicer ? ['slicerCache', 'timelineCache'] : [])]);
+  const WB_DROP = new Set([...(dropQuery ? ['connections'] : []), ...(kinds.has('macro') ? ['vbaProject'] : []), 'calcChain', ...(dropSlicer ? ['slicerCache', 'timelineCache'] : [])]);
   if (dropPivot) WB_DROP.add('pivotCacheDefinition');
   if (kinds.has('externalLink')) WB_DROP.add('externalLink');
   const goneRels = new Set(book.wbRels.filter((r) => WB_DROP.has(relKind(r.type))).map((r) => r.id));
@@ -657,11 +656,12 @@ export async function removeIssues(fileName: string, bytes: Uint8Array): Promise
   return await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
 }
 
-/** 取り除いたファイルの名前（元名（除去版）.xlsx。使われていれば番号を付ける） */
-export function removedName(fileName: string, exists: (name: string) => boolean): string {
+/** 取り除いたファイルの名前（元名（除去版）.xlsx。使われていれば番号を付ける）。マクロを残すブックは .xlsm のままにする */
+export function removedName(fileName: string, issues: Issue[], exists: (name: string) => boolean): string {
+  const ext = /\.xlsm$/i.test(fileName) && !issues.some((i) => i.kind === 'macro') ? '.xlsm' : '.xlsx';
   const base = fileName.replace(/\.[^.]+$/, '');
   for (let n = 1; ; n++) {
-    const name = `${base}（除去版${n > 1 ? n : ''}）.xlsx`;
+    const name = `${base}（除去版${n > 1 ? n : ''}）${ext}`;
     if (!exists(name)) return name;
   }
 }

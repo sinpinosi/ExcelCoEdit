@@ -13,7 +13,7 @@
  */
 import JSZip from 'jszip';
 import { parseXml, relsPathOf, sheetPaths, type XNode } from './drawing';
-import { type Part, CtEditor, capture, escAttr, freeRelId, isType, place, rawRels, readCt, relTag, relative, relsXml, resolve } from './parts';
+import { type Captured, type Part, CtEditor, capture, escAttr, freeRelId, isType, place, rawRels, readCt, relTag, relative, relsXml, resolve } from './parts';
 import { AFTER_NAMES } from './slicers';
 
 /** 読み取り専用の理由（readonlyParts の query と同じ文。箇所付きの文に置き換わる） */
@@ -60,7 +60,7 @@ export async function readQueries(bytes: Uint8Array): Promise<KeptQueries | unde
   const kept: KeptQueries = { book: [], tables: new Map(), sheets: new Map(), names: [], unsupported: [] };
   if (files.some((n) => /^xl\/model\//i.test(n))) kept.unsupported.push('データモデル（Power Pivot）');
   const ct = await readCt(zip);
-  const seen = new Set<string>();
+  const seen: Captured = new Map();
 
   // ブック：接続と customXml
   const connIds = new Set<string>();

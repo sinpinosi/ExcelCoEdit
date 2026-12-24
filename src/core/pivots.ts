@@ -10,7 +10,7 @@
  */
 import JSZip from 'jszip';
 import { parseXml, relsPathOf, sheetPaths, type XNode } from './drawing';
-import { CtEditor, type Part, capture, escAttr, freeRelId, isType, place, rawRels, readCt, relTag, relative, relsXml, resolve } from './parts';
+import { CtEditor, type Captured, type Part, capture, escAttr, freeRelId, isType, place, rawRels, readCt, relTag, relative, relsXml, resolve } from './parts';
 import { parseRange } from './cellMerge';
 
 const NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -98,7 +98,7 @@ export async function readPivots(bytes: Uint8Array): Promise<KeptPivots | undefi
     const rel = id ? wbRels.get(id) : undefined;
     if (!rel || rel.external || !isType(rel.type, CACHE_KIND)) continue;
     const path = resolve('xl/workbook.xml', rel.target);
-    const part = await capture(zip, path, ct, new Set());
+    const part = await capture(zip, path, ct, new Map());
     if (!part) continue;
     const i = kept.caches.push({ cacheId: n.attrs.cacheId ?? '', type: rel.type, part }) - 1;
     cacheByPath.set(path.toLowerCase(), i);
@@ -167,7 +167,7 @@ export async function readPivots(bytes: Uint8Array): Promise<KeptPivots | undefi
       for (const i of ids) kept.dxfs.set(i, stylesXml.slice(origDxfs![i].start, origDxfs![i].end));
       if (style && styleXml) kept.tableStyles.set(style, styleXml);
       // キャッシュは workbook から取っておくので、ピボットテーブルの部品からはたどらない
-      const seen = new Set([resolve(tablePath, cr.target)]);
+      const seen: Captured = new Map([[resolve(tablePath, cr.target), undefined]]);
       const part = await capture(zip, tablePath, ct, seen);
       if (!part) {
         where('部品が欠けている');

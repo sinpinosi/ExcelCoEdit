@@ -90,7 +90,7 @@ export async function readExternalLinks(bytes: Uint8Array): Promise<KeptExternal
     const rel = id ? rels.get(id) : undefined;
     if (!rel || rel.external) continue;
     const path = resolve('xl/workbook.xml', rel.target);
-    const part = await capture(zip, path, ct, new Set());
+    const part = await capture(zip, path, ct, new Map());
     if (!part) continue;
     // 番号は並び順で決まるので、読めなかった部品があっても後ろの番号はずらさない（そのときは書き戻さない）
     kept.parts.push({ type: rel.type, part });

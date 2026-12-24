@@ -257,26 +257,47 @@ describe('findIssues / removeIssues', () => {
     expect(loaded.wb.sheets[1].get(3, 1)?.v).toBe('合計');
   });
 
-  it('マクロ：VBA を外し、.xlsx の種類にする', async () => {
+  /** マクロ付き（VBA は中身の無い部品）の .xlsm */
+  const macroBook = async (missing = false) => {
     const p = await Pkg.book((b) => {
       b.addWorksheet('S').getCell('A1').value = 1;
     });
     await p.add('xl/workbook.xml', 'rId70', 'vbaProject', 'vbaProject.bin', 'xl/vbaProject.bin', new Uint8Array([1, 2, 3]));
     await p.edit('xl/_rels/workbook.xml.rels', (s) => s.replace(`${R}/vbaProject`, 'http://schemas.microsoft.com/office/2006/relationships/vbaProject'));
     await p.edit('[Content_Types].xml', (s) => s.replace(CT('spreadsheetml.sheet.main'), 'application/vnd.ms-excel.sheet.macroEnabled.main+xml').replace('</Types>', '<Default Extension="bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>'));
-    const src = await p.bytes();
+    if (missing) p.zip.remove('xl/vbaProject.bin');
+    return p;
+  };
+
+  it('マクロの部品が欠けている：VBA の参照を外し、.xlsx の種類にする', async () => {
+    const src = await (await macroBook(true)).bytes();
     const issues = await findIssues('a.xlsm', src);
     expect(issues.map((i) => i.kind)).toEqual(['macro']);
-    expect(issues[0].where).toEqual(['ブック全体（VBA のマクロ）']);
+    expect(issues[0].where).toEqual(['ブック全体（マクロの部品が欠けている）']);
+    expect((await readXlsx('a.xlsm', src)).readOnlyReasons).toEqual(issues.map(issueText));
 
     const out = await removeIssues('a.xlsm', src);
-    const name = removedName('a.xlsm', () => false);
+    const name = removedName('a.xlsm', issues, () => false);
     expect(name).toBe('a（除去版）.xlsx');
     expect(await findIssues(name, out)).toEqual([]);
     const zip = await JSZip.loadAsync(out);
-    expect(zip.file('xl/vbaProject.bin')).toBeNull();
+    expect(await zip.file('xl/_rels/workbook.xml.rels')!.async('string')).not.toContain('vbaProject');
     expect(await zip.file('[Content_Types].xml')!.async('string')).not.toContain('macroEnabled');
     expect((await readXlsx(name, out)).readOnlyReasons).toEqual([]);
+  });
+
+  it('書き戻せるマクロは理由にせず、ほかの部品を除くときも残して .xlsm のままにする', async () => {
+    const p = await macroBook();
+    expect(await findIssues('a.xlsm', await p.bytes())).toEqual([]);
+    brokenPivot(p);
+    const src = await p.bytes();
+    const issues = await findIssues('a.xlsm', src);
+    expect(issues.map((i) => i.kind)).toEqual(['pivot']);
+    expect(removedName('a.xlsm', issues, () => false)).toBe('a（除去版）.xlsm');
+    const zip = await JSZip.loadAsync(await removeIssues('a.xlsm', src));
+    expect(zip.file('xl/vbaProject.bin')).not.toBeNull();
+    expect(await zip.file('xl/_rels/workbook.xml.rels')!.async('string')).toContain('vbaProject');
+    expect(await zip.file('[Content_Types].xml')!.async('string')).toContain('macroEnabled');
   });
 
   it('他のブックへのリンクの部品が欠けている：リンクを外し、リンクを使う式は値にする', async () => {
@@ -498,6 +519,6 @@ describe('findIssues / removeIssues', () => {
 
   it('removedName：使われていれば番号を付ける', () => {
     const used = new Set(['売上（除去版）.xlsx', '売上（除去版2）.xlsx']);
-    expect(removedName('売上.xlsx', (n) => used.has(n))).toBe('売上（除去版3）.xlsx');
+    expect(removedName('売上.xlsx', [], (n) => used.has(n))).toBe('売上（除去版3）.xlsx');
   });
 });

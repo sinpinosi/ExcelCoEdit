@@ -1371,6 +1371,9 @@ export class Editor {
         .join('');
   }
 
+  /** マクロ付きのファイルの知らせを閉じたか（開くたびに1回出す） */
+  private macroNoteSeen = false;
+
   private refreshStatus() {
     const s = this.session;
     const msgs: string[] = [];
@@ -1401,10 +1404,20 @@ export class Editor {
         `<b>注意</b>：${esc(this.fileName())} がこのツールの外（Excel など）で変更されています。そのまま保存すると、その変更は消えます。<button class="force" data-test="force-save">確かめたので上書きして保存</button>`,
       );
     }
+    if (s.hasMacros && !s.readOnlyReasons.length && !this.macroNoteSeen) {
+      msgs.push(
+        `<b>マクロ付きのファイル</b>：このツールで保存しても、マクロとボタンは残ります。ただし、次に Excel で開いたときに<b>マクロが止められる</b>ことがあります（ブラウザが保存したファイルには「インターネットから来た」という印が付くため）。` +
+          `<br>マクロを使う人がいるときは、このフォルダを Excel の「信頼できる場所」に入れてもらってから保存してください。ボタンはこの画面には表示されません。<button class="force" data-test="macro-note-ok">分かりました</button>`,
+      );
+    }
     this.banner.hidden = msgs.length === 0;
     this.banner.innerHTML = msgs.join('<hr>');
     this.banner.querySelector('.remove-parts')?.addEventListener('click', () => void this.removeParts());
-    this.banner.querySelector('.force')?.addEventListener('click', () => {
+    this.banner.querySelector('[data-test=macro-note-ok]')?.addEventListener('click', () => {
+      this.macroNoteSeen = true;
+      this.refreshStatus();
+    });
+    this.banner.querySelector('[data-test=force-save]')?.addEventListener('click', () => {
       if (confirm(`外で変更された内容を消して、${this.fileName()} を上書きします。よろしいですか？（上書き前の控えは残ります）`)) void this.save(true);
     });
     this.saveBtn.disabled = this.saving || s.readOnlyReasons.length > 0;
@@ -4455,6 +4468,9 @@ export class Editor {
     // 名前の定義はこのツールでは書き換えられないので、名前が指すセルは動かさない
     const named = (wb.names ?? []).find((d) => !/^_xlnm\./i.test(d.name) && moveRefs('=' + d.formula, d.sheet ?? '', mv, false) !== '=' + d.formula);
     if (named) return no(`名前「${named.name}」が指すセルが含まれている`);
+    // ボタンなどのリンクするセル・入力範囲も書き換えられない
+    const control = (wb.controlRefs ?? []).find((d) => moveRefs('=' + d.formula, d.sheet, mv, false) !== '=' + d.formula);
+    if (control) return no(`シート「${control.sheet}」のボタンなどが指すセルが含まれている`);
     // 計算できない関数は、書き直すとファイルにあった結果が消える
     const fixed = (sh: Sheet, r: number, c: number) => !!this.session.viewEngine.value(sh, r, c).unsupported?.length;
     let stuck = '';

@@ -183,7 +183,7 @@ export async function readSlicers(bytes: Uint8Array, pivots: KeptPivots | undefi
     for (const [id, ref] of refs) {
       const r = wbRels.get(id)!;
       const path = resolve('xl/workbook.xml', r.target);
-      const part = await capture(zip, path, ct, new Set());
+      const part = await capture(zip, path, ct, new Map());
       if (!part) {
         ok = false;
         refs.delete(id);
@@ -224,7 +224,7 @@ export async function readSlicers(bytes: Uint8Array, pivots: KeptPivots | undefi
         const r = rels.get(id);
         const kind = r && !r.external ? kindOf(r.type, SHEET_KINDS) : undefined;
         const p = r && kind ? resolve(path, r.target) : undefined;
-        const part = p ? await capture(zip, p, ct, new Set()) : undefined;
+        const part = p ? await capture(zip, p, ct, new Map()) : undefined;
         if (!r || !part || !p) {
           bad(`シート${q(sheet)}（スライサーの部品が欠けている）`);
           continue;

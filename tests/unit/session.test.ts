@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import ExcelJS from 'exceljs';
+import JSZip from 'jszip';
 import { MemDir, toBytes } from '../../src/core/fs';
 import { Session } from '../../src/core/session';
 import { readXlsx } from '../../src/core/xlsxio';
@@ -479,9 +480,11 @@ describe('共同編集のセッション', () => {
     expect([ra, rb].find((r) => !r.ok)).toMatchObject({ reason: 'busy' });
   });
 
-  it('マクロ付きなどの読み取り専用のファイルは保存しない', async () => {
+  it('読み取り専用のファイル（書き戻せないマクロ）は保存しない', async () => {
     const w = world();
-    await w.root.write('m.xlsm', await sampleXlsx());
+    const zip = await JSZip.loadAsync(await sampleXlsx());
+    zip.file('xl/vbaProject.bin', new Uint8Array([1])); // どこからも指されていない
+    await w.root.write('m.xlsm', await zip.generateAsync({ type: 'uint8array' }));
     const s = new Session({ dir: w.root, fileName: 'm.xlsm', id: 'a', name: 'A', now: () => w.t.now, sleep: async () => {} });
     await s.open();
     await s.commit(P(1, 1), '1');

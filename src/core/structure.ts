@@ -5,7 +5,7 @@
  *   入力規則（x14 も）、ハイパーリンク、オートフィルター、選択・ウィンドウ枠、改ページ、図形の位置、テーブルの範囲、
  *   ピボットテーブルの位置と元のデータの範囲
  * - 消えた所を指す参照は #REF! にする（Excel と同じ）。calcChain は消す（Excel が開くときに作り直す）
- * - メモのあるシート・列の操作がテーブルに交わるとき・ピボットテーブル（元のデータの見出し）に交わるときなどは StructError で断る
+ * - メモやボタンのあるシート・列の操作がテーブルに交わるとき・ピボットテーブル（元のデータの見出し）に交わるときなどは StructError で断る
  */
 import JSZip from 'jszip';
 import { colToName, nameToCol } from './addr';
@@ -748,6 +748,23 @@ export function shiftChartRefs(xml: string, op: StructOp): string {
   });
 }
 
+/**
+ * ボタンなどが指すセルを付け替える（ctrlProps・シートの controlPr の属性と、vml の x:FmlaLink など）。
+ * シート名の無い参照は、ボタンのあるシート（操作するシートではない）を指すので変わらない
+ */
+export function shiftControlRefs(xml: string, op: StructOp): string {
+  const shift = (v: string, esc: (s: string) => string) => {
+    const f = unesc(v);
+    const next = shiftFormula(f, undefined, op);
+    return next === f ? v : esc(next);
+  };
+  return xml
+    .replace(/<(?:[\w.-]+:)?(?:formControlPr|controlPr)(?=[\s/>])[^>]*>/g, (tag) =>
+      tag.replace(/(\s(?:fmlaLink|fmlaRange|fmlaGroup|fmlaTxbx|linkedCell|listFillRange)=")([^"]*)"/g, (_, h: string, v: string) => `${h}${shift(v, escAttr)}"`),
+    )
+    .replace(/(<x:Fmla(?:Link|Range|Group|Txbx|Pict)>)([^<]*)(<\/)/g, (_, h: string, v: string, t: string) => h + shift(v, escText) + t);
+}
+
 /* ---------- ブック ---------- */
 
 const isType = (t: string, kind: string) => new RegExp(`/relationships/${kind}$`).test(t);
@@ -768,6 +785,10 @@ export async function applyStruct(bytes: Uint8Array, op: StructOp): Promise<Uint
   const verb = op.n > 0 ? '挿入' : '削除';
   if (rels.some((r) => isType(r.type, 'comments') || isType(r.type, 'threadedComment'))) {
     throw new StructError(`メモ（コメント）のあるシートでは${word}の${verb}はできません（Excel で行ってください）`);
+  }
+  // ヘッダー・フッターの画像（legacyDrawingHF）も vml だが、位置を持たないので構わない
+  if (/<(?:[\w.-]+:)?(?:legacyDrawing|controls|oleObjects)(?=[\s/>])/.test((await zip.file(targetPath)?.async('string')) ?? '')) {
+    throw new StructError(`ボタンなど（フォーム コントロール）のあるシートでは${word}の${verb}はできません（Excel で行ってください）`);
   }
   // テーブル
   const tables: { path: string; xml: string }[] = [];
@@ -873,6 +894,7 @@ export async function applyStruct(bytes: Uint8Array, op: StructOp): Promise<Uint
     let xml = path === targetPath ? moveRuleAnchors(sheetXml, op) : await f.async('string');
     xml = shiftFormulasIn(xml, name, op);
     if (path === targetPath) xml = shiftTargetSheet(xml, op);
+    else xml = shiftControlRefs(xml, op);
     zip.file(path, xml);
   }
   // 図形（editAs が absolute・oneCell の図形は、操作の前後の行の高さ・列の幅から位置と大きさを保つ）
@@ -890,6 +912,13 @@ export async function applyStruct(bytes: Uint8Array, op: StructOp): Promise<Uint
     if (f.dir || !/^xl\/charts\/[^/]+\.xml$/i.test(f.name)) continue;
     const xml = await f.async('string');
     const next = shiftChartRefs(xml, op);
+    if (next !== xml) zip.file(f.name, next);
+  }
+  // ボタンなどが指すセル（リンクするセル・入力範囲）。ボタンのあるシートの操作は断っているので、ほかのシートのボタンだけ
+  for (const f of Object.values(zip.files)) {
+    if (f.dir || !/^xl\/(?:ctrlProps\/[^/]+\.xml|.+\.vml)$/i.test(f.name)) continue;
+    const xml = await f.async('string');
+    const next = shiftControlRefs(xml, op);
     if (next !== xml) zip.file(f.name, next);
   }
   // テーブルの範囲（行の操作のみ。列はテーブルの外だけを許しているので、ずらすだけ）
@@ -927,7 +956,8 @@ export async function applyStruct(bytes: Uint8Array, op: StructOp): Promise<Uint
   const wbFile = zip.file('xl/workbook.xml');
   if (wbFile) {
     let wb = await wbFile.async('string');
-    wb = wb.replace(/(<definedName(?=[\s>])[^>]*>)([\s\S]*?)(<\/definedName>)/g, (_, o: string, body: string, c: string) => {
+    // 空の名前（<definedName …/>。マクロの名前など）は飛ばす
+    wb = wb.replace(/(<definedName(?=[\s>])[^>]*[^>/]>)([\s\S]*?)(<\/definedName>)/g, (_, o: string, body: string, c: string) => {
       const f = unesc(body);
       const next = shiftFormula(f, undefined, op);
       return o + (next === f ? body : escText(next)) + c;
@@ -1018,6 +1048,7 @@ export function shiftWorkbook(wb: Workbook, op: StructOp): Workbook {
   out.externals = wb.externals;
   out.defaultFont = wb.defaultFont;
   out.names = wb.names?.map((d) => ({ ...d, formula: shiftFormula(d.formula, d.sheet, op) }));
+  out.controlRefs = wb.controlRefs?.map((r) => ({ ...r, formula: shiftFormula(r.formula, r.sheet, op) }));
   out.tables = wb.tables?.flatMap((t) => {
     if (!sameSheet(t.sheet, op.sheet)) return [t];
     const n = shiftRect(t, op);
