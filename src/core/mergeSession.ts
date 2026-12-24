@@ -9,7 +9,9 @@
  *                      同じセルを両方が違う値にしていたら、ロックを外して利用者に選ばせ、もう一度最初から
  * 他の人の選択中のセル・編集中の鍵は扱わない（同じセルの同時編集は保存のときに選ぶ）。
  */
+import { toAddr } from './addr';
 import { normRange, parseRange, putMerge } from './cellMerge';
+import { copyLinks } from './links';
 import { Engine } from './formula';
 import { pivotEditMessage, pivotOverlap } from './pivots';
 import { toBytes } from './fs';
@@ -204,6 +206,13 @@ export class MergeSession extends Session {
     };
   }
 
+  /** 保存用のブックを、基準の .xlsx から作り直す。画面のリンクも同じ中身に揃える */
+  private async resetBook() {
+    const l = await readXlsx(this.fileName, this.goodBytes);
+    this.loaded.book = l.book;
+    copyLinks(l.wb, this.loaded.wb);
+  }
+
   /**
    * 手元のブックと未保存の変更の一覧を、行・列の操作の後の位置へ付け替える。
    * 基準（goodBytes）と、未保存を当てた中身をそれぞれ書き出して操作を当て、読み直す（消えた行・列の変更は捨てる）
@@ -232,7 +241,7 @@ export class MergeSession extends Session {
         }
       } finally {
         // 保存用のブックに未保存の値が入ったので、元の .xlsx から作り直す（付け替えに失敗したときもこのまま使える）
-        this.loaded.book = (await readXlsx(this.fileName, this.goodBytes)).book;
+        await this.resetBook();
         this.loaded.written = written;
       }
       mine = await readXlsx(this.fileName, mineBytes);
@@ -287,6 +296,8 @@ export class MergeSession extends Session {
     this.shapeEdits = shapes;
     this.ruleEdits = rules;
     // 画面のブックは未保存を当てたもの、保存用のブックは基準のもの（開いた直後に編集したときと同じ形）
+    // リンクも基準のもの（未保存の変更で外れたリンクは mine に無いので、元に戻したときに画面に出なくなる）
+    copyLinks(base.wb, mine.wb);
     this.loaded = { ...base, wb: mine.wb };
     this.engine = new Engine(mine.wb);
     this.goodBytes = baseBytes;
@@ -548,6 +559,16 @@ export class MergeSession extends Session {
     return { changes, conflictsView: view };
   }
 
+  /** 相手の結合の中（左上以外）で、自分の結合・解除を当てた後も結合が残るセルか */
+  private inTheirMerge(ns: Sheet, row: number, col: number): boolean {
+    let after = ns.merges;
+    for (const e of this.mergeEdits.values()) if (e.sheet.toLowerCase() === ns.name.toLowerCase()) after = putMerge(after, e.range, e.on);
+    return ns.merges.some((m) => {
+      const r = parseRange(m);
+      return !!r && row >= r.r1 && row <= r.r2 && col >= r.c1 && col <= r.c2 && (row !== r.r1 || col !== r.c1) && after.includes(m);
+    });
+  }
+
   /**
    * 新しい .xlsx を手元のブックにする。自分の変更のうち keep のセルは値を当て直し、
    * drop・styleOnly のセルは値を相手のままにする。書式はどれも項目ごとに3方向で合わせる（シートが無くなったセルは捨てる）。
@@ -570,6 +591,12 @@ export class MergeSession extends Session {
       const e = this.edits.get(c.key);
       const { row, col } = c.pos;
       if (!ns || c.theirs === null || !e || pivotAt(ns, { r1: row, c1: col, r2: row, c2: col })) {
+        this.edits.delete(c.key);
+        continue;
+      }
+      // 相手が結合した中（左上以外）には値を書けない（自分がその結合を外しているときは書ける）
+      if (keepSet.has(c) && this.inTheirMerge(ns, row, col)) {
+        if (c.mine !== '') blocked ??= `${toAddr(row, col)} は、ほかの人がセルを結合したため、入力した「${c.mine}」を保存できませんでした`;
         this.edits.delete(c.key);
         continue;
       }
@@ -792,7 +819,7 @@ export class MergeSession extends Session {
           } catch (e) {
             // 書き込みに失敗した：保存用のブックには書きかけの値が入っているので、手元のブックの元の .xlsx から作り直す
             // （残すと、後で元に戻したセルの値が別の保存のときに書かれてしまう。.xlsx が壊れていたときも作り直せるよう、今の .xlsx は使わない）
-            this.loaded.book = (await readXlsx(this.fileName, this.goodBytes)).book;
+            await this.resetBook();
             this.loaded.written = written;
             throw e;
           }

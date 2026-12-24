@@ -248,7 +248,7 @@ describe('空の行の書き戻し', () => {
 });
 
 describe('空のセルの表示形式・フィルターで隠れた行・リンク', () => {
-  it('文字列にした空のセル・列に 001 と打つと文字のまま入り、リンクは文字のときだけ残る', async () => {
+  it('文字列にした空のセル・列に 001 と打つと文字のまま入り、リンクは数値に書き換えても残る', async () => {
     const b = new ExcelJS.Workbook();
     const ws = b.addWorksheet('S');
     ws.getColumn(3).numFmt = '@';
@@ -277,8 +277,9 @@ describe('空のセルの表示形式・フィルターで隠れた行・リン�
     const o = out.worksheets[0];
     expect([o.getCell('A1').value, o.getCell('C2').value]).toEqual(['001', '002']);
     expect(o.getCell('B1').value).toMatchObject({ text: '鈴木', hyperlink: 'https://example.com/' });
-    expect(o.getCell('B2').value).toBe(5);
+    expect(loaded.wb.sheets[0].get(2, 2)?.v).toBe(5);
+    expect((await readXlsx('b.xlsx', await writeXlsx(loaded))).wb.sheets[0].get(2, 2)?.v).toBe(5);
     expect([o.getCell('C3').value, o.getCell('C3').numFmt ?? 'General']).toEqual([6, 'General']);
-    expect([...sh.links.keys()]).toEqual([Sheet.key(1, 2)]);
+    expect([...sh.links.keys()]).toEqual([Sheet.key(1, 2), Sheet.key(2, 2)]);
   });
 });

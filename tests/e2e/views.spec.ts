@@ -108,6 +108,7 @@ for (const mode of ['save', 'realtime']) {
     await expect(cell(page, 'B3')).toHaveClass(/note/);
     await expect(cell(page, 'B3')).toHaveAttribute('title', /確認してください/);
     await page.screenshot({ path: `${SHOTS}/cond-${mode}.png` });
+    await expect(cell(page, 'B4')).toHaveAttribute('title', /6行目の説明/);
     await cell(page, 'B4').click({ modifiers: ['Control'] });
     expect(await active(page)).toEqual([6, 2]);
   });

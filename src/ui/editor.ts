@@ -26,8 +26,9 @@ import { formatNumber } from '../core/format';
 import { shapePath } from './shapeSvg';
 import { displayText, unsupportedIn } from '../core/formula';
 import { type FillOut, copyCell, fillCopy, fillSeries } from '../core/fill';
-import { type Cell, Sheet, cellToInput, isError, parseInput } from '../core/model';
+import { type Cell, type CellLink, Sheet, cellToInput, isError, parseInput } from '../core/model';
 import { type CondLook, CondView } from '../core/condFmt';
+import { linkAlive, sheetContent } from '../core/links';
 import { MergeSession } from '../core/mergeSession';
 import { type CellInput, type CellPos, type PeerPresence, type SaveResult, MAX_COL_WIDTH, MAX_ROW_HEIGHT, STRUCT_CHAINED, Session } from '../core/session';
 import { type FormulaRef, type PointedRef, REF_COLORS, findRefs, pointSpan, refColors } from '../core/refs';
@@ -968,8 +969,8 @@ export class Editor {
           cls += ' err';
           title = '循環参照です';
         }
-        const link = ev.link ?? this.linkAt(row, col);
-        if (link) title = `${link}（Ctrl+クリックで開く）`;
+        const link = ev.link ? { url: ev.link, tip: undefined } : this.linkAt(row, col);
+        if (link) title = `${link.tip ?? link.url}（Ctrl+クリックで開く）`;
       }
       const note = sh.notes?.get(Sheet.key(row, col));
       if (note !== undefined) {
@@ -1547,16 +1548,24 @@ export class Editor {
     return this.cond.view.look(row, col);
   }
 
-  /** セルに付いたリンク（文字のセルだけ。数値や数式に書き換えたら、保存でもリンクは外れる） */
-  private linkAt(r: number, c: number) {
-    const cell = this.sheet.get(r, c);
-    return cell && !cell.f && typeof cell.v === 'string' ? this.sheet.links.get(Sheet.key(r, c)) : undefined;
+  private linkState?: { sheet: Sheet; gen: number; alive: Map<CellLink, boolean> };
+  /** リンクがまだ付いているか（範囲のリンクは調べるセルが多いので、セルが変わるまで覚えておく） */
+  private alive(sh: Sheet, link: CellLink): boolean {
+    if (this.linkState?.sheet !== sh || this.linkState.gen !== this.cellGen) this.linkState = { sheet: sh, gen: this.cellGen, alive: new Map() };
+    let ok = this.linkState.alive.get(link);
+    if (ok === undefined) this.linkState.alive.set(link, (ok = linkAlive(link, sheetContent(sh))));
+    return ok;
+  }
+  /** 中身のあるセルに付いたリンク */
+  private linkAt(r: number, c: number): CellLink | undefined {
+    const link = this.sheet.links.get(Sheet.key(r, c));
+    return link && sheetContent(this.sheet)(r, c) && this.alive(this.sheet, link) ? link : undefined;
   }
   /** 範囲にリンクがあるか（リンクは動かせないので、中身を別のセルへ移す操作は断る） */
   private hasLink(sh: Sheet, g: Merge) {
-    for (const k of sh.links.keys()) {
+    for (const [k, link] of sh.links) {
       const { row, col } = Sheet.at(k);
-      if (row >= g.r1 && row <= g.r2 && col >= g.c1 && col <= g.c2) return true;
+      if (row >= g.r1 && row <= g.r2 && col >= g.c1 && col <= g.c2 && this.alive(sh, link)) return true;
     }
     return false;
   }
@@ -2470,9 +2479,11 @@ export class Editor {
     if (!p) return;
     const target = e.target as HTMLElement;
     if ((e.ctrlKey || e.metaKey) && target.title.includes('Ctrl+クリック')) {
-      const link = target.title.replace(/（Ctrl\+クリックで開く）$/, '');
+      // 行き先はセルから取る（title には説明文が出ていることがある）
+      const m = this.mergeAt(p.row, p.col);
+      const [row, col] = m ? [m.r1, m.c1] : [p.row, p.col];
       // javascript: などは開かない
-      const url = link.trim();
+      const url = (this.session.viewEngine.value(this.sheet, row, col).link ?? this.linkAt(row, col)?.url ?? '').trim();
       if (/^(https?|mailto):/i.test(url)) window.open(url, '_blank', 'noopener');
       // file: は手元のファイルを開くので、行き先を見せて確かめてから
       else if (/^file:/i.test(url)) {

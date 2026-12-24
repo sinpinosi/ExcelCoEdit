@@ -31,6 +31,7 @@ const EDITED = [
   'sheets[データ].cells.B2', // 数量を変えた
   'sheets[データ].cells.D2', // ↑の計算結果
   'sheets[データ].cells.D6',
+  'sheets[データ].cells.B13', // ↑の B2 を見る、リンク付きの数式
   'sheets[データ].cells.F2',
   'sheets[データ].cells.B3', // 太字・塗り
   'sheets[データ].cells.A9', // 新しい文字

@@ -31,6 +31,15 @@ export const isError = (v: unknown): v is ErrorValue =>
 // 列は 1〜16384（XFD）なので、16384 だと XFD 列と次の行の0列目が同じキーになる。1つ大きい2の累乗にする
 const ROW_SHIFT = 32768;
 
+/** セルに付いたリンク。範囲に付いたものは、範囲のセルで同じものを共有する */
+export interface CellLink {
+  url: string;
+  /** 説明文（マウスを乗せると出る文字） */
+  tip?: string;
+  /** 付いているセル（Sheet.key）→ 読み込んだときの中身（空・HYPERLINK 関数・それ以外） */
+  cells: Map<number, 'empty' | 'fn' | 'value'>;
+}
+
 export class Sheet {
   cells = new Map<number, Cell>();
   merges: string[] = [];
@@ -59,8 +68,8 @@ export class Sheet {
   freeze?: { rows: number; cols: number };
   /** メモの文字（Sheet.key → 文字） */
   notes?: Map<number, string>;
-  /** セルに付いたリンク（HYPERLINK 関数ではないもの。Sheet.key → リンク先） */
-  links = new Map<number, string>();
+  /** ファイルにあるセルのリンク（HYPERLINK 関数ではないもの。Sheet.key → リンク）。外れたかどうかは links.ts の linkAlive で見る */
+  links = new Map<number, CellLink>();
   maxRow = 0;
   maxCol = 0;
   hidden = false;

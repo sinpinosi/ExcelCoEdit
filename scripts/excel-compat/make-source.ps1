@@ -69,7 +69,13 @@ try {
   # 値の無いセルのメモ（ExcelJS は読み込みで捨てる）
   [void]$s1.Range('J15').AddComment('空のセルのメモ')
   [void]$wb.Names.Add('合計金額', '=データ!$D$6')
-  [void]$s1.Hyperlinks.Add($s1.Range('A12'), 'https://example.com/', '', '', 'リンク')
+  [void]$s1.Hyperlinks.Add($s1.Range('A12'), 'https://example.com/', '', '説明文', 'リンク')
+  # ExcelJS が落とす・中身を変えるリンク：同じファイルの中、数式・数値のセル、結合したセル、複数のセル
+  $s1.Range('A13').Value2 = '単価表へ'; [void]$s1.Hyperlinks.Add($s1.Range('A13'), '', '単価表!A1:B4', '単価表を開く')
+  $s1.Range('B13').Formula = '=B2+1'; [void]$s1.Hyperlinks.Add($s1.Range('B13'), 'https://example.com/f', 'sec')
+  $s1.Range('C13').Formula = '7'; [void]$s1.Hyperlinks.Add($s1.Range('C13'), 'https://example.com/?a=1&b=2')
+  $s1.Range('A14:B14').Merge(); $s1.Range('A14').Value2 = '結合'; [void]$s1.Hyperlinks.Add($s1.Range('A14'), 'https://example.com/m')
+  $s1.Range('D13:E14').Value2 = '範囲'; [void]$s1.Hyperlinks.Add($s1.Range('D13:E14'), 'https://example.com/r')
   $s1.Tab.Color = 0x50B000
   $s1.PageSetup.Orientation = 2
   $s1.PageSetup.PrintArea = '$A$1:$F$8'

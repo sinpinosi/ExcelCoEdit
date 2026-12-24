@@ -804,6 +804,31 @@ describe('セルの結合（save 方式）', () => {
     expect(await b.hasUnsaved()).toBe(false);
   });
 
+  it('相手が結合した中に入る自分の値は、書かずに知らせる。その結合を自分が外していれば書く', async () => {
+    const { root, sessions: [a, b], later } = await setupSave();
+    await a.setMerges([{ sheet: 'S', range: 'E1:F1', on: true }]);
+    await a.commit(P(1, 5), '左上');
+    expect(await a.save()).toMatchObject({ ok: true });
+    later();
+    const blocked: string[] = [];
+    b.onBlocked = (m) => blocked.push(m);
+    await b.commit(P(1, 6), 'z');
+    await b.commit(P(2, 1), '20');
+    expect(await b.save()).toMatchObject({ ok: true });
+    expect(blocked).toEqual(['F1 は、ほかの人がセルを結合したため、入力した「z」を保存できませんでした']);
+    expect([await fileVal(root, 'E1'), await fileVal(root, 'A2')]).toEqual(['左上', 20]);
+    expect(await b.hasUnsaved()).toBe(false);
+    // 結合を外してから入れた値は書く（a が別のセルを保存した後でも）
+    later();
+    await a.commit(P(3, 1), '30');
+    expect(await a.save()).toMatchObject({ ok: true });
+    later();
+    await b.setMerges([{ sheet: 'S', range: 'E1:F1', on: false }]);
+    await b.commit(P(1, 6), 'y');
+    expect(await b.save()).toMatchObject({ ok: true });
+    expect([await fileVal(root, 'E1'), await fileVal(root, 'F1'), await fileVal(root, 'A3')]).toEqual(['左上', 'y', 30]);
+  });
+
   it('相手と同じ結合をしていたら書くものは無い', async () => {
     const { sessions: [a, b], later } = await setupSave();
     await a.setMerges([{ sheet: 'S', range: 'A5:B6', on: true }]);

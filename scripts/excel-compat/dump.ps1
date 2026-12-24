@@ -61,7 +61,7 @@ try {
       $sh.condFormats = $s.Cells.FormatConditions.Count
       $sh.validations = @(foreach ($c in $s.Range('A1:J15').Cells) { $t = Safe { $c.Validation.Type }; if ($null -ne $t) { "$($c.Address(0,0)):${t}:$(Safe { $c.Validation.Formula1 })" } })
       $sh.comments = @(foreach ($cm in $s.Comments) { "$($cm.Parent.Address(0,0)):$($cm.Text())" })
-      $sh.hyperlinks = @(foreach ($hl in $s.Hyperlinks) { "$($hl.Range.Address(0,0)):$($hl.Address)" })
+      $sh.hyperlinks = @(foreach ($hl in $s.Hyperlinks) { "$($hl.Range.Address(0,0)):$($hl.Address):$($hl.SubAddress):$($hl.ScreenTip)" })
       $sh.tables = @(foreach ($lo in $s.ListObjects) { "$($lo.Name):$($lo.Range.Address(0,0))" })
       $sh.pivots = @(foreach ($pt in $s.PivotTables()) { "$($pt.Name):$($pt.TableRange2.Address(0,0)):$(Safe { $pt.SourceData })" })
       # 外部データの範囲（テーブルなしのもの:範囲:接続の文字列。テーブルのものは ListObject.QueryTable）

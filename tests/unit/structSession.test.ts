@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import ExcelJS from 'exceljs';
 import { MemDir, toBytes, toText } from '../../src/core/fs';
+import { linkAlive, sheetContent } from '../../src/core/links';
 import { MergeSession } from '../../src/core/mergeSession';
+import { Sheet } from '../../src/core/model';
 import { LOCK_LOST, STRUCT_CHAINED, Session, lockWaitMs, plainOp, shiftRecord } from '../../src/core/session';
 import type { StructOp } from '../../src/core/structure';
 import { readXlsx } from '../../src/core/xlsxio';
@@ -279,10 +281,10 @@ describe('行・列の挿入・削除（realtime）', () => {
 
 /* ---------- save 方式 ---------- */
 
-async function setupSave(names: string[]) {
+async function setupSave(names: string[], bytes?: Uint8Array) {
   const t = { now: 1_800_000_000_000 };
   const root = new MemDir('share', () => t.now);
-  await root.write('売上.xlsx', await sampleXlsx());
+  await root.write('売上.xlsx', bytes ?? (await sampleXlsx()));
   const mk = (n: string) =>
     new MergeSession({
       dir: root,
@@ -306,6 +308,20 @@ async function setupSave(names: string[]) {
 const fileSheet = async (root: MemDir) => (await readXlsx('売上.xlsx', (await root.read('売上.xlsx'))!.bytes)).wb.sheet('S')!;
 
 describe('行・列の挿入・削除（save）', () => {
+  it('リンク付きのセルを消した後に行がずれても、元に戻せばリンクも戻る', async () => {
+    const wb = new ExcelJS.Workbook();
+    wb.addWorksheet('S').getCell('A2').value = { text: '開く', hyperlink: 'https://example.com/' };
+    const { sessions: [a] } = await setupSave(['a'], new Uint8Array((await wb.xlsx.writeBuffer()) as ArrayBuffer));
+    await a.commit(P(2, 1), '');
+    // 相手の行の挿入を取り込むときの付け替え
+    await (a as unknown as { shiftLocal(ops: StructOp[]): Promise<void> }).shiftLocal([ins(1)]);
+    const sh = () => a.workbook.sheet('S')!;
+    const alive = () => linkAlive(sh().links.get(Sheet.key(3, 1))!, sheetContent(sh()));
+    expect(alive()).toBe(false);
+    await a.commit(P(3, 1), '開く');
+    expect(alive()).toBe(true);
+  });
+
   it('挿入すると .xlsx に書き、他の人は保存のときに自分の変更を新しい位置へ移してから合わせる', async () => {
     const { root, sessions: [a, b] } = await setupSave(['a', 'b']);
     const got: (StructOp[] | null)[] = [];

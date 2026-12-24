@@ -34,7 +34,7 @@ if (cmd === 'make') {
   ws.getCell('W2').value = '001';
   ws.getCell('W4').value = '003';
   ws.getCell('B3').note = '確認してください';
-  ws.getCell('B4').value = { text: '6行目へ', hyperlink: '#S!B6' };
+  ws.getCell('B4').value = { text: '6行目へ', hyperlink: '#S!B6', tooltip: '6行目の説明' };
   ws.addConditionalFormatting({ ref: 'C2:C10', rules: [{ type: 'cellIs', operator: 'greaterThan', formulae: [700], priority: 1, style: { fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFFFC7CE' } } } }] });
   ws.addConditionalFormatting({ ref: 'E2:E10', rules: [{ type: 'dataBar', priority: 2, cfvo: [{ type: 'min' }, { type: 'max' }], color: { argb: 'FF638EC6' } }] });
   await wb.xlsx.writeFile(path);

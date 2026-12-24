@@ -12,7 +12,7 @@ import { colToName, nameToCol } from './addr';
 import { readRels, sheetPaths } from './drawing';
 import { findRefs } from './refs';
 import { pivotRange } from './pivots';
-import { Sheet, Workbook } from './model';
+import { type CellLink, Sheet, Workbook } from './model';
 
 export const MAX_ROW = 1048576;
 export const MAX_COL = 16384;
@@ -1096,10 +1096,25 @@ export function shiftWorkbook(wb: Workbook, op: StructOp): Workbook {
       if (j !== null) ns.colFmts.set(j, f);
     }
     ns.notes = sh.notes;
+    const moved = new Map<CellLink, CellLink>();
+    const linkOf = (v: CellLink): CellLink => {
+      if (!mine) return v;
+      let n = moved.get(v);
+      if (!n) {
+        const cells: CellLink['cells'] = new Map();
+        for (const [k, was] of v.cells) {
+          const q = Sheet.at(k);
+          const at = shiftCell(op, sh.name, q.row, q.col);
+          if (at) cells.set(Sheet.key(at.row, at.col), was);
+        }
+        moved.set(v, (n = { ...v, cells }));
+      }
+      return n;
+    };
     for (const [k, v] of sh.links) {
       const q = Sheet.at(k);
       const at = mine ? shiftCell(op, sh.name, q.row, q.col) : q;
-      if (at) ns.links.set(Sheet.key(at.row, at.col), v);
+      if (at) ns.links.set(Sheet.key(at.row, at.col), linkOf(v));
     }
     if (mine) {
       for (const [r, c, s] of sh.styledCells()) {

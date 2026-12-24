@@ -27,6 +27,7 @@ import { findIssues, issueText, type Issue } from './readonlyParts';
 import { parseBorder } from './border';
 import { readNames } from './names';
 import { type KeptCondFmt, readCondFmt, restoreCondFmt } from './condFmt';
+import { readLinks, restoreLinks } from './links';
 
 export interface Loaded {
   wb: Workbook;
@@ -159,7 +160,7 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
   });
   const book = new ExcelJS.Workbook();
   try {
-    await book.xlsx.load((chartsheets?.forExcelJS ?? bytes).slice().buffer as ArrayBuffer);
+    await book.xlsx.load((chartsheets?.forExcelJS ?? bytes).slice().buffer as ArrayBuffer, { ignoreNodes: ['hyperlinks'] }); // リンクは links.ts で読み書きする
   } catch {
     throw new BrokenXlsxError(fileName);
   }
@@ -184,8 +185,6 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
         if (cell.isMerged && cell.master !== cell) return;
         const st = readCellStyle(cell, theme);
         if (st) sh.styles.set(Sheet.key(r, c), st);
-        const link = (cell.value as { hyperlink?: unknown } | null)?.hyperlink;
-        if (typeof link === 'string' && link) sh.links.set(Sheet.key(r, c), link);
         // 列全体に表示形式があるとき、「標準」のセルは標準と決めてあるものとして持つ
         const colFmt = (ws.getColumn(c) as { numFmt?: string }).numFmt;
         const fmt = cell.numFmt && cell.numFmt !== 'General' ? cell.numFmt : colFmt && colFmt !== 'General' ? 'General' : undefined;
@@ -225,6 +224,7 @@ export async function readXlsx(fileName: string, bytes: Uint8Array): Promise<Loa
     wb.sheets.push(sh);
   });
   dropDefaultFont(wb);
+  await readLinks(bytes, wb, book);
   const drawings = await readDrawings(bytes, theme);
   for (const sh of wb.sheets) {
     const d = drawings.sheets.get(sh.name);
@@ -482,21 +482,23 @@ export function applyCells(loaded: Loaded, refs: Iterable<CellRef>, result: (ref
     const xc = ws.getCell(ref.row, ref.col);
     writeStyle(xc, want, theme, loaded.wb.defaultFont, added ? { style: written.get(key) } : null);
     if (added) written.set(key, want);
+    // 結合の中のセルに値を書くと、ExcelJS は左上のセルに書いてしまう（結合した後にもう一度当て直すと、左上の値が消える）
+    if (xc.isMerged && xc.master !== xc) {
+      if (cell?.fmt && xc.numFmt !== cell.fmt) xc.style = { ...xc.style, numFmt: cell.fmt };
+      continue;
+    }
     if (!cell) {
       xc.value = null;
-      sh.links.delete(Sheet.key(ref.row, ref.col));
       continue;
     }
     if (cell.f) {
       xc.value = { formula: addXlfn(cell.f), result: toExcelValue(result(ref)) } as ExcelJS.CellFormulaValue;
     } else {
-      // 値が同じなら書かない（書式だけを変えたときに、文字ごとの書式やリンクを消さない）
-      const old = xc.value as { formula?: unknown; sharedFormula?: unknown; hyperlink?: string } | null;
+      // 値が同じなら書かない（書式だけを変えたときに、文字ごとの書式を消さない）
+      const old = xc.value as { formula?: unknown; sharedFormula?: unknown } | null;
       const same = !(old && typeof old === 'object' && (old.formula || old.sharedFormula)) && fromExcelValue(old) === cell.v;
-      // 文字を書き換えても、付いているリンクは残す（Excel と同じ）
-      if (!same) xc.value = old && typeof old === 'object' && old.hyperlink && typeof cell.v === 'string' ? { ...(old as ExcelJS.CellHyperlinkValue), text: cell.v } : toExcelValue(cell.v);
+      if (!same) xc.value = toExcelValue(cell.v);
     }
-    if (!(xc.value as { hyperlink?: string } | null)?.hyperlink) sh.links.delete(Sheet.key(ref.row, ref.col));
     // numFmt の setter は共有の style を書き換えて、同じ書式の他のセルにも移るので、丸ごと差し替える
     if (cell.fmt && xc.numFmt !== cell.fmt) xc.style = { ...xc.style, numFmt: cell.fmt };
   }
@@ -610,6 +612,7 @@ export async function writeXlsx(loaded: Loaded): Promise<Uint8Array> {
   const withDrawings = await writeDrawings(withTables, drawings);
   const withValidations = await writeValidations(withDrawings, new Map(loaded.wb.sheets.map((sh) => [sh.name, sh.validations])));
   const withCond = await restoreCondFmt(withValidations, loaded.condFmt);
-  const withQueries = await restoreQueries(await restoreSlicers(await restorePivots(withCond, loaded.pivots), loaded.slicers), loaded.queries);
+  const withHyperlinks = await restoreLinks(withCond, loaded.book);
+  const withQueries = await restoreQueries(await restoreSlicers(await restorePivots(withHyperlinks, loaded.pivots), loaded.slicers), loaded.queries);
   return finishBook(await restoreMacros(await restoreControls(withQueries, loaded.controls), loaded.macros), loaded.keptNames);
 }
